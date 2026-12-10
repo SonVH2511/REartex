@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="44 136 424 240" width="424" height="240" fill="none">
+  <defs>
+    <linearGradient id="bgDark" x1="256" y1="16" x2="256" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#181822"/>
+      <stop offset="100%" stop-color="#0C0C12"/>
+    </linearGradient>
+
+    <!-- Authentic ARTEX Royal Cobalt -> Electric Indigo -> Vivid Violet ribbon facets -->
+    <linearGradient id="gS0" x1="121" y1="352" x2="76" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1731AE"/>
+      <stop offset="100%" stop-color="#2242D8"/>
+    </linearGradient>
+    <linearGradient id="gS1" x1="76" y1="256" x2="121" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2647E2"/>
+      <stop offset="100%" stop-color="#3754F0"/>
+    </linearGradient>
+    <linearGradient id="gS2" x1="121" y1="178" x2="211" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3A56F2"/>
+      <stop offset="100%" stop-color="#5349F0"/>
+    </linearGradient>
+    <linearGradient id="gS3" x1="211" y1="178" x2="301" y2="334" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5648F0"/>
+      <stop offset="50%" stop-color="#723EEF"/>
+      <stop offset="100%" stop-color="#8B3AEF"/>
+    </linearGradient>
+    <linearGradient id="gS4" x1="301" y1="334" x2="391" y2="334" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7B36E8"/>
+      <stop offset="100%" stop-color="#923AF0"/>
+    </linearGradient>
+    <linearGradient id="gS5" x1="391" y1="334" x2="436" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8A37EE"/>
+      <stop offset="100%" stop-color="#A644F7"/>
+    </linearGradient>
+    <linearGradient id="gS6" x1="436" y1="256" x2="391" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#AE49F9"/>
+      <stop offset="100%" stop-color="#993DF3"/>
+    </linearGradient>
+    <linearGradient id="gS7" x1="391" y1="178" x2="301" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#933AEF"/>
+      <stop offset="100%" stop-color="#7536E7"/>
+    </linearGradient>
+    <linearGradient id="gS8" x1="301" y1="178" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6E35E5"/>
+      <stop offset="100%" stop-color="#4E34CE"/>
+    </linearGradient>
+    <linearGradient id="gStub" x1="230" y1="295" x2="211" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5837DC"/>
+      <stop offset="100%" stop-color="#3C32BA"/>
+    </linearGradient>
+    <linearGradient id="gS9" x1="211" y1="352" x2="166" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3938CA"/>
+      <stop offset="100%" stop-color="#5349F0"/>
+    </linearGradient>
+    <linearGradient id="gS10" x1="166" y1="224" x2="121" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4452F2"/>
+      <stop offset="100%" stop-color="#274AE8"/>
+    </linearGradient>
+    <linearGradient id="gShadow" x1="278" y1="218" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#080716" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#080716" stop-opacity="0.62"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Back layer: Upper return underpass + clean clipped fold shadow -->
+  <polygon points="290.60,160.00 245.61,237.99 266.39,274.01 311.40,196.00" fill="url(#gS8)"/>
+  <polygon points="264.08,205.97 245.61,237.99 266.39,274.01 284.86,241.99" fill="url(#gShadow)"/>
+
+  <!-- Detached reverse-fold stub (faithful ARTEX open-fold DNA) -->
+  <polygon points="226.56,271.01 211.00,297.98 211.00,352.00 221.40,352.00 247.34,307.03" fill="url(#gStub)"/>
+
+  <!-- Left outer hex wall -->
+  <polygon points="121.00,297.98 96.78,256.00 55.22,256.00 110.60,352.00 121.00,352.00" fill="url(#gS0)"/>
+  <polygon points="96.78,256.00 131.40,196.00 110.60,160.00 55.22,256.00" fill="url(#gS1)"/>
+
+  <!-- Right outer hex loop -->
+  <polygon points="401.40,160.00 290.60,160.00 311.40,196.00 380.60,196.00" fill="url(#gS7)"/>
+  <polygon points="456.78,256.00 401.40,160.00 380.60,196.00 415.22,256.00" fill="url(#gS6)"/>
+  <polygon points="401.40,352.00 456.78,256.00 415.22,256.00 380.60,316.00" fill="url(#gS5)"/>
+  <polygon points="290.60,352.00 401.40,352.00 380.60,316.00 311.40,316.00" fill="url(#gS4)"/>
+
+  <!-- Signature ARTEX Λ peak inside left hexagon -->
+  <polygon points="211.00,297.98 168.32,224.00 166.00,224.00 166.00,292.02 200.60,352.00 211.00,352.00" fill="url(#gS9)"/>
+  <polygon points="166.00,224.00 163.68,224.00 121.00,297.98 121.00,352.00 131.40,352.00 166.00,292.02" fill="url(#gS10)"/>
+
+  <!-- Front sweeping ARTEX diagonal strap OVER center -->
+  <polygon points="131.40,196.00 200.60,196.00 221.40,160.00 110.60,160.00" fill="url(#gS2)"/>
+  <polygon points="200.60,196.00 290.60,352.00 311.40,316.00 221.40,160.00" fill="url(#gS3)"/>
+</svg>

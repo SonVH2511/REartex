@@ -1,0 +1,22 @@
+{
+  "name": "REartex",
+  "short_name": "REartex",
+  "description": "Autonomous Reverse Engineering & Security Console",
+  "start_url": "/function/tasks",
+  "display": "standalone",
+  "background_color": "#0d0d13",
+  "theme_color": "#0d0d13",
+  "icons": [
+    {
+      "src": "/logo.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

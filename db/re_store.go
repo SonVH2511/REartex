@@ -1,0 +1,1323 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/Autumn-27/artex/re"
+)
+
+var (
+	ErrREArtifactNotFound = errors.New("RE artifact not found or not authorized for this task")
+	ErrRESymbolNotFound   = errors.New("RE symbol not found")
+)
+
+func uint64PtrToNullInt64(v *uint64) sql.NullInt64 {
+	if v == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: int64(*v), Valid: true}
+}
+
+func nullInt64ToUint64Ptr(n sql.NullInt64) *uint64 {
+	if !n.Valid {
+		return nil
+	}
+	u := uint64(n.Int64)
+	return &u
+}
+
+// UpsertREArtifact persists an inspected artifact (content-addressed by SHA-256),
+// its initial native symbols (when newly inserted), and optionally links it to taskID.
+func (d *DB) UpsertREArtifact(res *re.InspectionResult, taskID int64, role, provenance string, companyID *int64) (*re.Artifact, error) {
+	if d == nil || res == nil {
+		return nil, errors.New("nil DB or inspection result")
+	}
+	hashesJSON, _ := json.Marshal(res.Artifact.Hashes)
+	metaJSON, _ := json.Marshal(res.Artifact.Metadata)
+	amJSON, _ := json.Marshal(res.AddressMap)
+	if role == "" {
+		role = "primary"
+	}
+	if provenance == "" {
+		provenance = "operator_upload"
+	}
+
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	art := res.Artifact
+	err = tx.QueryRow(`
+INSERT INTO re_artifacts(sha256, size, filename, format, arch, endianness, bits, hashes, metadata, address_map, company_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+ON CONFLICT (sha256) DO UPDATE SET
+    filename = CASE WHEN re_artifacts.filename = '' THEN EXCLUDED.filename ELSE re_artifacts.filename END,
+    company_id = COALESCE(re_artifacts.company_id, EXCLUDED.company_id)
+RETURNING id, created_at`,
+		art.SHA256, art.Size, utf8Clean(art.Filename), art.Format, art.Arch, art.Endianness, art.Bits,
+		string(hashesJSON), string(metaJSON), string(amJSON), companyID,
+	).Scan(&art.ID, &art.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	art.ArtifactKey = re.ArtifactKey(art.SHA256)
+
+	// Seed initial native symbols once per artifact if none exist yet.
+	var existingSyms int
+	_ = tx.QueryRow(`SELECT count(*) FROM re_symbols WHERE artifact_id=$1 AND analysis_id IS NULL`, art.ID).Scan(&existingSyms)
+	if existingSyms == 0 && len(res.Symbols) > 0 {
+		for _, sym := range res.Symbols {
+			attrsJSON, _ := json.Marshal(sym.Attrs)
+			if len(attrsJSON) == 0 || string(attrsJSON) == "null" {
+				attrsJSON = []byte("{}")
+			}
+			_, err := tx.Exec(`
+INSERT INTO re_symbols(artifact_id, kind, name, demangled_name, section, va, rva, file_offset, size, pseudocode, disasm, signature, confidence, source, attrs)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+				art.ID, sym.Kind, utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
+				uint64PtrToNullInt64(sym.VA), uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset),
+				int64(sym.Size), utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
+				nzDefault(sym.Confidence, re.ConfidenceObserved), nzDefault(sym.Source, "go-native"), string(attrsJSON),
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if taskID > 0 {
+		if _, err := tx.Exec(`
+INSERT INTO task_artifacts(task_id, artifact_id, role, provenance)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (task_id, artifact_id) DO UPDATE SET role = EXCLUDED.role`,
+			taskID, art.ID, role, utf8Clean(provenance)); err != nil {
+			return nil, err
+		}
+		art.Role = role
+		art.Provenance = provenance
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &art, nil
+}
+
+// SetTaskArtifactParent records an extraction/unpack lineage edge (parentID -> artifactID)
+// inside task_artifacts so cross-stage evidence references can be verified.
+func (d *DB) SetTaskArtifactParent(taskID, artifactID, parentArtifactID int64) error {
+	if d == nil || taskID <= 0 || artifactID <= 0 || parentArtifactID <= 0 || artifactID == parentArtifactID {
+		return nil
+	}
+	_, err := d.Exec(`
+UPDATE task_artifacts
+SET parent_artifact_id = $3
+WHERE task_id = $1 AND artifact_id = $2`, taskID, artifactID, parentArtifactID)
+	return err
+}
+
+// AttachTaskArtifact links an existing artifact ID to taskID.
+func (d *DB) AttachTaskArtifact(taskID, artifactID int64, role, provenance string) error {
+	if role == "" {
+		role = "primary"
+	}
+	if provenance == "" {
+		provenance = "operator_attached"
+	}
+	res, err := d.Exec(`
+INSERT INTO task_artifacts(task_id, artifact_id, role, provenance)
+SELECT $1, id, $3, $4 FROM re_artifacts WHERE id=$2
+ON CONFLICT (task_id, artifact_id) DO UPDATE SET role=EXCLUDED.role`,
+		taskID, artifactID, role, utf8Clean(provenance))
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrREArtifactNotFound
+	}
+	return nil
+}
+
+// ListTaskArtifacts returns all artifacts authorized for taskID.
+func (d *DB) ListTaskArtifacts(taskID int64) ([]re.Artifact, error) {
+	rows, err := d.Query(`
+SELECT a.id, a.sha256, a.size, a.filename, a.format, a.arch, a.endianness, a.bits,
+       a.hashes, a.metadata, a.company_id, a.created_at, ta.role, ta.provenance, ta.parent_artifact_id
+FROM task_artifacts ta
+JOIN re_artifacts a ON a.id = ta.artifact_id
+WHERE ta.task_id = $1
+ORDER BY ta.created_at ASC, a.id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []re.Artifact{}
+	for rows.Next() {
+		var (
+			a                  re.Artifact
+			hashesRaw, metaRaw []byte
+		)
+		if err := rows.Scan(&a.ID, &a.SHA256, &a.Size, &a.Filename, &a.Format, &a.Arch, &a.Endianness, &a.Bits,
+			&hashesRaw, &metaRaw, &a.CompanyID, &a.CreatedAt, &a.Role, &a.Provenance, &a.ParentArtifact); err != nil {
+			return nil, err
+		}
+		a.ArtifactKey = re.ArtifactKey(a.SHA256)
+		_ = json.Unmarshal(hashesRaw, &a.Hashes)
+		_ = json.Unmarshal(metaRaw, &a.Metadata)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetTaskArtifact fetches one artifact and its AddressMap only if attached to taskID
+// (enforcing strict per-task artifact capability boundaries per Proposal §§1, 8, 9).
+func (d *DB) GetTaskArtifact(taskID, artifactID int64) (*re.Artifact, *re.AddressMap, error) {
+	var (
+		a                         re.Artifact
+		hashesRaw, metaRaw, amRaw []byte
+	)
+	err := d.QueryRow(`
+SELECT a.id, a.sha256, a.size, a.filename, a.format, a.arch, a.endianness, a.bits,
+       a.hashes, a.metadata, a.address_map, a.company_id, a.created_at, ta.role, ta.provenance, ta.parent_artifact_id
+FROM task_artifacts ta
+JOIN re_artifacts a ON a.id = ta.artifact_id
+WHERE ta.task_id = $1 AND ta.artifact_id = $2`, taskID, artifactID).Scan(
+		&a.ID, &a.SHA256, &a.Size, &a.Filename, &a.Format, &a.Arch, &a.Endianness, &a.Bits,
+		&hashesRaw, &metaRaw, &amRaw, &a.CompanyID, &a.CreatedAt, &a.Role, &a.Provenance, &a.ParentArtifact,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrREArtifactNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	a.ArtifactKey = re.ArtifactKey(a.SHA256)
+	_ = json.Unmarshal(hashesRaw, &a.Hashes)
+	_ = json.Unmarshal(metaRaw, &a.Metadata)
+	var am re.AddressMap
+	_ = json.Unmarshal(amRaw, &am)
+	return &a, &am, nil
+}
+
+// InsertREAnalysisBundle records a static analysis or sandbox import run along with
+// all extracted symbols and cross-references in a single transaction.
+func (d *DB) InsertREAnalysisBundle(taskID, artifactID int64, analyst string, bundle *re.ImportedAnalysisBundle) (*re.AnalysisRecord, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	sumJSON, _ := json.Marshal(bundle.Summary)
+	if len(sumJSON) == 0 || string(sumJSON) == "null" {
+		sumJSON = []byte("{}")
+	}
+	rec := &re.AnalysisRecord{
+		TaskID:          taskID,
+		ArtifactID:      artifactID,
+		Provider:        bundle.Provider,
+		ProviderVersion: bundle.ProviderVersion,
+		Analyst:         analyst,
+		SharingNotice:   bundle.SharingNotice,
+		Summary:         bundle.Summary,
+	}
+	if err := tx.QueryRow(`
+INSERT INTO re_analysis_records(task_id, artifact_id, provider, provider_version, analyst, sharing_notice, summary)
+VALUES ($1,$2,$3,$4,$5,$6,$7)
+RETURNING id, created_at`,
+		taskID, artifactID, utf8Clean(rec.Provider), utf8Clean(rec.ProviderVersion),
+		utf8Clean(rec.Analyst), utf8Clean(rec.SharingNotice), string(sumJSON),
+	).Scan(&rec.ID, &rec.CreatedAt); err != nil {
+		return nil, err
+	}
+
+	// Map existing function & pre-IDA unwind_function VAs for this artifact so whole-binary or
+	// hydrated IDA/Ghidra runs promote stubs in place instead of creating duplicate VA rows.
+	existingByVA := make(map[uint64]int64)
+	fnRows, fnErr := tx.Query(`
+SELECT id, va FROM re_symbols
+WHERE artifact_id = $1 AND kind IN ('function', 'unwind_function') AND va IS NOT NULL
+ORDER BY CASE WHEN kind = 'function' THEN 0 ELSE 1 END, id ASC`, artifactID)
+	if fnErr == nil {
+		for fnRows.Next() {
+			var sid, sva int64
+			if fnRows.Scan(&sid, &sva) == nil {
+				u := uint64(sva)
+				if _, seen := existingByVA[u]; !seen {
+					existingByVA[u] = sid
+				}
+			}
+		}
+		_ = fnRows.Close()
+	}
+
+	var toInsert []re.Symbol
+	for _, sym := range bundle.Symbols {
+		kind := nzDefault(sym.Kind, "function")
+		if kind == "function" && sym.VA != nil {
+			if existID, ok := existingByVA[*sym.VA]; ok {
+				if _, err := tx.Exec(`
+UPDATE re_symbols SET
+    analysis_id    = $1,
+    kind           = 'function',
+    name           = CASE WHEN re_symbols.name = '' OR re_symbols.name LIKE 'sub_%' OR re_symbols.name LIKE 'fcn_%' OR re_symbols.name LIKE 'unwind_%' OR re_symbols.name LIKE 'fn_%' THEN $2 ELSE re_symbols.name END,
+    demangled_name = COALESCE(NULLIF($3, ''), re_symbols.demangled_name),
+    section        = COALESCE(NULLIF($4, ''), re_symbols.section),
+    rva            = COALESCE($5, re_symbols.rva),
+    file_offset    = COALESCE($6, re_symbols.file_offset),
+    size           = CASE WHEN $7 > 0 THEN $7 ELSE re_symbols.size END,
+    pseudocode     = COALESCE(NULLIF($8, ''), re_symbols.pseudocode),
+    disasm         = COALESCE(NULLIF($9, ''), re_symbols.disasm),
+    signature      = COALESCE(NULLIF($10, ''), re_symbols.signature),
+    confidence     = $11,
+    source         = $12
+WHERE id = $13`,
+					rec.ID, utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
+					uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset), int64(sym.Size),
+					utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
+					nzDefault(sym.Confidence, re.ConfidenceObserved), utf8Clean(nzDefault(sym.Source, rec.Provider)),
+					existID,
+				); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		toInsert = append(toInsert, sym)
+	}
+
+	// Multi-row batched INSERT for new symbols (500 rows per statement -> <0.5s for 37k symbols)
+	const symBatchSize = 500
+	for start := 0; start < len(toInsert); start += symBatchSize {
+		end := start + symBatchSize
+		if end > len(toInsert) {
+			end = len(toInsert)
+		}
+		chunk := toInsert[start:end]
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO re_symbols(artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size, pseudocode, disasm, signature, confidence, source, attrs) VALUES `)
+		args := make([]any, 0, len(chunk)*16)
+		for i, sym := range chunk {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			base := i * 16
+			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8,
+				base+9, base+10, base+11, base+12, base+13, base+14, base+15, base+16)
+			attrsJSON, _ := json.Marshal(sym.Attrs)
+			if len(attrsJSON) == 0 || string(attrsJSON) == "null" {
+				attrsJSON = []byte("{}")
+			}
+			args = append(args,
+				artifactID, rec.ID, nzDefault(sym.Kind, "function"), utf8Clean(sym.Name), utf8Clean(sym.DemangledName),
+				utf8Clean(sym.Section), uint64PtrToNullInt64(sym.VA), uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset),
+				int64(sym.Size), utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
+				nzDefault(sym.Confidence, re.ConfidenceObserved), utf8Clean(nzDefault(sym.Source, rec.Provider)), string(attrsJSON),
+			)
+		}
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			return nil, err
+		}
+	}
+
+	// Prune any leftover pre-IDA unwind_function stubs superseded by a real function at the same VA.
+	_, _ = tx.Exec(`
+DELETE FROM re_symbols u
+WHERE u.artifact_id = $1 AND u.kind = 'unwind_function' AND u.va IS NOT NULL
+  AND EXISTS (
+      SELECT 1 FROM re_symbols f
+      WHERE f.artifact_id = $1 AND f.kind = 'function' AND f.va = u.va
+  )`, artifactID)
+
+	if err := insertREXrefsTx(tx, artifactID, rec.ID, nil, rec.Provider, bundle.Scope, bundle.Xrefs); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// insertREXrefsTx deduplicates and inserts cross-references within tx.
+// When scopeTaskID == nil, xrefs belong to the shared artifact-level baseline (task_id IS NULL)
+// and scoped DELETEs only touch rows with task_id IS NULL.
+// When scopeTaskID != nil, xrefs are strictly isolated to that task (task_id = *scopeTaskID)
+// so sibling tasks sharing the same binary SHA-256 never see or delete each other's imported edges.
+func insertREXrefsTx(tx *sql.Tx, artifactID, analysisID int64, scopeTaskID *int64, provider, scope string, rawXrefs []re.Xref) error {
+	type xrefKey struct {
+		hasFrom bool
+		fromVA  uint64
+		hasTo   bool
+		toVA    uint64
+		kind    string
+		toSym   string
+	}
+	dedupXrefs := make([]re.Xref, 0, len(rawXrefs))
+	seenXrefs := make(map[xrefKey]struct{}, len(rawXrefs))
+	sliceFromVAs := make(map[int64]struct{})
+	for _, xr := range rawXrefs {
+		k := xrefKey{
+			kind:  nzDefault(xr.Kind, "call"),
+			toSym: utf8Clean(xr.ToSymbol),
+		}
+		if xr.FromVA != nil {
+			k.hasFrom = true
+			k.fromVA = *xr.FromVA
+			sliceFromVAs[int64(*xr.FromVA)] = struct{}{}
+		}
+		if xr.ToVA != nil {
+			k.hasTo = true
+			k.toVA = *xr.ToVA
+		}
+		if _, dup := seenXrefs[k]; dup {
+			continue
+		}
+		seenXrefs[k] = struct{}{}
+		dedupXrefs = append(dedupXrefs, xr)
+	}
+
+	var taskIDArg any
+	taskClause := func(argIdx int) (string, bool) {
+		if scopeTaskID == nil || *scopeTaskID <= 0 {
+			return "task_id IS NULL", false
+		}
+		return fmt.Sprintf("task_id = $%d", argIdx), true
+	}
+	if scopeTaskID != nil && *scopeTaskID > 0 {
+		taskIDArg = *scopeTaskID
+	}
+
+	isFullScope := strings.EqualFold(strings.TrimSpace(scope), "full")
+	if provider != "" && (isFullScope || len(dedupXrefs) > 0) {
+		if isFullScope {
+			args := []any{artifactID, provider, provider + ":%"}
+			tc, needsArg := taskClause(len(args) + 1)
+			if needsArg {
+				args = append(args, taskIDArg)
+			}
+			if _, err := tx.Exec(`DELETE FROM re_xrefs WHERE artifact_id = $1 AND (source = $2 OR source LIKE $3) AND `+tc, args...); err != nil {
+				return err
+			}
+		} else {
+			if len(sliceFromVAs) > 0 {
+				vas := make([]int64, 0, len(sliceFromVAs))
+				for v := range sliceFromVAs {
+					vas = append(vas, v)
+				}
+				const vaBatch = 500
+				for s := 0; s < len(vas); s += vaBatch {
+					e := min(s+vaBatch, len(vas))
+					part := vas[s:e]
+					var dsb strings.Builder
+					dargs := make([]any, 0, len(part)+4)
+					dargs = append(dargs, artifactID, provider, provider+":%")
+					tc, needsArg := taskClause(len(dargs) + 1)
+					if needsArg {
+						dargs = append(dargs, taskIDArg)
+					}
+					dsb.WriteString(`DELETE FROM re_xrefs WHERE artifact_id = $1 AND (source = $2 OR source LIKE $3) AND ` + tc + ` AND from_va IN (`)
+					for i, v := range part {
+						if i > 0 {
+							dsb.WriteByte(',')
+						}
+						fmt.Fprintf(&dsb, "$%d", len(dargs)+1)
+						dargs = append(dargs, v)
+					}
+					dsb.WriteByte(')')
+					if _, err := tx.Exec(dsb.String(), dargs...); err != nil {
+						return err
+					}
+				}
+			}
+			for _, xr := range dedupXrefs {
+				if xr.FromVA != nil {
+					continue
+				}
+				dargs := []any{
+					artifactID, provider, provider + ":%",
+					nzDefault(xr.Kind, "call"), utf8Clean(xr.ToSymbol), uint64PtrToNullInt64(xr.ToVA),
+				}
+				tc, needsArg := taskClause(len(dargs) + 1)
+				if needsArg {
+					dargs = append(dargs, taskIDArg)
+				}
+				_, _ = tx.Exec(`
+DELETE FROM re_xrefs
+WHERE artifact_id = $1 AND (source = $2 OR source LIKE $3)
+  AND from_va IS NULL AND kind = $4 AND to_symbol = $5 AND (to_va IS NOT DISTINCT FROM $6)
+  AND `+tc, dargs...)
+			}
+		}
+	} else if len(dedupXrefs) > 0 && scopeTaskID != nil && *scopeTaskID > 0 {
+		// Re-importing with empty provider: still deduplicate exact task-scoped edges.
+		for _, xr := range dedupXrefs {
+			_, _ = tx.Exec(`
+DELETE FROM re_xrefs
+WHERE artifact_id = $1 AND task_id = $2
+  AND (from_va IS NOT DISTINCT FROM $3) AND (to_va IS NOT DISTINCT FROM $4)
+  AND kind = $5 AND to_symbol = $6`,
+				artifactID, *scopeTaskID,
+				uint64PtrToNullInt64(xr.FromVA), uint64PtrToNullInt64(xr.ToVA),
+				nzDefault(xr.Kind, "call"), utf8Clean(xr.ToSymbol))
+		}
+	}
+
+	const xrefBatchSize = 1000
+	for start := 0; start < len(dedupXrefs); start += xrefBatchSize {
+		end := start + xrefBatchSize
+		if end > len(dedupXrefs) {
+			end = len(dedupXrefs)
+		}
+		chunk := dedupXrefs[start:end]
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO re_xrefs(artifact_id, task_id, analysis_id, from_symbol, from_va, to_symbol, to_va, kind, resolution, source) VALUES `)
+		args := make([]any, 0, len(chunk)*10)
+		for i, xr := range chunk {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			base := i * 10
+			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10)
+			args = append(args,
+				artifactID, taskIDArg, analysisID, utf8Clean(xr.FromSymbol), uint64PtrToNullInt64(xr.FromVA),
+				utf8Clean(xr.ToSymbol), uint64PtrToNullInt64(xr.ToVA), nzDefault(xr.Kind, "call"),
+				nzDefault(xr.Resolution, re.ConfidenceObserved), utf8Clean(nzDefault(xr.Source, provider)),
+			)
+		}
+		if _, err := tx.Exec(sb.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// InsertRETaskAnalysisBundle records a manual/external analysis import strictly scoped to
+// taskID so analyst-supplied symbol names, signatures, disasm, and pseudocode are written
+// into re_task_symbol_overrides rather than the shared artifact-level re_symbols table.
+// Sibling tasks sharing the same binary SHA-256 remain isolated from each other's imports.
+func (d *DB) InsertRETaskAnalysisBundle(taskID, artifactID int64, analyst string, bundle *re.ImportedAnalysisBundle) (*re.AnalysisRecord, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	sumJSON, _ := json.Marshal(bundle.Summary)
+	if len(sumJSON) == 0 || string(sumJSON) == "null" {
+		sumJSON = []byte("{}")
+	}
+	rec := &re.AnalysisRecord{
+		TaskID:          taskID,
+		ArtifactID:      artifactID,
+		Provider:        bundle.Provider,
+		ProviderVersion: bundle.ProviderVersion,
+		Analyst:         analyst,
+		SharingNotice:   bundle.SharingNotice,
+		Summary:         bundle.Summary,
+	}
+	if err := tx.QueryRow(`
+INSERT INTO re_analysis_records(task_id, artifact_id, provider, provider_version, analyst, sharing_notice, summary)
+VALUES ($1,$2,$3,$4,$5,$6,$7)
+RETURNING id, created_at`,
+		taskID, artifactID, utf8Clean(rec.Provider), utf8Clean(rec.ProviderVersion),
+		utf8Clean(rec.Analyst), utf8Clean(rec.SharingNotice), string(sumJSON),
+	).Scan(&rec.ID, &rec.CreatedAt); err != nil {
+		return nil, err
+	}
+
+	for _, sym := range bundle.Symbols {
+		if sym.VA == nil {
+			continue
+		}
+		if _, err := tx.Exec(`
+INSERT INTO re_task_symbol_overrides(
+    task_id, artifact_id, va, kind, name, demangled_name, section,
+    rva, file_offset, size, pseudocode, disasm, signature, confidence, source
+)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
+    kind           = CASE WHEN EXCLUDED.kind <> ''           THEN EXCLUDED.kind           ELSE re_task_symbol_overrides.kind END,
+    name           = CASE WHEN EXCLUDED.name <> ''           THEN EXCLUDED.name           ELSE re_task_symbol_overrides.name END,
+    demangled_name = CASE WHEN EXCLUDED.demangled_name <> '' THEN EXCLUDED.demangled_name ELSE re_task_symbol_overrides.demangled_name END,
+    section        = CASE WHEN EXCLUDED.section <> ''        THEN EXCLUDED.section        ELSE re_task_symbol_overrides.section END,
+    rva            = COALESCE(EXCLUDED.rva, re_task_symbol_overrides.rva),
+    file_offset    = COALESCE(EXCLUDED.file_offset, re_task_symbol_overrides.file_offset),
+    size           = CASE WHEN EXCLUDED.size > 0             THEN EXCLUDED.size           ELSE re_task_symbol_overrides.size END,
+    pseudocode     = CASE WHEN EXCLUDED.pseudocode <> ''     THEN EXCLUDED.pseudocode     ELSE re_task_symbol_overrides.pseudocode END,
+    disasm         = CASE WHEN EXCLUDED.disasm <> ''         THEN EXCLUDED.disasm         ELSE re_task_symbol_overrides.disasm END,
+    signature      = CASE WHEN EXCLUDED.signature <> ''      THEN EXCLUDED.signature      ELSE re_task_symbol_overrides.signature END,
+    confidence     = CASE WHEN EXCLUDED.confidence <> ''     THEN EXCLUDED.confidence     ELSE re_task_symbol_overrides.confidence END,
+    source         = CASE WHEN EXCLUDED.source <> ''         THEN EXCLUDED.source         ELSE re_task_symbol_overrides.source END`,
+			taskID, artifactID, int64(*sym.VA),
+			utf8Clean(nzDefault(sym.Kind, "function")), utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
+			uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset), int64(sym.Size),
+			utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
+			utf8Clean(nzDefault(sym.Confidence, re.ConfidenceObserved)), utf8Clean(nzDefault(sym.Source, rec.Provider)),
+		); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := insertREXrefsTx(tx, artifactID, rec.ID, &taskID, rec.Provider, bundle.Scope, bundle.Xrefs); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+// ListREAnalysisRecords lists analysis provenance records for an authorized task artifact.
+func (d *DB) ListREAnalysisRecords(taskID, artifactID int64) ([]re.AnalysisRecord, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`
+SELECT id, COALESCE(task_id,0), artifact_id, provider, provider_version, analyst, sharing_notice, summary, created_at
+FROM re_analysis_records
+WHERE artifact_id = $1 AND (task_id IS NULL OR task_id = $2)
+ORDER BY id DESC LIMIT 100`, artifactID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []re.AnalysisRecord{}
+	for rows.Next() {
+		var r re.AnalysisRecord
+		var sumRaw []byte
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.ArtifactID, &r.Provider, &r.ProviderVersion, &r.Analyst, &r.SharingNotice, &sumRaw, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(sumRaw, &r.Summary)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListRESymbols returns symbols/functions for an authorized artifact with optional search and kind filter,
+// merged with any task-scoped symbol overrides so sibling tasks sharing a binary remain isolated.
+func (d *DB) ListRESymbols(taskID, artifactID int64, kind, query string, limit int) ([]re.Symbol, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	qPattern := "%"
+	if strings.TrimSpace(query) != "" {
+		qPattern = "%" + strings.ToLower(strings.TrimSpace(query)) + "%"
+	}
+	rows, err := d.Query(`
+SELECT id, artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size,
+       pseudocode, disasm, signature, confidence, source, attrs
+FROM (
+    SELECT s.id, s.artifact_id, s.analysis_id,
+           COALESCE(NULLIF(ov.kind, ''), s.kind) AS kind,
+           COALESCE(NULLIF(ov.name, ''), s.name) AS name,
+           COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name) AS demangled_name,
+           COALESCE(NULLIF(ov.section, ''), s.section) AS section,
+           s.va,
+           COALESCE(ov.rva, s.rva) AS rva,
+           COALESCE(ov.file_offset, s.file_offset) AS file_offset,
+           CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END AS size,
+           COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) AS pseudocode,
+           COALESCE(NULLIF(ov.disasm, ''), s.disasm) AS disasm,
+           COALESCE(NULLIF(ov.signature, ''), s.signature) AS signature,
+           COALESCE(NULLIF(ov.confidence, ''), s.confidence) AS confidence,
+           COALESCE(NULLIF(ov.source, ''), s.source) AS source,
+           s.attrs
+    FROM re_symbols s
+    LEFT JOIN re_task_symbol_overrides ov
+           ON ov.task_id = $5 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
+    WHERE s.artifact_id = $1
+    UNION ALL
+    SELECT 0::bigint AS id, ov.artifact_id, NULL::bigint AS analysis_id,
+           COALESCE(NULLIF(ov.kind, ''), 'function') AS kind,
+           ov.name, ov.demangled_name, ov.section,
+           ov.va, ov.rva, ov.file_offset, ov.size,
+           ov.pseudocode, ov.disasm, ov.signature,
+           COALESCE(NULLIF(ov.confidence, ''), 'observed') AS confidence,
+           COALESCE(NULLIF(ov.source, ''), 'ida') AS source,
+           '{}'::jsonb AS attrs
+    FROM re_task_symbol_overrides ov
+    WHERE ov.task_id = $5 AND ov.artifact_id = $1
+      AND NOT EXISTS (
+        SELECT 1 FROM re_symbols s2 WHERE s2.artifact_id = ov.artifact_id AND s2.va = ov.va
+      )
+) merged
+WHERE ($2 = '' OR kind = $2)
+  AND ($3 = '%' OR LOWER(name) LIKE $3 OR LOWER(demangled_name) LIKE $3)
+ORDER BY va ASC NULLS LAST, id ASC
+LIMIT $4`, artifactID, strings.TrimSpace(kind), qPattern, limit, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []re.Symbol{}
+	for rows.Next() {
+		s, err := scanRESymbol(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// GetRESymbol fetches a single symbol (including full pseudocode and disassembly) by ID,
+// overlaid with task-scoped symbol mutations when present.
+func (d *DB) GetRESymbol(taskID, artifactID, symbolID int64) (*re.Symbol, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	s, err := scanRESymbol(d.QueryRow(`
+SELECT s.id, s.artifact_id, s.analysis_id,
+       COALESCE(NULLIF(ov.kind, ''), s.kind),
+       COALESCE(NULLIF(ov.name, ''), s.name),
+       COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name),
+       COALESCE(NULLIF(ov.section, ''), s.section),
+       s.va,
+       COALESCE(ov.rva, s.rva),
+       COALESCE(ov.file_offset, s.file_offset),
+       CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END,
+       COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode),
+       COALESCE(NULLIF(ov.disasm, ''), s.disasm),
+       COALESCE(NULLIF(ov.signature, ''), s.signature),
+       COALESCE(NULLIF(ov.confidence, ''), s.confidence),
+       COALESCE(NULLIF(ov.source, ''), s.source),
+       s.attrs
+FROM re_symbols s
+LEFT JOIN re_task_symbol_overrides ov
+       ON ov.task_id = $3 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
+WHERE s.artifact_id = $1 AND s.id = $2`, artifactID, symbolID, taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrRESymbolNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// GetRESymbolByVA resolves a symbol by exact VA or by the innermost function span
+// [va, va+size) containing targetVA, overlaid with task-scoped symbol overrides.
+func (d *DB) GetRESymbolByVA(taskID, artifactID int64, targetVA uint64) (*re.Symbol, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	s, err := scanRESymbol(d.QueryRow(`
+SELECT id, artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size,
+       pseudocode, disasm, signature, confidence, source, attrs
+FROM (
+    SELECT s.id, s.artifact_id, s.analysis_id,
+           COALESCE(NULLIF(ov.kind, ''), s.kind) AS kind,
+           COALESCE(NULLIF(ov.name, ''), s.name) AS name,
+           COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name) AS demangled_name,
+           COALESCE(NULLIF(ov.section, ''), s.section) AS section,
+           s.va,
+           COALESCE(ov.rva, s.rva) AS rva,
+           COALESCE(ov.file_offset, s.file_offset) AS file_offset,
+           CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END AS size,
+           COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) AS pseudocode,
+           COALESCE(NULLIF(ov.disasm, ''), s.disasm) AS disasm,
+           COALESCE(NULLIF(ov.signature, ''), s.signature) AS signature,
+           COALESCE(NULLIF(ov.confidence, ''), s.confidence) AS confidence,
+           COALESCE(NULLIF(ov.source, ''), s.source) AS source,
+           s.attrs
+    FROM re_symbols s
+    LEFT JOIN re_task_symbol_overrides ov
+           ON ov.task_id = $3 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
+    WHERE s.artifact_id = $1 AND s.va IS NOT NULL
+    UNION ALL
+    SELECT 0::bigint AS id, ov.artifact_id, NULL::bigint AS analysis_id,
+           COALESCE(NULLIF(ov.kind, ''), 'function') AS kind,
+           ov.name, ov.demangled_name, ov.section,
+           ov.va, ov.rva, ov.file_offset, ov.size,
+           ov.pseudocode, ov.disasm, ov.signature,
+           COALESCE(NULLIF(ov.confidence, ''), 'observed') AS confidence,
+           COALESCE(NULLIF(ov.source, ''), 'ida') AS source,
+           '{}'::jsonb AS attrs
+    FROM re_task_symbol_overrides ov
+    WHERE ov.task_id = $3 AND ov.artifact_id = $1
+      AND NOT EXISTS (
+        SELECT 1 FROM re_symbols s2 WHERE s2.artifact_id = ov.artifact_id AND s2.va = ov.va
+      )
+) merged
+WHERE va = $2 OR (kind = 'function' AND size > 0 AND va <= $2 AND va + size > $2)
+ORDER BY CASE WHEN va = $2 THEN 0 ELSE 1 END ASC,
+         CASE WHEN kind = 'function' THEN 0 ELSE 1 END ASC,
+         size ASC
+LIMIT 1`, artifactID, int64(targetVA), taskID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrRESymbolNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// HydrateRESymbol persists lazily decompiled Hex-Rays pseudocode and disassembly
+// onto an existing symbol row so subsequent lookups return immediately from PG.
+func (d *DB) HydrateRESymbol(artifactID, symbolID int64, pseudocode, disasm, signature, source string) error {
+	_, err := d.Exec(`
+UPDATE re_symbols SET
+    pseudocode = COALESCE(NULLIF($1, ''), pseudocode),
+    disasm     = COALESCE(NULLIF($2, ''), disasm),
+    signature  = COALESCE(NULLIF($3, ''), signature),
+    source     = COALESCE(NULLIF($4, ''), source)
+WHERE artifact_id = $5 AND id = $6`,
+		utf8Clean(pseudocode), utf8Clean(disasm), utf8Clean(signature), utf8Clean(source), artifactID, symbolID)
+	return err
+}
+
+func scanRESymbol(row interface{ Scan(...any) error }) (re.Symbol, error) {
+	var (
+		s             re.Symbol
+		va, rva, foff sql.NullInt64
+		sz            int64
+		attrsRaw      []byte
+	)
+	err := row.Scan(&s.ID, &s.ArtifactID, &s.AnalysisID, &s.Kind, &s.Name, &s.DemangledName, &s.Section,
+		&va, &rva, &foff, &sz, &s.Pseudocode, &s.Disasm, &s.Signature, &s.Confidence, &s.Source, &attrsRaw)
+	if err != nil {
+		return s, err
+	}
+	s.VA = nullInt64ToUint64Ptr(va)
+	s.RVA = nullInt64ToUint64Ptr(rva)
+	s.FileOffset = nullInt64ToUint64Ptr(foff)
+	if sz > 0 {
+		s.Size = uint64(sz)
+	}
+	_ = json.Unmarshal(attrsRaw, &s.Attrs)
+	return s, nil
+}
+
+// ListREXrefs queries incoming/outgoing cross-references by VA or symbol name.
+func (d *DB) ListREXrefs(taskID, artifactID int64, targetVA *uint64, symbolName string, limit int) ([]re.Xref, error) {
+	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var vaFilter sql.NullInt64
+	if targetVA != nil {
+		vaFilter = sql.NullInt64{Int64: int64(*targetVA), Valid: true}
+	}
+	symFilter := strings.TrimSpace(symbolName)
+	rows, err := d.Query(`
+SELECT id, artifact_id, analysis_id, from_symbol, from_va, to_symbol, to_va, kind, resolution, source
+FROM re_xrefs
+WHERE artifact_id = $1
+  AND (task_id IS NULL OR task_id = $6)
+  AND (NOT $2::boolean OR from_va = $3 OR to_va = $3)
+  AND ($4 = '' OR LOWER(from_symbol) = LOWER($4) OR LOWER(to_symbol) = LOWER($4))
+ORDER BY id ASC
+LIMIT $5`, artifactID, vaFilter.Valid, vaFilter.Int64, symFilter, limit, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []re.Xref{}
+	for rows.Next() {
+		var (
+			x        re.Xref
+			fva, tva sql.NullInt64
+		)
+		if err := rows.Scan(&x.ID, &x.ArtifactID, &x.AnalysisID, &x.FromSymbol, &fva, &x.ToSymbol, &tva, &x.Kind, &x.Resolution, &x.Source); err != nil {
+			return nil, err
+		}
+		x.FromVA = nullInt64ToUint64Ptr(fva)
+		x.ToVA = nullInt64ToUint64Ptr(tva)
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// CreateREAnnotation validates and stores a persistent analyst/agent annotation.
+// Ordinary observation/hypothesis annotations remain lightweight; status="verified"
+// additionally verifies every cited traceable evidence_ref against PostgreSQL.
+func (d *DB) CreateREAnnotation(in re.Annotation) (*re.Annotation, error) {
+	in.Status = strings.ToLower(strings.TrimSpace(in.Status))
+	if in.Status == "" {
+		in.Status = re.StateObservation
+	}
+	if err := re.ValidateAnnotation(in); err != nil {
+		return nil, err
+	}
+	if _, _, err := d.GetTaskArtifact(in.TaskID, in.ArtifactID); err != nil {
+		return nil, err
+	}
+	if in.Status == re.StateVerified {
+		refs, err := re.ParseTraceableEvidenceRefs(in.EvidenceRef)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.verifyREAnnotationEvidenceRefs(in.TaskID, in.ArtifactID, refs, in.Comment); err != nil {
+			return nil, err
+		}
+		// Normalize stored evidence_ref to canonical form (e.g. "fact:42, analysis:3").
+		canon := make([]string, len(refs))
+		for i, r := range refs {
+			canon[i] = r.Raw
+		}
+		in.EvidenceRef = strings.Join(canon, ", ")
+	}
+	if in.Author == "" {
+		in.Author = "analyst"
+	}
+	err := d.QueryRow(`
+INSERT INTO re_annotations(task_id, artifact_id, symbol_id, va, rva, file_offset, renamed_to, label, comment, status, evidence_ref, author)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+RETURNING id, created_at, updated_at`,
+		in.TaskID, in.ArtifactID, in.SymbolID, uint64PtrToNullInt64(in.VA), uint64PtrToNullInt64(in.RVA),
+		uint64PtrToNullInt64(in.FileOffset), utf8Clean(in.RenamedTo), utf8Clean(in.Label), utf8Clean(in.Comment),
+		in.Status, utf8Clean(in.EvidenceRef), utf8Clean(in.Author),
+	).Scan(&in.ID, &in.CreatedAt, &in.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &in, nil
+}
+
+var (
+	reJSONArtifactIDPat = regexp.MustCompile(`"artifact_id"\s*:\s*(\d+)`)
+	reTextArtifactIDPat = regexp.MustCompile(`(?i)\bartifact(?:_id\s*=|\s*#|\s+id\s*=?\s*)(\d+)\b`)
+)
+
+type activityArtifactLinks struct {
+	ArtifactIDs          map[int64]bool
+	ExtractedArtifactIDs map[int64]bool
+	StageLinks           map[[2]int64]bool
+	Observation          string
+}
+
+func extractActivityArtifactLinks(metaRaw []byte, summary, detail string) activityArtifactLinks {
+	out := activityArtifactLinks{
+		ArtifactIDs:          map[int64]bool{},
+		ExtractedArtifactIDs: map[int64]bool{},
+		StageLinks:           map[[2]int64]bool{},
+	}
+	var m struct {
+		ArtifactID           int64   `json:"artifact_id"`
+		ArtifactIDs          []int64 `json:"artifact_ids"`
+		ExtractedArtifactIDs []int64 `json:"extracted_artifact_ids"`
+		Observation          string  `json:"observation"`
+		StageLinks           []struct {
+			From int64 `json:"from_artifact_id"`
+			To   int64 `json:"to_artifact_id"`
+		} `json:"stage_links"`
+	}
+	if len(metaRaw) > 0 {
+		_ = json.Unmarshal(metaRaw, &m)
+		if m.ArtifactID > 0 {
+			out.ArtifactIDs[m.ArtifactID] = true
+		}
+		for _, id := range m.ArtifactIDs {
+			if id > 0 {
+				out.ArtifactIDs[id] = true
+			}
+		}
+		for _, id := range m.ExtractedArtifactIDs {
+			if id > 0 {
+				out.ExtractedArtifactIDs[id] = true
+			}
+		}
+		for _, sl := range m.StageLinks {
+			if sl.From > 0 && sl.To > 0 {
+				out.StageLinks[[2]int64{sl.From, sl.To}] = true
+			}
+		}
+		out.Observation = strings.TrimSpace(m.Observation)
+	}
+	text := summary + "\n" + detail
+	for _, match := range reJSONArtifactIDPat.FindAllStringSubmatch(text, 32) {
+		if id, err := strconv.ParseInt(match[1], 10, 64); err == nil && id > 0 {
+			out.ArtifactIDs[id] = true
+		}
+	}
+	for _, match := range reTextArtifactIDPat.FindAllStringSubmatch(text, 32) {
+		if id, err := strconv.ParseInt(match[1], 10, 64); err == nil && id > 0 {
+			out.ArtifactIDs[id] = true
+		}
+	}
+	return out
+}
+
+func (d *DB) hasTaskArtifactLineage(taskID, fromArtID, toArtID int64) bool {
+	if fromArtID <= 0 || toArtID <= 0 {
+		return false
+	}
+	if fromArtID == toArtID {
+		return true
+	}
+	rows, err := d.Query(`SELECT artifact_id, parent_artifact_id FROM task_artifacts WHERE task_id = $1 AND parent_artifact_id IS NOT NULL`, taskID)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	parentOf := map[int64]int64{}
+	for rows.Next() {
+		var child, parent int64
+		if err := rows.Scan(&child, &parent); err == nil {
+			parentOf[child] = parent
+		}
+	}
+	// Check ancestor chain in either direction (A -> ... -> B or B -> ... -> A), max 8 hops
+	walk := func(start, goal int64) bool {
+		cur := start
+		for hop := 0; hop < 8; hop++ {
+			p, ok := parentOf[cur]
+			if !ok || p <= 0 {
+				return false
+			}
+			if p == goal {
+				return true
+			}
+			cur = p
+		}
+		return false
+	}
+	return walk(toArtID, fromArtID) || walk(fromArtID, toArtID)
+}
+
+// verifyREAnnotationEvidenceRefs checks that every traceable reference cited by
+// a status="verified" annotation exists in storage for this task/artifact and
+// meets the same provenance bar as prove_goal. For activity:<id>, verifies that
+// the activity observed targetArtifactID directly OR has a verifiable cross-stage
+// lineage / data-flow bridge (A -> B) to targetArtifactID.
+func (d *DB) verifyREAnnotationEvidenceRefs(taskID, artifactID int64, refs []re.TraceableEvidenceRef, comment string) error {
+	targetArt, _, err := d.GetTaskArtifact(taskID, artifactID)
+	if err != nil {
+		return err
+	}
+
+	// Pre-collect any verified facts cited alongside activity refs so cross-stage
+	// data-flow bridges documented in a co-cited verified fact are recognized.
+	verifiedFactTexts := make([]string, 0, len(refs))
+
+	for _, ref := range refs {
+		if ref.Kind != "fact" {
+			continue
+		}
+		var state string
+		var payload []byte
+		err := d.QueryRow(`
+SELECT n.state, n.payload
+FROM exploration_nodes n
+JOIN tasks t ON t.exploration_id = n.exploration_id
+WHERE t.id = $1 AND n.id = $2 AND n.kind = 'fact'`, taskID, ref.ID).Scan(&state, &payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("verified annotation rejected: %s not found in task %d (keep status=\"hypothesis\" or cite a recorded fact:<id>)", ref.Raw, taskID)
+		}
+		if err != nil {
+			return fmt.Errorf("verify %s: %w", ref.Raw, err)
+		}
+		if state == "origin" || state == "dismissed" {
+			return fmt.Errorf("verified annotation rejected: %s has state %q and cannot verify a conclusion", ref.Raw, state)
+		}
+		fc := re.ClassifyFactPayload(payload)
+		if fc.Tier != re.FactTierVerified {
+			return fmt.Errorf("verified annotation rejected: %s is %s (confidence=%q, source=%q, provenance=%q); cite an observed tool_output/operator_input fact with verified provenance, or keep status=\"hypothesis\"",
+				ref.Raw, fc.Tier, nzDefault(fc.Confidence, "unknown"), nzDefault(fc.Source, "unknown"), nzDefault(fc.Provenance, "unknown"))
+		}
+		verifiedFactTexts = append(verifiedFactTexts, string(payload))
+	}
+
+	for _, ref := range refs {
+		switch ref.Kind {
+		case "fact":
+			// Already validated above.
+		case "activity":
+			var tool, summary, detail string
+			var metaRaw []byte
+			var isError bool
+			err := d.QueryRow(`
+SELECT COALESCE(a.tool,''), COALESCE(a.summary,''), COALESCE(a.detail,''), COALESCE(a.metadata,'{}'::jsonb), a.is_error
+FROM activity a
+JOIN tasks t ON t.exploration_id = a.exploration_id
+WHERE t.id = $1 AND a.id = $2`, taskID, ref.ID).Scan(&tool, &summary, &detail, &metaRaw, &isError)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("verified annotation rejected: %s not found in task %d recorded activities", ref.Raw, taskID)
+			}
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", ref.Raw, err)
+			}
+			if isError {
+				return fmt.Errorf("verified annotation rejected: %s failed with is_error=true and cannot verify a conclusion", ref.Raw)
+			}
+			links := extractActivityArtifactLinks(metaRaw, summary, detail)
+			actTextLower := strings.ToLower(summary + "\n" + detail)
+			shaPrefix := ""
+			if targetArt != nil && len(targetArt.SHA256) >= 12 {
+				shaPrefix = strings.ToLower(targetArt.SHA256[:12])
+			}
+
+			// 1. Direct single-stage match on target artifact
+			if links.ArtifactIDs[artifactID] || links.ExtractedArtifactIDs[artifactID] ||
+				(shaPrefix != "" && strings.Contains(actTextLower, shaPrefix)) {
+				continue
+			}
+
+			// 2. Unlinked activity (no artifact association recorded) -> reject for verified (still allowed for hypothesis!)
+			if len(links.ArtifactIDs) == 0 && len(links.ExtractedArtifactIDs) == 0 {
+				return fmt.Errorf("verified annotation rejected: %s (%s) carries no artifact/stage link to artifact #%d (keep status=\"hypothesis\" for unlinked notes, or cite an activity that observed artifact #%d)",
+					ref.Raw, nzDefault(tool, "activity"), artifactID, artifactID)
+			}
+
+			// 3. Cross-stage reference (activity observed stage A, annotation targets stage B):
+			// allow only when A -> B lineage or explicit stage_links/data-flow bridge exists!
+			crossStageOK := false
+			var srcIDs []int64
+			for srcID := range links.ArtifactIDs {
+				srcIDs = append(srcIDs, srcID)
+				if links.StageLinks[[2]int64{srcID, artifactID}] {
+					crossStageOK = true
+					break
+				}
+				if d.hasTaskArtifactLineage(taskID, srcID, artifactID) {
+					crossStageOK = true
+					break
+				}
+				// Check if a co-cited verified fact explicitly links both stage A and stage B
+				for _, ft := range verifiedFactTexts {
+					fl := strings.ToLower(ft)
+					mentionsSrc := strings.Contains(fl, fmt.Sprintf("artifact #%d", srcID)) ||
+						strings.Contains(fl, fmt.Sprintf("artifact_id=%d", srcID)) ||
+						strings.Contains(fl, fmt.Sprintf(`"artifact_id":%d`, srcID))
+					mentionsDst := strings.Contains(fl, fmt.Sprintf("artifact #%d", artifactID)) ||
+						strings.Contains(fl, fmt.Sprintf("artifact_id=%d", artifactID)) ||
+						strings.Contains(fl, fmt.Sprintf(`"artifact_id":%d`, artifactID)) ||
+						(shaPrefix != "" && strings.Contains(fl, shaPrefix))
+					if mentionsSrc && mentionsDst {
+						crossStageOK = true
+						break
+					}
+				}
+				if crossStageOK {
+					break
+				}
+			}
+			_ = comment
+			if !crossStageOK {
+				return fmt.Errorf("verified annotation rejected: %s observed artifact(s) %v which have no verified lineage or data-flow link to target artifact #%d (keep status=\"hypothesis\" or establish cross-stage A -> B provenance)",
+					ref.Raw, srcIDs, artifactID)
+			}
+		case "analysis":
+			var exists int
+			err := d.QueryRow(`
+SELECT 1
+FROM re_analysis_records
+WHERE id = $1 AND artifact_id = $2 AND (task_id IS NULL OR task_id = $3)`, ref.ID, artifactID, taskID).Scan(&exists)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("verified annotation rejected: %s not found for task %d artifact %d", ref.Raw, taskID, artifactID)
+			}
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", ref.Raw, err)
+			}
+		case "finding":
+			var status string
+			err := d.QueryRow(`
+SELECT COALESCE(status, '')
+FROM findings
+WHERE id = $1 AND task_id = $2`, ref.ID, taskID).Scan(&status)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("verified annotation rejected: %s not found in task %d", ref.Raw, taskID)
+			}
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", ref.Raw, err)
+			}
+			if FindingStatusInvalidatesGoal(status) {
+				return fmt.Errorf("verified annotation rejected: %s has triage status %q and cannot verify a conclusion", ref.Raw, status)
+			}
+		case "binding":
+			var exists int
+			err := d.QueryRow(`
+SELECT 1
+FROM finding_artifact_bindings
+WHERE id = $1 AND artifact_id = $2`, ref.ID, artifactID).Scan(&exists)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("verified annotation rejected: %s not found for artifact %d", ref.Raw, artifactID)
+			}
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", ref.Raw, err)
+			}
+		default:
+			return fmt.Errorf("verified annotation rejected: unsupported evidence_ref %q", ref.Raw)
+		}
+	}
+	return nil
+}
+
+// ListREAnnotations lists annotations for a task (optionally narrowed to one artifact).
+func (d *DB) ListREAnnotations(taskID, artifactID int64) ([]re.Annotation, error) {
+	rows, err := d.Query(`
+SELECT id, task_id, artifact_id, symbol_id, va, rva, file_offset, renamed_to, label, comment, status, evidence_ref, author, created_at, updated_at
+FROM re_annotations
+WHERE task_id = $1 AND ($2 <= 0 OR artifact_id = $2)
+ORDER BY updated_at DESC, id DESC`, taskID, artifactID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []re.Annotation{}
+	for rows.Next() {
+		var (
+			a             re.Annotation
+			va, rva, foff sql.NullInt64
+		)
+		if err := rows.Scan(&a.ID, &a.TaskID, &a.ArtifactID, &a.SymbolID, &va, &rva, &foff,
+			&a.RenamedTo, &a.Label, &a.Comment, &a.Status, &a.EvidenceRef, &a.Author, &a.CreatedAt, &a.UpdatedAt); err != nil {
+			return nil, err
+		}
+		a.VA = nullInt64ToUint64Ptr(va)
+		a.RVA = nullInt64ToUint64Ptr(rva)
+		a.FileOffset = nullInt64ToUint64Ptr(foff)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// DeleteREAnnotation deletes one task-scoped annotation.
+func (d *DB) DeleteREAnnotation(taskID, annotationID int64) (bool, error) {
+	res, err := d.Exec(`DELETE FROM re_annotations WHERE id=$1 AND task_id=$2`, annotationID, taskID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// BindFindingArtifact attaches binary coordinate / excerpt provenance to a standalone finding.
+func (d *DB) BindFindingArtifact(taskID int64, b re.FindingArtifactBinding) (*re.FindingArtifactBinding, error) {
+	if taskID > 0 {
+		if _, _, err := d.GetTaskArtifact(taskID, b.ArtifactID); err != nil {
+			return nil, err
+		}
+	}
+	if b.Role == "" {
+		b.Role = "proof"
+	}
+	switch b.Role {
+	case "proof", "supporting", "unpatched_baseline", "patched_target":
+	default:
+		return nil, fmt.Errorf("invalid artifact binding role %q", b.Role)
+	}
+	if b.VA == nil && b.RVA == nil && b.FileOffset == nil && strings.TrimSpace(b.SymbolName) == "" {
+		return nil, errors.New("artifact binding requires at least one coordinate (va, rva, file_offset, or symbol_name)")
+	}
+	err := d.QueryRow(`
+INSERT INTO finding_artifact_bindings(finding_id, artifact_id, role, symbol_name, va, rva, file_offset, byte_len, excerpt, provider, note, position)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
+        COALESCE((SELECT MAX(position)+1 FROM finding_artifact_bindings WHERE finding_id=$1), 0))
+RETURNING id, position`,
+		b.FindingID, b.ArtifactID, b.Role, utf8Clean(b.SymbolName),
+		uint64PtrToNullInt64(b.VA), uint64PtrToNullInt64(b.RVA), uint64PtrToNullInt64(b.FileOffset),
+		b.ByteLen, utf8Clean(b.Excerpt), nzDefault(b.Provider, "go-native"), utf8Clean(b.Note),
+	).Scan(&b.ID, &b.Position)
+	if err != nil {
+		return nil, err
+	}
+	// Bump findings.evidence_version so stale report detection works identically to traffic bindings.
+	_, _ = d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id = $1`, b.FindingID)
+	return &b, nil
+}
+
+// ListFindingArtifactBindings lists all artifact provenance bindings for findingID.
+func (d *DB) ListFindingArtifactBindings(findingID int64) ([]re.FindingArtifactBinding, error) {
+	rows, err := d.Query(`
+SELECT b.id, b.finding_id, b.artifact_id, a.sha256, a.filename, b.role, b.symbol_name,
+       b.va, b.rva, b.file_offset, b.byte_len, b.excerpt, b.provider, b.note, b.position
+FROM finding_artifact_bindings b
+JOIN re_artifacts a ON a.id = b.artifact_id
+WHERE b.finding_id = $1
+ORDER BY b.position ASC, b.id ASC`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []re.FindingArtifactBinding{}
+	for rows.Next() {
+		var (
+			b             re.FindingArtifactBinding
+			va, rva, foff sql.NullInt64
+		)
+		if err := rows.Scan(&b.ID, &b.FindingID, &b.ArtifactID, &b.ArtifactSHA, &b.Filename,
+			&b.Role, &b.SymbolName, &va, &rva, &foff, &b.ByteLen, &b.Excerpt, &b.Provider, &b.Note, &b.Position); err != nil {
+			return nil, err
+		}
+		b.VA = nullInt64ToUint64Ptr(va)
+		b.RVA = nullInt64ToUint64Ptr(rva)
+		b.FileOffset = nullInt64ToUint64Ptr(foff)
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// VerifyREFindingProofForNode verifies whether an RE finding node has at least
+// one bound artifact belonging to taskID with concrete binary coordinates.
+func (s *ExplorationStore) VerifyREFindingProofForNode(ctx context.Context, taskID, nodeID int64) (*FindingProofCheck, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("exploration store is unavailable")
+	}
+	var findingID int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&findingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return &FindingProofCheck{
+			Proven: false,
+			Reason: "no standalone finding row exists for this node",
+		}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var matched int
+	err = s.db.QueryRowContext(ctx, `
+SELECT count(*)
+FROM finding_artifact_bindings b
+JOIN task_artifacts ta ON ta.artifact_id = b.artifact_id AND ta.task_id = $2
+WHERE b.finding_id = $1
+  AND (b.va IS NOT NULL OR b.rva IS NOT NULL OR b.file_offset IS NOT NULL OR b.symbol_name <> '')`,
+		findingID, taskID).Scan(&matched)
+	if err != nil {
+		return nil, err
+	}
+	if matched == 0 {
+		return &FindingProofCheck{
+			Proven:    false,
+			FindingID: findingID,
+			Reason:    "RE finding has no bound task artifact evidence (use re_bind_finding_artifact with VA/RVA/file_offset/symbol)",
+		}, nil
+	}
+	return &FindingProofCheck{
+		Proven:    true,
+		FindingID: findingID,
+	}, nil
+}
+
+func nzDefault(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(s)
+}

@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgTile" x1="20" y1="8" x2="492" y2="504" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2952FA"/>
+      <stop offset="48%" stop-color="#5B44F5"/>
+      <stop offset="100%" stop-color="#9B38F5"/>
+    </linearGradient>
+    <radialGradient id="bgSheen" cx="28%" cy="14%" r="76%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="54%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#0A0624" stop-opacity="0.18"/>
+    </radialGradient>
+    <linearGradient id="wBack" x1="301" y1="178" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCE4FF"/>
+      <stop offset="100%" stop-color="#B8C3FF"/>
+    </linearGradient>
+    <linearGradient id="wShadow" x1="278" y1="218" x2="256" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22126E" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#22126E" stop-opacity="0.54"/>
+    </linearGradient>
+    <linearGradient id="wMid" x1="120" y1="170" x2="430" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#ECF0FF"/>
+    </linearGradient>
+    <linearGradient id="wFront" x1="160" y1="160" x2="310" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F7F9FF"/>
+    </linearGradient>
+    <linearGradient id="wSubtle" x1="121" y1="352" x2="211" y2="224" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E1E9FF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <filter id="markDrop" x="-10%" y="-15%" width="120%" height="135%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#140948" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed 512x512 squircle matching native Windows 11 / Claude footprint -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bgTile)"/>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bgSheen)"/>
+  <rect x="1.5" y="1.5" width="509" height="509" rx="110.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="3"/>
+
+  <g transform="translate(256 256) scale(1.06 1.19) translate(-256 -256)" filter="url(#markDrop)" stroke-linejoin="round">
+    <!-- Back underpass + crease shadow -->
+    <polygon points="290.60,160.00 245.61,237.99 266.39,274.01 311.40,196.00" fill="url(#wBack)"/>
+    <polygon points="264.08,205.97 245.61,237.99 266.39,274.01 284.86,241.99" fill="url(#wShadow)"/>
+
+    <!-- Detached reverse-fold stub -->
+    <polygon points="226.56,271.01 211.00,297.98 211.00,352.00 221.40,352.00 247.34,307.03" fill="#CED7FF"/>
+
+    <!-- Left outer hex wall -->
+    <polygon points="121.00,297.98 96.78,256.00 55.22,256.00 110.60,352.00 121.00,352.00" fill="url(#wSubtle)" stroke="url(#wSubtle)" stroke-width="0.9"/>
+    <polygon points="96.78,256.00 131.40,196.00 110.60,160.00 55.22,256.00" fill="url(#wMid)" stroke="url(#wMid)" stroke-width="0.9"/>
+
+    <!-- Right outer hex loop -->
+    <polygon points="401.40,160.00 290.60,160.00 311.40,196.00 380.60,196.00" fill="url(#wMid)" stroke="url(#wMid)" stroke-width="0.9"/>
+    <polygon points="456.78,256.00 401.40,160.00 380.60,196.00 415.22,256.00" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="0.9"/>
+    <polygon points="401.40,352.00 456.78,256.00 415.22,256.00 380.60,316.00" fill="#F2F5FF" stroke="#F2F5FF" stroke-width="0.9"/>
+    <polygon points="290.60,352.00 401.40,352.00 380.60,316.00 311.40,316.00" fill="#E6ECFF" stroke="#E6ECFF" stroke-width="0.9"/>
+
+    <!-- Signature ARTEX Λ peak inside left hexagon -->
+    <polygon points="211.00,297.98 168.32,224.00 166.00,224.00 166.00,292.02 200.60,352.00 211.00,352.00" fill="#E8EEFF" stroke="#E8EEFF" stroke-width="0.9"/>
+    <polygon points="166.00,224.00 163.68,224.00 121.00,297.98 121.00,352.00 131.40,352.00 166.00,292.02" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="0.9"/>
+
+    <!-- Front sweeping diagonal strap OVER center -->
+    <polygon points="131.40,196.00 200.60,196.00 221.40,160.00 110.60,160.00" fill="url(#wFront)" stroke="url(#wFront)" stroke-width="0.9"/>
+    <polygon points="200.60,196.00 290.60,352.00 311.40,316.00 221.40,160.00" fill="url(#wFront)" stroke="url(#wFront)" stroke-width="0.9"/>
+  </g>
+</svg>
