@@ -110,6 +110,15 @@ func probeTool(ctx context.Context, t *ToolTest) error {
 		}
 		return errors.New("missing Ghidra application.version")
 	}
+	if t.Adapter == "ilspy" && strings.EqualFold(filepath.Base(t.Path), "dnSpy.Console.exe") {
+		version, err := launcherVersion(t.Path)
+		if err != nil {
+			return fmt.Errorf("dnSpy launcher: %w", err)
+		}
+		t.Version = version
+		t.Detail = "Windows launcher version read from file"
+		return nil
+	}
 	flag := "--version"
 	if t.Adapter == "rizin" {
 		flag = "-v"
