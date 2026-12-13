@@ -1,36 +1,38 @@
-<p align="center">
-  <img src="web/public/logo.png" alt="REartex logo" width="104">
-</p>
+<div align="center">
+
+<img src="web/public/logo.png" width="84" alt="REartex logo" />
 
 # REartex
 
-**Curious how I built REartex?** [Read the full story on my blog](https://sonvh2511.github.io/post/?slug=blog4) (in Vietnamese) to see how the Exploration Graph works and how I connected AI agents through MCP.
+**Reverse engineering for analysts and AI agents.**
 
-**A reverse engineering workspace for analysts and AI agents.** REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with static file inspection, a code viewer, and a shared record of what each analyst or agent found.
+Map a program’s execution, trace each finding back to the bytes, and hand the investigation to another analyst or agent.
 
-A task can start with a single file and a question. As you work, you can trace a conclusion back to the exact artifact, address, tool output, and annotation behind it. Another analyst can pick up the same task through the web UI, the command line, or an MCP client.
+[![License](https://img.shields.io/badge/license-AGPL--3.0-6b34db)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8)](go.mod)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)](docker-compose.yml)
+[![MCP](https://img.shields.io/badge/MCP-stdio-218759)](cmd/reartex-mcp/)
 
-[Quick start](#quick-start) · [First task](#first-task) · [Toolchain](#toolchain) · [Agent handoff](#agent-handoff) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
-## What you can inspect
+**[How I built REartex](https://sonvh2511.github.io/post/?slug=blog4)** · Read the design story on my blog (in Vietnamese).
 
-| Question | Where to look |
-| --- | --- |
-| Which file produced this result? | **Artifacts & metadata** shows file identity, SHA-256, sections, strings, bytes, and analysis history. Track extracted files alongside their parents. |
-| What does this function do? | **Functions & annotations** brings together symbols, cross-references, disassembly, available pseudocode, and notes at specific addresses. |
-| In what order do the stages run? | **Binary topology** displays relationships between artifacts and functions, plus a saved **Execution Flow** when one has been recorded. |
-| What has already been tried? | **Exploration graph** connects the work an agent planned with the observations and findings it recorded. |
-| What can I share with a reviewer? | **Findings** and **Report** collect conclusions and their supporting evidence. |
+</div>
 
-The built-in Go inspector recognizes formats including PE, ELF, Mach-O, WebAssembly, archives, and several firmware containers. The available metadata depends on the format. External analyzers can add function boundaries, cross-references, and pseudocode. You can also import an existing analysis as JSON.
+---
+
+REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted workspace for binary analysis. Each task keeps the files, analysis history, annotations and evidence together, so a reviewer can check a conclusion without replaying the entire session.
+
+- **Execution Flow** maps the stages of a program, including branches and the evidence for each transition.
+- **Exploration Graph** connects goals, work in progress, observations and findings.
+- **Binary topology** lets you follow a call across modules and open the corresponding code.
+- **Agent handoff** lets a new reviewer pick up the same task through the web UI, CLI or MCP.
+
+---
 
 ## Quick start
 
-### Inspect a sample locally
-
-This example uses only Go and the repository's [synthetic PE fixture](re/fixtures.go). It builds a small DLL as data, inspects it in memory, and writes a copy for the UI walkthrough. The DLL is never loaded or executed.
-
-Use Go 1.26.11 or later. Start in a fresh checkout and create an empty directory for the example.
+Already running REartex? [Create your first task](#first-task). For a local example with no database or model, use Go 1.26.11 or later to inspect the [synthetic DLL](re/fixtures.go).
 
 ```sh
 git clone https://github.com/SonVH2511/REartex.git
@@ -38,8 +40,8 @@ cd REartex
 mkdir example
 ```
 
-<details open>
-<summary>Save the following as <code>example/main.go</code></summary>
+<details>
+<summary>Save the sample as <code>example/main.go</code> and check the expected output</summary>
 
 ```go
 package main
@@ -73,14 +75,7 @@ func main() {
 }
 ```
 
-</details>
-
-Run the example in that directory. The import path follows the module name in [go.mod](go.mod).
-
-```sh
-cd example
-go run .
-```
+The import path follows [go.mod](go.mod). The sample builds the DLL as data and inspects it without executing it.
 
 Expected output
 
@@ -92,9 +87,111 @@ File offset 0x400 maps to .text at 0x180001000
 
 The section table places `.text` at file offset `0x400` and relative virtual address (RVA) `0x1000`. Adding the image base `0x180000000` gives virtual address (VA) `0x180001000`. All three coordinates point to the start of the same instruction sequence. Recording the address type makes a note reproducible across viewers.
 
-### Open the workspace
+</details>
 
-For the remaining steps, use a running workspace. The Go service stores task records in PostgreSQL and serves the web UI at [127.0.0.1:8787](http://127.0.0.1:8787) by default. The standalone example above works before you configure a database or a model.
+```sh
+cd example
+go run .
+```
+
+The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` at `0x180001000`. To open the file in the web UI, see [Installation](#installation).
+
+## Screenshots
+
+Open an image at full size to read the labels. The Vault screenshots show a recorded task with the answer redacted. The smaller examples use the DLL from the quick start.
+
+| Execution Flow · Vault | Artifacts & metadata |
+| :---: | :---: |
+| <img src="docs/images/reartex/vault-flow.webp" width="460" alt="All 11 stages and transitions across three phases"> | <img src="docs/images/reartex/metadata.png" width="460" alt="File identity, address mapping and analysis history"> |
+
+| Exploration Graph · Vault | Call Chain · Vault |
+| :---: | :---: |
+| <img src="docs/images/reartex/vault-exploration.webp" width="460" alt="The Vault investigation with goals, intents, facts and findings"> | <img src="docs/images/reartex/vault-chain.webp" width="460" alt="Callers and outgoing references around BN_mod_inverse"> |
+
+| Call Map · Vault | Intent & activity trace |
+| :---: | :---: |
+| <img src="docs/images/reartex/vault-map.webp" width="460" alt="All 10 modules including helpers and standalone modules"> | <img src="docs/images/reartex/intent.png" width="460" alt="Tool output and evidence attached to a completed intent"> |
+
+| Functions & annotations · Vault | Report editor & preview |
+| :---: | :---: |
+| <img src="docs/images/reartex/vault-workspace.webp" width="460" alt="A function graph alongside IDA pseudocode"> | <img src="docs/images/reartex/report.png" width="460" alt="Markdown draft with its rendered report"> |
+
+<details>
+<summary>More screenshots (sections, strings, bytes, annotations, evidence and toolchain)</summary>
+
+| Sections | Strings |
+| :---: | :---: |
+| <img src="docs/images/reartex/sections.png" width="460" alt="Section names, virtual addresses and file offsets"> | <img src="docs/images/reartex/strings.png" width="460" alt="The export name at file offset 0x650"> |
+
+| Byte viewer | Disassembly & pseudocode |
+| :---: | :---: |
+| <img src="docs/images/reartex/bytes.png" width="460" alt="A byte slice at offset 0x400"> | <img src="docs/images/reartex/code-viewer.png" width="460" alt="Assembly and annotated pseudocode for fixture_add"> |
+
+| Execution Flow · fixture.dll | Exploration Graph · fixture.dll |
+| :---: | :---: |
+| <img src="docs/images/reartex/execution-flow.png" width="460" alt="The three stages of the addition example"> | <img src="docs/images/reartex/exploration.png" width="460" alt="The offset check leads to an observation and a finding"> |
+
+| Finding & evidence | RE Toolchain |
+| :---: | :---: |
+| <img src="docs/images/reartex/finding.png" width="460" alt="A finding bound to four bytes of the sample"> | <img src="docs/images/reartex/toolchain.png" width="460" alt="Unsaved example configuration with the current installation path hidden"> |
+
+</details>
+
+## How it works
+
+### Execution Flow and Exploration Graph
+
+**Execution Flow** records what the program does. In Vault, the analyst mapped 11 stages and 11 transitions across three phases. Two checks lead to one rejection path. The flow records that ordering and the evidence supporting it. A new task starts with an empty flow.
+
+**Exploration Graph** records how the team reached those conclusions. Vault’s 25 nodes capture parallel lines of inquiry. Select an intent to see what ran, what it produced and which observations led to the next step.
+
+### Agent handoff
+
+The built-in planner and workers use the model configured under **System → LLM**. The internal engine stays idle until a model is available. An external agent can read the same task through the Model Context Protocol (MCP) bridge or the HTTP API. Its client still controls its own conversation, instructions, and tool permissions.
+
+![The web workspace, MCP bridge and CLI connect to the REartex API. The API and internal workers share a task record that feeds the next reviewer's handoff.](docs/images/reartex/agent-handoff.svg)
+
+The web UI, CLI, and MCP bridge all use the REartex API. Internal workers read and update the same task record. A reviewer can switch clients and pick up the saved work, including the evidence behind each claim. Private chat history and terminal output stay with the original client unless someone records them in the task.
+
+For a single-agent review, pause the task's internal worker loop and check that active work has finished before handing it to an external agent. A parent agent can review the result when the client supports that workflow.
+
+### What survives a handoff
+
+| Record | What the next reviewer learns |
+| --- | --- |
+| Goal | What needs to be established and which questions remain open. |
+| Intent | What a worker set out to do and its current state. |
+| Activity | Which operation ran, its output, and where the execution took place. |
+| Fact | An observation or inference, its evidence, and any limits on the claim. |
+| Finding | A conclusion worth reporting, together with the evidence the reviewer can inspect. |
+
+A handoff summarizes the task and can paginate older records. Follow an activity ID to read the original output. The label `backend_executed` records where an operation ran. The reviewer still needs to check whether its output supports the conclusion. A result submitted by an outside client carries `external_reported` provenance.
+
+For example, the sample's export table supports the statement “the DLL exports `fixture_add`.” The name alone says little about the function's behavior. A useful handoff identifies the exact bytes inspected and which part of the interpretation still needs review.
+
+## Features
+
+### Binary topology
+
+- **Call Map** groups functions by artifact. Choose **All Stages** and click the **noise hidden** count to reveal helper functions. Vault shows all 10 modules in this view. **Focus key flow** restores the smaller view.
+- **Call Chain** shows a function between its callers and its outgoing references. Select a card and choose **Focus Call Chain** to follow a different function.
+- **Functions & annotations** places the control-flow graph beside the available pseudocode. In the Vault screenshot, the selected artifact has 11,892 symbols. The pseudocode comes from IDA.
+
+### Artifacts and evidence
+
+- **Static inspection** recognizes PE, ELF, Mach-O, WebAssembly, archives and several firmware containers. Available fields vary by format. Import existing analysis as JSON or use a configured analyzer for additional symbols and cross-references.
+- **Findings** can include the file hash, address, byte range and tool output. Open **Details** to check those references.
+- **Client Report** shows the Markdown source and the rendered report side by side.
+
+### Solver results
+
+The solver supports `python`, `sage`, and `wsl_python` when those runtimes are available on the backend. By default, a calculation that exceeds the 30-second synchronous wait window continues as a background job. If the response has `promoted: true`, use the returned job ID to check progress before starting another run.
+
+Resuming a calculation depends on the script saving and reading its checkpoint. The job record alone cannot reconstruct variables held only in memory. Check the reported isolation backend for each run. The task's **Offline** setting describes its network policy, while the runtime's isolation fields describe the OS protections applied to that calculation.
+
+## Installation
+
+The Go service stores task records in PostgreSQL and serves the web UI at [127.0.0.1:8787](http://127.0.0.1:8787) by default. The [quick start](#quick-start) also works independently of the web service.
 
 | If you use | Check before opening the UI |
 | --- | --- |
@@ -119,11 +216,14 @@ On first use, the server prints a one-time setup token to its console. Open [the
 
 **Expected result** — `fixture_add` has RVA `0x1000`. Its first four bytes at file offset `0x400` are `8D 04 11 C3`. You can check all four values against the [fixture builder](re/fixtures.go).
 
-### Reading the graphs
+<details>
+<summary>Follow the export from its name to the instructions</summary>
 
-The **Exploration graph** records the investigation. The **Call Map** in Binary topology shows which functions reference one another. **Execution Flow** records the proposed order of stages, with evidence for the stages and transitions. A call relationship alone leaves the order and branch conditions open.
+**Strings** finds the name `fixture_add` at offset `0x650` in `.rdata`. The export table points to RVA `0x1000`. In **Sections**, choose **Hex** on the `.text` row to open the code at offset `0x400`.
 
-For example, if two functions read a header, the Call Map can show both readers. A claim that one runs first needs separate evidence, such as the caller's control flow. An empty Execution Flow means the task has no saved flow yet.
+The first three bytes encode `lea eax, [rcx + rdx]`. The last byte is `ret`. The caller receives the low 32 bits of the sum. Compare the result with the [screenshots](#screenshots), which include imported disassembly, hand-written pseudocode and an analyst-authored flow.
+
+</details>
 
 ## Toolchain
 
@@ -132,6 +232,8 @@ Open **System → Tools → RE Toolchain** to see the active backend and UI revi
 ### Switch IDA versions
 
 Suppose 9.4 is active and 9.5 is installed alongside it.
+
+The [toolchain screenshot](#screenshots) shows an unsaved example with the current path hidden. Check the version returned by **Test** before applying a change.
 
 1. Open the IDA entry. Give the configuration a display name and enter the full path to the new `idat` or `idat64` executable.
 2. Click **Test**. REartex sends the bundled fixture to that executable and reads the kernel version and exported functions. The result separately indicates whether Hex-Rays returned pseudocode.
@@ -148,38 +250,7 @@ Each adapter has one active override. **Add tool** lets you configure a supporte
 
 Install optional analyzers separately under their respective licenses. For automatic discovery of static tools, REartex checks tool-specific settings such as `IDA_DIR`, then PATH and the directories in `ARTEX_TOOLS_DIR`. The [provider catalog](re/providers.go) lists supported executable names and discovery rules. A package installed in Windows Python may be absent from a WSL environment. Check the particular runtime selected for the task.
 
-## Agent handoff
-
-The built-in planner and workers use the model configured under **System → LLM**. The internal engine stays idle until a model is available. An external agent can read the same task through the Model Context Protocol (MCP) bridge or the HTTP API. Its client still controls its own conversation, instructions, and tool permissions.
-
-```mermaid
-flowchart LR
-    A[Analyst] --> UI[Web workspace]
-    P[External agent] --> M[MCP bridge]
-    C[CLI] --> API[REartex API]
-    M --> API
-    UI --> API
-    API --> T[(Task record)]
-    W[Internal workers] <--> T
-    T --> H[Handoff summary]
-    H --> R[Next reviewer]
-```
-
-For a single-agent review, pause the task's internal worker loop and check that active work has finished before handing it to an external agent. A parent agent can review the result when the client supports that workflow.
-
-### What survives a handoff
-
-| Record | What the next reviewer learns |
-| --- | --- |
-| Goal | What needs to be established and which questions remain open. |
-| Intent | What a worker set out to do and its current state. |
-| Activity | Which operation ran, its output, and where the execution took place. |
-| Fact | An observation or inference, its evidence, and any limits on the claim. |
-| Finding | A conclusion worth reporting, together with the evidence the reviewer can inspect. |
-
-A handoff summarizes the task and can paginate older records. Follow an activity ID to read the original output. The label `backend_executed` records where an operation ran. The reviewer still needs to check whether its output supports the conclusion. A result submitted by an outside client carries `external_reported` provenance.
-
-For example, the sample's export table supports the statement “the DLL exports `fixture_add`.” The name alone says little about the function's behavior. A useful handoff identifies the exact bytes inspected and which part of the interpretation still needs review.
+## External agents
 
 ### Read a task through MCP
 
@@ -217,12 +288,6 @@ python scripts/reartex_cli.py solver-env --task 42
 ```
 
 For an HTTP client, the authenticated server publishes the manual at `GET /api/brain/docs` and the OpenAPI document at `GET /api/openapi.json`. The [API guide](skills/re-artex-api/SKILL.md) covers the request fields and evidence references.
-
-### Solver results
-
-The solver supports `python`, `sage`, and `wsl_python` when those runtimes are available on the backend. By default, a calculation that exceeds the 30-second synchronous wait window continues as a background job. If the response has `promoted: true`, use the returned job ID to check progress before starting another run.
-
-Resuming a calculation depends on the script saving and reading its checkpoint. The job record alone cannot reconstruct variables held only in memory. Check the reported isolation backend for each run. The task's **Offline** setting describes its network policy, while the runtime's isolation fields describe the OS protections applied to that calculation.
 
 ## Configuration
 

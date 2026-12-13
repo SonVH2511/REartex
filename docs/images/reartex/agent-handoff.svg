@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 430" width="1080" height="430" role="img" aria-labelledby="title desc">
+  <title id="title">How a REartex task changes hands</title>
+  <desc id="desc">Analysts use the web workspace, external agents use the MCP bridge, and scripts use the CLI. These clients call the REartex API. Internal workers and the API read and write the same task record. A handoff summarizes the stored evidence and open questions for the next reviewer.</desc>
+  <defs>
+    <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse">
+      <path fill="#94a3b8" d="M0 0 8 4 0 8Z"/>
+    </marker>
+    <style>
+      text { font: 500 20px 'Segoe UI', Helvetica, Arial, sans-serif; text-anchor: middle; fill: #f0f4fa }
+      .section { text-anchor: start; fill: #a4b5ce; font-size: 15px; font-weight: 700; letter-spacing: 2px }
+      .sub { font-size: 17px; fill: #b9c7da }
+      .label { font-weight: 650 }
+      .box { stroke: #445067; fill: #161e29; stroke-width: 1.5 }
+      .line { fill: none; stroke: #94a3b8; stroke-width: 2; marker-end: url(#tip) }
+      .both { marker-start: url(#tip) }
+    </style>
+  </defs>
+  <rect width="1080" height="430" rx="14" fill="#0d1117"/>
+  <path d="M483 24V406" stroke="#354153" stroke-dasharray="5 6"/>
+  <text x="30" y="42" class="section">CLIENTS</text>
+  <text x="522" y="42" class="section">REARTEX</text>
+  <text x="800" y="42" class="section">SHARED EVIDENCE</text>
+
+  <g class="box">
+    <rect x="27" y="72" width="172" height="56" rx="8"/>
+    <rect x="27" y="158" width="172" height="56" rx="8"/>
+    <rect x="27" y="244" width="172" height="56" rx="8"/>
+    <rect x="244" y="72" width="195" height="56" rx="8"/>
+    <rect x="244" y="158" width="195" height="56" rx="8"/>
+    <rect x="244" y="244" width="195" height="56" rx="8"/>
+  </g>
+  <text x="113" y="107">Analyst</text>
+  <text x="113" y="193">External agent</text>
+  <text x="113" y="279">Shell or script</text>
+  <text x="341" y="107">Web workspace</text>
+  <text x="341" y="193">MCP bridge</text>
+  <text x="341" y="279">CLI</text>
+  <path class="line" d="M199 100H238"/>
+  <path class="line" d="M199 186H238"/>
+  <path class="line" d="M199 272H238"/>
+  <path d="M439 100H456Q465 100 465 109V263Q465 272 456 272H439" fill="none" stroke="#94a3b8" stroke-width="2"/>
+  <path class="line" d="M439 186H514"/>
+  <circle cx="465" cy="186" r="4" fill="#94a3b8"/>
+  <rect x="521" y="143" width="205" height="86" rx="9" fill="#12253d" stroke="#579cf0" stroke-width="1.5"/>
+  <text x="624" y="181" class="label">REartex API</text>
+  <text x="624" y="207" class="sub">Read and write</text>
+  <rect x="521" y="284" width="205" height="92" rx="9" class="box"/>
+  <text x="624" y="322" class="label">Internal workers</text>
+  <text x="624" y="351" class="sub">Planner and agents</text>
+  <path class="line both" d="M733 186H792"/>
+  <path class="line both" d="M733 330H761Q772 330 772 319V232Q772 221 783 221H792"/>
+  <rect x="799" y="72" width="250" height="173" rx="9" fill="#10271f" stroke="#41bb92" stroke-width="1.5"/>
+  <text x="924" y="108" class="label">Task record</text>
+  <path d="M823 125H1025" stroke="#2a5a4b"/>
+  <text x="924" y="153" class="sub">Goals and intents</text>
+  <text x="924" y="183" class="sub">Activities and facts</text>
+  <text x="924" y="213" class="sub">Findings and flow</text>
+  <path class="line" d="M924 245V276"/>
+  <rect x="799" y="282" width="250" height="50" rx="8" class="box"/>
+  <text x="924" y="314">Handoff summary</text>
+  <path class="line" d="M924 332V356"/>
+  <rect x="799" y="362" width="250" height="46" rx="8" class="box"/>
+  <text x="924" y="392" class="label">Next reviewer</text>
+  <text x="233" y="353" class="sub">Each client keeps its own chat history.</text>
+  <text x="233" y="380" class="sub">Only recorded work follows the task.</text>
+</svg>
