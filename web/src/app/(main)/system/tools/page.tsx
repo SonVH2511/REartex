@@ -36,6 +36,7 @@ import {
 } from "@/components/ui/sheet";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { REToolchain } from "./re-toolchain";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global traffic capture switch: bindable, but
@@ -431,7 +432,11 @@ export default function ToolsPage() {
         <TabsList>
           <TabsTrigger value="system">{t("System tools")}</TabsTrigger>
           <TabsTrigger value="custom">{t("Custom tools")}</TabsTrigger>
+          <TabsTrigger value="re-toolchain">{t("RE Toolchain")}</TabsTrigger>
         </TabsList>
+        <TabsContent value="re-toolchain">
+          <REToolchain query={query} />
+        </TabsContent>
 
         <TabsContent value="system">
           <Card>

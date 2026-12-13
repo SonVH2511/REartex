@@ -18,6 +18,8 @@ import (
 
 func (s *Server) registerRERoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/re/providers", s.reProviders)
+	mux.HandleFunc("GET /api/re/toolchain", s.reToolchain)
+	mux.HandleFunc("POST /api/re/toolchain", s.reToolchain)
 	mux.HandleFunc("POST /api/re/artifacts/upload", s.reUploadArtifact)
 	mux.HandleFunc("GET /api/tasks/{id}/re/artifacts", s.reListTaskArtifacts)
 	mux.HandleFunc("GET /api/tasks/{id}/re/topology", s.reGetTaskTopology)

@@ -56,6 +56,8 @@ func (s SolverIsolationStatus) Summary() string {
 			net = "network namespace isolated (--unshare-net)"
 		}
 		return fmt.Sprintf("OS sandbox active via Linux bubblewrap (bwrap): read-only artifact mounts, writable temp extract dir only, %s", net)
+	case "wsl-tempdir":
+		return s.Warning
 	case "exec-uid-drop":
 		return "partial OS isolation via unprivileged UID/GID drop + temp dir + regex guard + timeout (host container filesystem/network not jailed by bwrap; full FS/net isolation depends on outer container policy)"
 	default:
@@ -141,6 +143,21 @@ func diagnosePythonSolverIsolationWithMode(mode SolverIsolationMode, networkPoli
 		st.Warning = fmt.Sprintf("strict isolation requested (ARTEX_RE_SOLVER_ISOLATION=strict), but Linux bubblewrap (bwrap) is not available on %s; refusing unisolated host Python execution", runtime.GOOS)
 		return st
 	}
+	return hostIsolation(mode)
+}
+
+func alternateIsolation(mode SolverIsolationMode, rt resolvedAltRuntime) SolverIsolationStatus {
+	if !rt.WSL {
+		return hostIsolation(mode)
+	}
+	return SolverIsolationStatus{
+		Mode: mode, OS: runtime.GOOS, Backend: "wsl-tempdir",
+		Warning: fmt.Sprintf("WSL distro %q uses a temporary directory without OS filesystem or network isolation.", rt.WSLDistro),
+	}
+}
+
+func hostIsolation(mode SolverIsolationMode) SolverIsolationStatus {
+	st := SolverIsolationStatus{Mode: mode, OS: runtime.GOOS}
 	hookLabel, hookFn := currentPythonExecHook()
 	if hookFn != nil {
 		st.Backend = "exec-uid-drop"
@@ -242,6 +259,13 @@ func checkForbiddenPythonScript(code, netPolicy string) error {
 
 // FindPythonInterpreter locates a local Python 3 interpreter on the host.
 func FindPythonInterpreter() (string, error) {
+	if entry, ok := selectedTool("python"); ok {
+		return entry.Path, checkToolFile(entry.Path)
+	}
+	return detectPython()
+}
+
+func detectPython() (string, error) {
 	for _, name := range []string{"python", "python3", "py"} {
 		if p, err := exec.LookPath(name); err == nil {
 			return p, nil
@@ -260,7 +284,7 @@ type ExtractedArtifactFile struct {
 
 // SolverRuntimeStatus reports an execution runtime usable via re_python_solve(runtime=...).
 type SolverRuntimeStatus struct {
-	Name      string   `json:"name"`               // "python" | "sage" | "wsl_python"
+	Name      string   `json:"name"` // "python" | "sage" | "wsl_python"
 	Available bool     `json:"available"`
 	Via       string   `json:"via,omitempty"`      // "native" | "wsl:<distro>"
 	Command   string   `json:"command,omitempty"`  // interpreter path or WSL summary
@@ -274,6 +298,8 @@ type PythonPackageStatus struct {
 	Name       string `json:"name"`
 	ImportName string `json:"import_name"`
 	Installed  bool   `json:"installed"`
+	Location   string `json:"location,omitempty"`
+	Error      string `json:"error,omitempty"`
 	Version    string `json:"version,omitempty"`
 }
 
@@ -344,21 +370,25 @@ type resolvedAltRuntime struct {
 }
 
 var (
-	pyEnvOnce    sync.Once
-	pyEnvCached  PythonSolverEnv
-	altRtMu      sync.RWMutex
-	altRtProbed  bool
-	altRtByName  = map[string]resolvedAltRuntime{}
+	pyEnvMu     sync.Mutex
+	pyEnvReady  bool
+	pyEnvCached PythonSolverEnv
+	altRtMu     sync.RWMutex
+	altRtProbed bool
+	altRtByName = map[string]resolvedAltRuntime{}
 )
 
 // CachedPythonSolverEnv probes the active Python solver backend once per process
 // (bounded to 15 seconds to tolerate cold WSL startup) and returns the cached result.
 func CachedPythonSolverEnv() PythonSolverEnv {
-	pyEnvOnce.Do(func() {
+	pyEnvMu.Lock()
+	defer pyEnvMu.Unlock()
+	if !pyEnvReady {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		pyEnvCached = ProbePythonSolverEnv(ctx)
-	})
+		pyEnvReady = true
+	}
 	return pyEnvCached
 }
 
@@ -426,7 +456,7 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 			listCancel()
 			if lErr == nil {
 				distros := decodeWSLListOutput(out)
-				const wslProbeCmd = `command -v sage >/dev/null 2>&1 && echo HAS_SAGE; python3 -c "import importlib.util; mods=[m for m in ['fpylll','flint','gmpy2','sympy','z3','Crypto','numpy','pysat'] if importlib.util.find_spec(m)]; print('PYMODS:' + ','.join(mods))" 2>/dev/null || true`
+				const wslProbeCmd = `echo "SAGE:$(command -v sage)"; echo "PYTHON:$(command -v python3)"; python3 -c "import importlib.util; mods=[m for m in ['fpylll','flint','gmpy2','sympy','z3','Crypto','numpy','pysat'] if importlib.util.find_spec(m)]; print('PYMODS:' + ','.join(mods))" 2>/dev/null || true`
 				for i, distro := range distros {
 					if i >= 4 {
 						break
@@ -436,19 +466,21 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 							break
 						}
 					}
-					pCtx, pCancel := context.WithTimeout(ctx, 5*time.Second)
+					pCtx, pCancel := context.WithTimeout(ctx, 8*time.Second)
 					pOut, pErr := exec.CommandContext(pCtx, wslBin, "-d", distro, "--", "sh", "-c", wslProbeCmd).Output()
 					pCancel()
 					if pErr != nil {
 						continue
 					}
 					lines := strings.Split(strings.ReplaceAll(string(pOut), "\r\n", "\n"), "\n")
-					hasSage := false
+					var sagePath, pythonPath string
 					var pyMods []string
 					for _, ln := range lines {
 						ln = strings.TrimSpace(ln)
-						if ln == "HAS_SAGE" {
-							hasSage = true
+						if strings.HasPrefix(ln, "SAGE:") {
+							sagePath = strings.TrimPrefix(ln, "SAGE:")
+						} else if strings.HasPrefix(ln, "PYTHON:") {
+							pythonPath = strings.TrimPrefix(ln, "PYTHON:")
 						} else if strings.HasPrefix(ln, "PYMODS:") {
 							rawMods := strings.TrimSpace(strings.TrimPrefix(ln, "PYMODS:"))
 							if rawMods != "" {
@@ -461,13 +493,14 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 							}
 						}
 					}
-					if hasSage {
+					if sagePath != "" {
 						if _, exists := found["sage"]; !exists {
 							found["sage"] = resolvedAltRuntime{
 								Name:      "sage",
 								Via:       "wsl:" + distro,
 								WSL:       true,
 								WSLDistro: distro,
+								NativeBin: sagePath,
 								Packages:  []string{"sagemath", "fpylll"},
 							}
 						}
@@ -486,6 +519,7 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 								Via:       "wsl:" + distro,
 								WSL:       true,
 								WSLDistro: distro,
+								NativeBin: pythonPath,
 								Packages:  pyMods,
 							}
 						}
@@ -502,13 +536,21 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 
 	var statuses []SolverRuntimeStatus
 	for _, name := range []string{"sage", "wsl_python"} {
-		if rt, ok := found[name]; ok {
+		rt, ok := found[name]
+		if entry, pinned := selectedTool(name); pinned {
+			rt, ok = entry.runtime(), true
+			if err := entry.checkPath(ctx); err != nil {
+				statuses = append(statuses, SolverRuntimeStatus{Name: name, Via: rt.Via, Command: entry.Path, Error: err.Error()})
+				continue
+			}
+		}
+		if ok {
 			cmdDesc := rt.NativeBin
 			if rt.WSL {
 				if name == "sage" {
-					cmdDesc = fmt.Sprintf("wsl -d %s -- sage --python", rt.WSLDistro)
+					cmdDesc = fmt.Sprintf("wsl -d %s -- %s --python", rt.WSLDistro, rt.command())
 				} else {
-					cmdDesc = fmt.Sprintf("wsl -d %s -- python3", rt.WSLDistro)
+					cmdDesc = fmt.Sprintf("wsl -d %s -- %s", rt.WSLDistro, rt.command())
 				}
 			} else if name == "sage" {
 				cmdDesc = rt.NativeBin + " --python"
@@ -526,6 +568,13 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 }
 
 func resolveAlternateRuntime(ctx context.Context, name string) (resolvedAltRuntime, bool) {
+	if entry, ok := selectedTool(name); ok {
+		return entry.runtime(), true
+	}
+	return detectedRuntime(ctx, name)
+}
+
+func detectedRuntime(ctx context.Context, name string) (resolvedAltRuntime, bool) {
 	altRtMu.RLock()
 	probed := altRtProbed
 	rt, ok := altRtByName[name]
@@ -568,18 +617,7 @@ func ProbePythonSolverEnv(ctx context.Context) PythonSolverEnv {
 	return env
 }
 
-// ProbePythonSolverEnvWithBin probes a specific Python binary without executing
-// any target artifact code. Uses find_spec + importlib.metadata for fast inspection.
-func ProbePythonSolverEnvWithBin(ctx context.Context, pyBin string) PythonSolverEnv {
-	env := PythonSolverEnv{
-		Interpreter:    pyBin,
-		Packages:       []PythonPackageStatus{},
-		InstalledNames: []string{},
-		MissingNames:   []string{},
-	}
-	const probeScript = `
-import importlib.metadata, importlib.util, json, sys
-specs = [
+const solverPackageSpecs = `[
     ("capstone", "capstone", ["capstone"]),
     ("fpylll", "fpylll", ["fpylll"]),
     ("galois", "galois", ["galois"]),
@@ -594,7 +632,20 @@ specs = [
     ("sympy", "sympy", ["sympy"]),
     ("unicorn", "unicorn", ["unicorn"]),
     ("z3-solver", "z3", ["z3-solver", "z3"]),
-]
+]`
+
+// ProbePythonSolverEnvWithBin probes a specific Python binary without executing
+// any target artifact code. Uses find_spec + importlib.metadata for fast inspection.
+func ProbePythonSolverEnvWithBin(ctx context.Context, pyBin string) PythonSolverEnv {
+	env := PythonSolverEnv{
+		Interpreter:    pyBin,
+		Packages:       []PythonPackageStatus{},
+		InstalledNames: []string{},
+		MissingNames:   []string{},
+	}
+	const probeScript = `
+import importlib.metadata, importlib.util, json, sys
+specs = ` + solverPackageSpecs + `
 pkgs = []
 for name, mod, dists in specs:
     ok = importlib.util.find_spec(mod) is not None
@@ -765,7 +816,10 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 		return nil, err
 	}
 	isoStatus := diagnosePythonSolverIsolationWithMode(mode, netPolicy)
-	if mode == SolverIsolationStrict && (isoStatus.Backend != "bwrap" || runtimeName != "python") {
+	if mode == SolverIsolationStrict && runtimeName != "python" {
+		return nil, fmt.Errorf("re_python_solve refused (fail-closed): strict isolation is unavailable for runtime %q", runtimeName)
+	}
+	if mode == SolverIsolationStrict && isoStatus.Backend != "bwrap" {
 		return nil, fmt.Errorf("re_python_solve refused (fail-closed): %s", isoStatus.Warning)
 	}
 
@@ -782,12 +836,8 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 		if !ok {
 			return nil, fmt.Errorf("solver runtime %q is not available on this host (inspect GET /api/tasks/{id}/re/solver-env for available runtimes)", runtimeName)
 		}
-		if altRT.WSL {
-			isoStatus.Backend = "wsl-tempdir"
-			isoStatus.FilesystemEnforced = false
-			isoStatus.NetworkEnforced = false
-			isoStatus.Warning = fmt.Sprintf("Executed inside WSL distro %q with regex process-spawn guard, temporary working directory, and timeout (NO OS-level filesystem or network sandbox enforced).", altRT.WSLDistro)
-		}
+		// Alternate runtimes never enter the native Python bwrap branch.
+		isoStatus = alternateIsolation(mode, altRT)
 	}
 
 	maxTimeout := req.MaxTimeout
@@ -888,7 +938,7 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 		wslPrimary := windowsToWSLPath(matReq.PrimaryBlob)
 		wslExtract := windowsToWSLPath(extractDir)
 		wslArgs := []string{
-			"-d", altRT.WSLDistro, "--", "env",
+			"-d", altRT.WSLDistro, "--exec", "env",
 			"PYTHONIOENCODING=utf-8",
 			"PYTHONUNBUFFERED=1",
 			"PYTHONDONTWRITEBYTECODE=1",
@@ -912,9 +962,9 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 			wslArgs = append(wslArgs, "ARTEX_JOB_ID="+jid)
 		}
 		if runtimeName == "sage" {
-			wslArgs = append(wslArgs, "sage", "--python", wslScript)
+			wslArgs = append(wslArgs, altRT.command(), "--python", wslScript)
 		} else {
-			wslArgs = append(wslArgs, "python3", "-B", wslScript)
+			wslArgs = append(wslArgs, altRT.command(), "-B", wslScript)
 		}
 		cmd = exec.CommandContext(runCtx, "wsl.exe", wslArgs...)
 		cmd.Dir = tmpDir

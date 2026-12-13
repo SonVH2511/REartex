@@ -309,7 +309,10 @@ export function REArtifactsTab({
   // Fixed: no longer depends on selectedId, so switching artifacts never triggers redundant refetches
   const load = React.useCallback(() => {
     setLoading(true);
-    Promise.all([api.reTaskArtifacts(taskId), api.reProviders().catch(() => [] as REProviderDiagnostic[])])
+    Promise.all([api.reTaskArtifacts(taskId), api.reProviders().catch((error) => {
+      toast.error(error.message);
+      return [] as REProviderDiagnostic[];
+    })])
       .then(([arts, provs]) => {
         setArtifacts(arts);
         setProviders(provs);
@@ -501,6 +504,8 @@ export function REArtifactsTab({
   const providerHealthMap = React.useMemo(() => {
     const m = new Map<string, string>();
     for (const p of providers) m.set(p.id.toLowerCase(), p.status);
+    if (m.has("llvm-binutils")) m.set("llvm-objdump", m.get("llvm-binutils")!);
+    if (m.has("ilspy")) m.set("dnspy", m.get("ilspy")!);
     return m;
   }, [providers]);
 
@@ -875,7 +880,7 @@ export function REArtifactsTab({
                           <div
                             key={p.id}
                             className="flex items-center justify-between gap-2 rounded-md bg-muted/35 px-2.5 py-1.5 text-xs"
-                            title={p.license_notice || p.name}
+                            title={[p.binary_path, p.remediation, p.license_notice || p.name].filter(Boolean).join("\n")}
                           >
                             <span className="inline-flex min-w-0 items-center gap-1.5">
                               <span
@@ -885,7 +890,7 @@ export function REArtifactsTab({
                                 )}
                               />
                               <span className={cn("truncate font-mono text-[11px]", !ok && "text-muted-foreground")}>
-                                {p.id}
+                                {p.id} {p.version}
                               </span>
                             </span>
                             <span

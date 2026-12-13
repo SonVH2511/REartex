@@ -951,6 +951,10 @@ func runIDAHeadless(ctx context.Context, blobPath string, am *AddressMap, opts S
 	if !ok {
 		return nil, errors.New("BYO IDA headless binary (idat64/idat) not found in PATH or ARTEX_TOOLS_DIR")
 	}
+	return runIDAWithBinary(ctx, bin, blobPath, am, opts)
+}
+
+func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap, opts StaticRunOptions) (*ImportedAnalysisBundle, error) {
 	scriptPath, err := locateREScript("ida_headless_export.py", opts.ScriptDir)
 	if err != nil {
 		return nil, err
@@ -1037,6 +1041,10 @@ func runIDAHeadless(ctx context.Context, blobPath string, am *AddressMap, opts S
 	if pErr != nil {
 		return nil, pErr
 	}
+	if bundle.Summary == nil {
+		bundle.Summary = make(map[string]any)
+	}
+	bundle.Summary["binary_path"] = bin
 	if mode == "whole" && targets == "" {
 		bundle.Scope = "full"
 	} else {

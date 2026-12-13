@@ -40,6 +40,7 @@ try:
     import ida_nalt
     import ida_name
     import ida_pro
+    import ida_kernwin
     import ida_segment
     import idautils
     import idc
@@ -407,7 +408,7 @@ def run_export(out_json, save_i64_path="", mode="whole", target_csv="", max_func
 
         doc = {
             "provider": "ida",
-            "provider_version": str(ida_pro.get_kernel_version()) if hasattr(ida_pro, "get_kernel_version") else "",
+            "provider_version": str(ida_kernwin.get_kernel_version() or ""),
             "summary": {
                 "mode": "hydrate_from_cached_i64",
                 "image_base": int(image_base),
@@ -503,7 +504,7 @@ def run_export(out_json, save_i64_path="", mode="whole", target_csv="", max_func
 
     doc = {
         "provider": "ida",
-        "provider_version": str(ida_pro.get_kernel_version()) if hasattr(ida_pro, "get_kernel_version") else "",
+        "provider_version": str(ida_kernwin.get_kernel_version() or ""),
         "summary": {
             "mode": "whole_binary_i64",
             "i64_cached": bool(save_i64_path and os.path.exists(save_i64_path)),

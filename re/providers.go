@@ -30,6 +30,7 @@ type ProviderDiagnostic struct {
 	Name          string   `json:"name"`
 	Category      string   `json:"category"` // native | managed | metadata | firmware | sandbox-import
 	Status        string   `json:"status"`
+	Version       string   `json:"version,omitempty"`
 	BinaryPath    string   `json:"binary_path,omitempty"`
 	Capabilities  []string `json:"capabilities"`
 	LicenseNotice string   `json:"license_notice"`
@@ -121,6 +122,13 @@ func findToolBinary(envVar string, pathNames []string, rootGlobs []string) strin
 // FindProviderBinary returns the resolved local binary path for an external
 // static RE provider ID (ghidra, rizin, llvm-binutils, die, ilspy, jadx, yara, ida).
 func FindProviderBinary(id string) (string, bool) {
+	if entry, ok := selectedTool(id); ok {
+		return entry.Path, checkToolFile(entry.Path) == nil
+	}
+	return detectProvider(id)
+}
+
+func detectProvider(id string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(id)) {
 	case "ghidra":
 		p := findToolBinary("GHIDRA_INSTALL_DIR",
@@ -284,6 +292,20 @@ func DiagnoseEnvironment() []ProviderDiagnostic {
 			LicenseNotice: "Imports pre-generated reports from isolated sandboxes (CAPE/Cuckoo/Triage JSON); ARTEX never executes target binaries directly.",
 		},
 	)
+	for i := range out {
+		d := &out[i]
+		if entry, ok := selectedTool(d.ID); ok {
+			if err := checkToolFile(entry.Path); err != nil {
+				d.Status = ProviderMissingEngine
+				d.Remediation = err.Error()
+			} else if entry.current() {
+				d.Version = entry.Version
+			}
+		}
+		if test, ok := latestToolTest(d.ID, d.BinaryPath, ""); ok {
+			d.Version = test.Version
+		}
+	}
 	return out
 }
 

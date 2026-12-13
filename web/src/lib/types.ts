@@ -344,6 +344,7 @@ export interface FindingArtifactBinding {
 }
 
 export interface REProviderDiagnostic {
+  version?: string;
   id: string;
   name: string;
   category: string;

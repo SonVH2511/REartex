@@ -444,6 +444,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	if err := re.LoadToolchain(filepath.Join(dir, "re-toolchain.json")); err != nil {
+		return nil, fmt.Errorf("load RE toolchain: %w", err)
+	}
 	dsn, source, err := pgdb.DSN()
 	if err != nil {
 		return nil, err

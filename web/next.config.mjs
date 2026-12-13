@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 // Static export: `NEXT_EXPORT=1 next build` produces a pure static directory at web/out,
@@ -6,8 +7,17 @@ const isExport = process.env.NEXT_EXPORT === "1";
 // Vercel demo: the whole site runs on mock, no backend, no /api reverse proxy needed.
 const isMock = process.env.NEXT_PUBLIC_MOCK === "1";
 
+function uiRevision() {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  env: { NEXT_PUBLIC_UI_REVISION: uiRevision() },
   // Prevent a parent directory's lockfile from affecting root inference and asset path generation.
   turbopack: { root: fileURLToPath(new URL(".", import.meta.url)) },
   reactCompiler: true,
