@@ -4,6 +4,8 @@
 
 # REartex
 
+**Curious how I built REartex?** [Read the full story on my blog](https://sonvh2511.github.io/post/?slug=blog4) (in Vietnamese) to see how the Exploration Graph works and how I connected AI agents through MCP.
+
 **A reverse engineering workspace for analysts and AI agents.** REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with static file inspection, a code viewer, and a shared record of what each analyst or agent found.
 
 A task can start with a single file and a question. As you work, you can trace a conclusion back to the exact artifact, address, tool output, and annotation behind it. Another analyst can pick up the same task through the web UI, the command line, or an MCP client.
