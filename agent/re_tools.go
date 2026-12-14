@@ -66,6 +66,7 @@ func (t *ToolSet) REWorkerTools() []actool.CoreTool {
 		t.reListMalwareDossier(),
 		t.reRecordIOC(),
 		t.reRecordC2Command(),
+		t.reGetFlowGraph(),
 		t.reSetFlowGraph(),
 		t.reCapturePoC(),
 		t.reSaveClientReport(),
@@ -109,6 +110,7 @@ func (t *ToolSet) REPlannerTools() []actool.CoreTool {
 		t.reBindFindingArtifact(),
 		t.reDiagnoseProviders(),
 		t.reListMalwareDossier(),
+		t.reGetFlowGraph(),
 	}
 }
 
@@ -153,6 +155,7 @@ func (t *ToolSet) REMainAgentTools() []actool.CoreTool {
 		t.reListMalwareDossier(),
 		t.reRecordIOC(),
 		t.reRecordC2Command(),
+		t.reGetFlowGraph(),
 		t.reSetFlowGraph(),
 		t.reCapturePoC(),
 		t.reSaveClientReport(),
@@ -901,7 +904,7 @@ func (t *ToolSet) reImportAnalysis() actool.CoreTool {
 
 func (t *ToolSet) reRunStaticProvider() actool.CoreTool {
 	return rwTool("re_run_static_provider",
-		"Run an installed read-only static analysis engine against an authorized artifact. Choose by artifact format, installed providers (check re_diagnose_providers), existing indexed symbols/decompilation (check re_inspect_artifact first so you do not needlessly re-index), and the question: (1) Triage/Unpack: 'die' + 'upx'; (2) Quick Localized Disassembly (~50ms, use FIRST when you don't need full decompilation yet): 'llvm-objdump' (Intel syntax, pass start_address..stop_address or target_addresses='0x...'); (3) Whole-Binary Native Decompilation: 'ida' (caches .i64, Hex-Rays, lazy re_get_symbol) or 'ghidra' (valid both for standard PE/ELF/Mach-O binaries when IDA is unavailable or Ghidra is already indexed, and for game ROMs / exotic MCU/DSP architectures); (4) Managed/Mobile: 'jadx' for APK/DEX, 'dnspy' for .NET, 'rizin' as lightweight fallback.",
+		"Run an installed read-only static analysis engine against an authorized artifact. Choose by artifact format, installed providers (check re_diagnose_providers), existing indexed symbols/decompilation (check re_inspect_artifact first so you do not needlessly re-index), and the question: (1) Triage/Unpack: 'die' + 'upx'; (2) Quick Localized Disassembly (~50ms, use FIRST when you don't need full decompilation yet): 'llvm-objdump' (Intel syntax, pass start_address..stop_address or target_addresses='0x...'); (3) Whole-Binary Native Decompilation: 'ida' (caches .i64, Hex-Rays, lazy re_get_symbol) or 'ghidra' (valid both for standard PE/ELF/Mach-O binaries when IDA is unavailable or Ghidra is already indexed, and for game ROMs / exotic MCU/DSP architectures); (4) Managed/Mobile: 'jadx' for APK/DEX, 'dnspy' for .NET, 'rizin' as lightweight fallback. Never run disassemblers/decompilers directly on compressed archive containers (.rar/.zip/.7z/.tar/.gz) — extract first or inspect extracted child artifacts / existing imported symbols.",
 		obj(map[string]any{
 			"artifact_id":      idp("task-authorized artifact_id from re_list_artifacts"),
 			"provider":         str("static analyzer ID: llvm-objdump (FAST 50ms Intel-syntax slice) | ida (whole-binary .i64 + Hex-Rays) | ghidra (whole-binary PE/ELF/Mach-O when IDA is unavailable/already indexed, plus ROMs/exotic ISAs) | die | upx | jadx | dnspy | rizin"),
@@ -934,6 +937,17 @@ func (t *ToolSet) reRunStaticProvider() actool.CoreTool {
 			blobPath, err := t.reBlobs.BlobPath(art.SHA256)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			if IsBinaryDisassemblerProvider(a.Provider) {
+				if isArch, archKind := IsCompressedArchiveArtifact(art.Filename, art.Format, blobPath); isArch {
+					return actool.Errorf(fmt.Sprintf(
+						"refused to run binary disassembler/decompiler %q directly on compressed archive artifact #%d (%s, container=%s). "+
+							"Do NOT disassemble compressed archives (.rar/.zip/.7z/.tar/.gz). "+
+							"Inspect extracted child artifacts from re_list_artifacts, inspect existing symbols/annotations/flow (re_list_symbols / re_list_annotations / re_get_flow_graph), "+
+							"or unpack via re_extract_archive if not yet extracted (use provider=\"die\" if you only need container identification).",
+						a.Provider, artID, art.Filename, archKind,
+					)), nil
+				}
 			}
 			bundle, err := re.RunStaticProvider(ctx, a.Provider, blobPath, am, re.StaticRunOptions{
 				TargetAddresses: a.TargetAddresses,

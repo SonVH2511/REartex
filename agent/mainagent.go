@@ -155,7 +155,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	} else {
 		base = append(tsx.DropCoverageTools(tsx.MainAgentTools()), defaultTools(m.workDir)...)
 	}
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), Domain: re.NormalizeDomain(m.domain)})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	mainDir := ensureRunDir(m.workDir, taskID, 0)

@@ -493,6 +493,10 @@ func renderIntentTask(intent *db.Node) string {
 // The derived fields go inside env's frame (#124, F3); env is built once per
 // launch message.
 func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
+	return renderWorkerGraphOverviewForDomain("", data, env)
+}
+
+func renderWorkerGraphOverviewForDomain(domain string, data map[string]any, env dataEnvelope) string {
 	// coverage is a signal for the planner to judge "which class is under-tested /
 	// whether to widen the scope" — it conflicts with the worker's boundary of "do
 	// only the assigned intent, don't chase uncovered points" → drop it from the
@@ -502,6 +506,12 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	sections := renderOverviewSections(data, env)
 	if sections == "" {
 		return "" // fall back silently: the worker just won't have the global context
+	}
+	if re.NormalizeDomain(domain) == re.DomainRE {
+		return env.intro() + "\n\n[Global RE exploration overview (read-only context — read BEFORE starting work)]:\n" +
+			"Below is the task's current Reverse Engineering state (`re_flow_graph`, `re_artifacts`, `re_math_models`, `re_dead_ends`, `recent_facts`, `finding_list`). Read these first so you build directly on verified work instead of repeating completed triage, re-extracting already-analyzed archives, or re-testing already-ruled-out bounds.\n" +
+			"Stay focused on your assigned intent. If you need full equations, bounds, or evidence from any prior node, call `node_detail(id)`, `re_get_flow_graph`, `re_list_symbols`, or `re_list_annotations` instead of re-deriving from scratch. Whenever you uncover a concrete new coordinate, symbol relationship, or verified contradiction with an earlier note, record it via `record_fact` with exact provenance." +
+			sections
 	}
 	return env.intro() + "\n\n[Global exploration overview (read-only, helps you place your assigned intent in the bigger picture)]:\n" +
 		"Below is the task's current exploration overview. Two purposes: first, know what others have already found — don't repeat; second, let you relate this intent to the global picture while exploring it.\n" +
@@ -574,14 +584,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		base = append(tsx.DropCoverageTools(tsx.WorkerTools()), w.extraTools...)
 		base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
 	}
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, Domain: re.NormalizeDomain(w.domain)})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, nodeSummary(intent)), "worker", base)
 	defer cleanup()
 
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	workerEnv := newDataEnvelope()
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), workerEnv)
+	overview := renderWorkerGraphOverviewForDomain(w.domain, tsx.graphOverviewData(), workerEnv)
 	var staticPart, dynamicTail string
 	if tsx.IsREDomain() {
 		staticPart = reWorkerDefaultTmpl + reProfileContextBlock(w.reProfile) + untrustedContentTail(reWorkerDefaultTmpl)

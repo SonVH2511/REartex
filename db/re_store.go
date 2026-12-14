@@ -1315,6 +1315,74 @@ WHERE b.finding_id = $1
 	}, nil
 }
 
+// REArtifactStats holds lightweight per-artifact counts for task overview rendering
+// without pulling pseudocode or disassembly blobs on every planner heartbeat.
+type REArtifactStats struct {
+	SymbolCount     int
+	AnnotationCount int
+	Providers       []string
+}
+
+// SummarizeTaskArtifactStats returns per-artifact symbol counts (union of base
+// re_symbols and task-scoped overrides), annotation counts, and distinct analysis
+// providers for all artifacts attached to taskID.
+func (d *DB) SummarizeTaskArtifactStats(taskID int64) (map[int64]REArtifactStats, error) {
+	out := map[int64]REArtifactStats{}
+	if d == nil || taskID <= 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`
+SELECT ta.artifact_id,
+       (SELECT COUNT(*) FROM (
+            SELECT va FROM re_symbols WHERE artifact_id = ta.artifact_id
+            UNION
+            SELECT va FROM re_task_symbol_overrides WHERE task_id = $1 AND artifact_id = ta.artifact_id
+        ) u) AS sym_count,
+       (SELECT COUNT(*) FROM re_annotations WHERE task_id = $1 AND artifact_id = ta.artifact_id) AS anno_count
+FROM task_artifacts ta
+WHERE ta.task_id = $1`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var artID int64
+		var st REArtifactStats
+		if err := rows.Scan(&artID, &st.SymbolCount, &st.AnnotationCount); err != nil {
+			return nil, err
+		}
+		out[artID] = st
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	pRows, err := d.Query(`
+SELECT DISTINCT r.artifact_id, r.provider
+FROM re_analysis_records r
+JOIN task_artifacts ta ON ta.artifact_id = r.artifact_id AND ta.task_id = $1
+WHERE r.task_id IS NULL OR r.task_id = $1
+ORDER BY r.artifact_id ASC, r.provider ASC`, taskID)
+	if err != nil {
+		return out, nil
+	}
+	defer pRows.Close()
+	for pRows.Next() {
+		var artID int64
+		var prov string
+		if err := pRows.Scan(&artID, &prov); err != nil {
+			break
+		}
+		prov = strings.TrimSpace(prov)
+		if prov == "" {
+			continue
+		}
+		st := out[artID]
+		st.Providers = append(st.Providers, prov)
+		out[artID] = st
+	}
+	return out, nil
+}
+
 func nzDefault(s, fallback string) string {
 	if strings.TrimSpace(s) == "" {
 		return fallback

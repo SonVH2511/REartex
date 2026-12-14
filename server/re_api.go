@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/re"
 )
@@ -966,6 +967,15 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if agent.IsBinaryDisassemblerProvider(req.Provider) {
+		if isArch, archKind := agent.IsCompressedArchiveArtifact(art.Filename, art.Format, blobPath); isArch {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+				"refused to run binary disassembler/decompiler %q directly on compressed archive artifact #%d (%s, container=%s); inspect extracted child artifacts, existing symbols/annotations/flow, or unpack first (use provider=\"die\" for container identification)",
+				req.Provider, aid, art.Filename, archKind,
+			))
+			return
+		}
 	}
 	bundle, err := re.RunStaticProvider(r.Context(), req.Provider, blobPath, am, re.StaticRunOptions{
 		StartAddress:    req.StartAddress,

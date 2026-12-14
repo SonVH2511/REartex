@@ -175,6 +175,32 @@ func renderPlannerTodos(items []actool.Todo, env dataEnvelope) string {
 		"\nAdvance accordingly: dispatch intents only for next steps [whose prerequisite steps are completed / whose depended-on facts exist]; update the list with TodoWrite (mark steps already satisfied by facts as completed). Don't re-dispatch steps already pending/in_progress on the list."
 }
 
+// plannerWakeLead chooses the opener for one planning round based on domain,
+// concrete trigger events, active worker presence, and whether an RE task
+// already has substantive prior progress (separating Resume / Continuation from
+// fresh-target triage).
+func plannerWakeLead(domain string, triggers []TriggerEvent, hasActive bool, hasREProgress bool) string {
+	if len(triggers) > 0 {
+		return "There were concrete changes just now (see [The actual changes that triggered this round] below); plan the next steps accordingly:"
+	}
+	if re.NormalizeDomain(domain) == re.DomainRE {
+		if hasREProgress {
+			if !hasActive {
+				return "This round is an **RE Resume / Continuation wake-up** (there are currently no open or running intents, and substantive prior analysis already exists in the graph below). Read `re_flow_graph`, `re_math_models`, `re_dead_ends`, `re_artifacts`, and `finding_list` FIRST — call `node_detail(id)`, `re_get_flow_graph`, or `re_list_annotations` if you need full details before acting. Do NOT restart initial triage, do NOT re-extract archives that already have indexed symbols/annotations or previously hit an extraction limit, and do NOT re-audit already-eliminated decoys without naming a concrete unverified gap in prior evidence. First judge whether the goal is met; if still open and a genuinely new discriminating experiment remains that is NOT already covered by `re_dead_ends` or existing findings, emit non-duplicate intent(s). If a verified boundary or missing prerequisite is already recorded with no discriminating test left, hold the goal open with 0 new intents (skip duplicate waiting facts):"
+			}
+			return "This round is an **RE Resume / Continuation patrol** (substantive prior analysis already exists in the graph below). Read `re_flow_graph`, `re_math_models`, `re_dead_ends`, `re_artifacts`, and `finding_list` FIRST — call `node_detail(id)` on key facts/findings before judging running intents or overturning prior conclusions. Do NOT restart initial triage, do NOT re-extract already-analyzed archives, and NEVER `kill_work` an active intent or reopen an eliminated decoy without first inspecting its evidence and citing a specific concrete gap. Steer off-track workers only if needed, then judge goals and dispatch only genuinely new non-duplicate discriminating intents:"
+		}
+		if !hasActive {
+			return "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all**. First judge from the situation below whether the goal is met. If the goal is still open and a concrete **discriminating test** remains that distinguishes competing hypotheses (including any previously waiting test whose missing artifact/input has now arrived), emit one or more non-duplicate intents immediately. If work is genuinely blocked on a missing artifact, missing oracle, or unresolved boundary with no discriminating experiment left, record the exact missing data and resume condition once via `record_fact` (skip if already recorded in facts above) and leave the goal open with 0 new intents without spinning duplicates:"
+		}
+		return "This round is a **scheduled patrol (heartbeat)** wake-up for this RE task. Review running intents against `re_artifacts`, `re_flow_graph`, and `recent_facts`; call `steer_work` before `kill_work` if a worker drifts off-track, then judge goals and decide whether new non-duplicate intents are needed:"
+	}
+	if !hasActive {
+		return "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all**. First judge from the situation below whether the goal is met. If the goal is still open, emit one or more non-duplicate intents immediately so exploration does not stall:"
+	}
+	return "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up — the graph may not have anything new. Review running intents in passing: steer_work the long-stalled or off-track ones to correct course, kill_work the ones whose whole direction is wrong to cut losses; then judge the goals and decide whether to add directions:"
+}
+
 // plannerRoundInput assembles one planning round's user message (default / pentest domain).
 func plannerRoundInput(lead, situational, todos, goal, constraints string) string {
 	return plannerRoundInputForDomain("", lead, situational, todos, goal, constraints)
@@ -585,7 +611,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	} else {
 		base = append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultTools(p.workDir)...)
 	}
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), Domain: re.NormalizeDomain(p.domain)})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
 	// The key situation (just-finished intents + the pre-fetched full graph) goes into
@@ -596,7 +622,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// risk). situational is spliced into input below.
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
-	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewData(), env)
+	overviewData := tsx.graphOverviewData()
+	situational := plannerSituational(triggers, storeTriggerLookup(ts), overviewData, env)
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
@@ -701,22 +728,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// changes": with changes → point at the [actual changes] block below; without
 	// (heartbeat patrol / hint / resume etc.) → don't falsely claim "the graph
 	// changed"; instead prompt to review running intents in passing.
-	lead := "There were concrete changes just now (see [The actual changes that triggered this round] below); plan the next steps accordingly:"
-	if len(triggers) == 0 {
-		lead = "This round is a **scheduled patrol (heartbeat) / no concrete change signal** wake-up — the graph may not have anything new. Review running intents in passing: steer_work the long-stalled or off-track ones to correct course, kill_work the ones whose whole direction is wrong to cut losses; then judge the goals and decide whether to add directions:"
-		// On a heartbeat/no-change wake-up, if the whole graph has no open or running
-		// intent at all → exploration has no active worker. Prompt the planner to either
-		// dispatch a concrete discriminating intent OR (if genuinely blocked on missing
-		// artifacts/oracles with no discriminating test left) explicitly record what is
-		// missing and the resume condition rather than inventing duplicate busywork.
-		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			if re.NormalizeDomain(p.domain) == re.DomainRE {
-				lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all**. First judge from the situation below whether the goal is met. If the goal is still open and a concrete **discriminating test** remains that distinguishes competing hypotheses (including any previously waiting test whose missing artifact/input has now arrived), emit one or more non-duplicate intents immediately. If work is genuinely blocked on a missing artifact, missing oracle, or unresolved boundary with no discriminating experiment left, record the exact missing data and resume condition once via `record_fact` (skip if already recorded in facts above) and leave the goal open with 0 new intents without spinning duplicates:"
-			} else {
-				lead = "This round is a **scheduled patrol (heartbeat)** wake-up, and there are currently **no open or running intents at all**. First judge from the situation below whether the goal is met. If the goal is still open, emit one or more non-duplicate intents immediately so exploration does not stall:"
-			}
-		}
+	hasActive := false
+	if active, err := ts.HasActiveIntent(); err == nil {
+		hasActive = active
 	}
+	lead := plannerWakeLead(p.domain, triggers, hasActive, hasPriorREProgress(overviewData))
 	input := plannerRoundInputForDomain(p.domain, lead, situational, renderPlannerTodos(opts.Todos.List(), env), goal, constraints)
 	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and
 	// enters wrap-up in place (on the live ctx), so a stuck single round no longer

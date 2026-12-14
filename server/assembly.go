@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/re"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -237,6 +238,56 @@ func seedPrompts(pg *db.DB) {
 	}
 }
 
+// isPentestOnlyTool identifies tools belonging strictly to the Pentest domain
+// that must never be exposed or re-injected into RE tasks/agents (prevents RE
+// planners from wasting turns on list_assets/list_untested_assets or passing
+// RE artifact IDs into pentest asset tables).
+func isPentestOnlyTool(key string) bool {
+	switch key {
+	case "list_assets", "list_untested_assets", "insert_assets", "asset_neighbors",
+		"add_task_scope", "record_coverage", "add_company_scope", "list_companies",
+		"save_task_credential", "list_task_credentials",
+		"traffic_search", "traffic_get", "ingest_bbot", "ingest_scan_output":
+		return true
+	default:
+		return false
+	}
+}
+
+// isRERun reports whether the current tool resolution context belongs to an RE
+// domain task or the solo RE agent.
+func isRERun(ri agent.RunInfo, agentKey string) bool {
+	return re.NormalizeDomain(ri.Domain) == re.DomainRE || agentKey == "re"
+}
+
+// stripREAddIntentAssetIDs removes pentest asset_ids from add_intent's DB schema
+// during RE runs so the planner never confuses RE artifact_ids with pentest assets.
+func stripREAddIntentAssetIDs(schema map[string]any) map[string]any {
+	if schema == nil {
+		return nil
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return schema
+	}
+	if _, has := props["asset_ids"]; !has {
+		return schema
+	}
+	cloned := make(map[string]any, len(schema))
+	for k, v := range schema {
+		cloned[k] = v
+	}
+	newProps := make(map[string]any, len(props))
+	for k, v := range props {
+		if k == "asset_ids" {
+			continue
+		}
+		newProps[k] = v
+	}
+	cloned["properties"] = newProps
+	return cloned
+}
+
 // wireTools seeds the built-in tool catalog (idempotent, first-insert only so page
 // edits survive restart) and wires the DB tools table into the agent runtime: at
 // tool-assembly time each built-in tool is filtered by its agent binding / enabled
@@ -284,15 +335,22 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			byKey[t.Key] = t
 		}
 		runInfo := agent.RunInfoFrom(ctx)
+		reDomain := isRERun(runInfo, agentKey)
 		resolve := func(t actool.CoreTool, row *db.Tool) actool.CoreTool {
 			var schema map[string]any
 			if len(row.Schema) > 0 {
 				_ = json.Unmarshal(row.Schema, &schema)
 			}
+			if reDomain && row.Key == "add_intent" {
+				schema = stripREAddIntentAssetIDs(schema)
+			}
 			return meterTool(agent.DecorateTool(t, row.Description, schema), pg, row.Key, agentKey, runInfo)
 		}
 		out := tools[:0:0]
 		for _, t := range tools {
+			if reDomain && isPentestOnlyTool(t.Name()) {
+				continue // strict RE domain isolation
+			}
 			row, known := byKey[t.Name()]
 			if !known { // MCP/skill/host tool: no row → untouched
 				out = append(out, t)
@@ -316,6 +374,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			for _, row := range rows {
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
 					continue
+				}
+				if reDomain && isPentestOnlyTool(row.Key) {
+					continue // never leak pentest tools back into RE tasks via domainReg
 				}
 				inst, ok := domainReg[row.Key]
 				if !ok {

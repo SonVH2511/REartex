@@ -137,6 +137,32 @@ func isNegativeFactPayload(p map[string]any) (isDeadEnd bool, hasScope bool) {
 	return false, false
 }
 
+// referencedStructuredSupplementFactID parses explicit structured-scope/schema
+// retrofit summaries like "[Structured scope for Fact #12 / activity 34] ..."
+// so attaching machine-readable scope JSON to an already-recorded pre-progress
+// dead_end fact is not miscounted as a brand-new failed sweep.
+func referencedStructuredSupplementFactID(summary string) int64 {
+	low := strings.ToLower(strings.TrimSpace(summary))
+	for _, prefix := range []string{
+		"[structured scope for fact #",
+		"[structured schema for fact #",
+	} {
+		if strings.HasPrefix(low, prefix) {
+			rest := low[len(prefix):]
+			end := 0
+			for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+				end++
+			}
+			if end > 0 {
+				if id, err := strconv.ParseInt(rest[:end], 10, 64); err == nil && id > 0 {
+					return id
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yieldsOf map[int64][]int64) reProgressReport {
 	factByID := make(map[int64]map[string]any, len(facts))
 	factMetaByID := make(map[int64]re.FactClassification, len(facts))
@@ -244,6 +270,23 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 			}
 		}
 
+		seenActBeforeProgress := map[int64]bool{}
+		for _, yid := range yIDs {
+			if yid > lastVerifiedProgressID {
+				continue
+			}
+			p, ok := factByID[yid]
+			if !ok {
+				continue
+			}
+			if neg, _ := isNegativeFactPayload(p); neg {
+				if fc := factMetaByID[yid]; fc.ProvenanceActivityID > 0 {
+					seenActBeforeProgress[fc.ProvenanceActivityID] = true
+				}
+			}
+		}
+
+		seenActAfterProgress := map[int64]bool{}
 		totalNeg, negSinceProgress, scopedSinceProgress := 0, 0, 0
 		for _, yid := range yIDs {
 			p, ok := factByID[yid]
@@ -253,6 +296,19 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 			if neg, scoped := isNegativeFactPayload(p); neg {
 				totalNeg++
 				if yid > lastVerifiedProgressID {
+					// Do not double-count structured-scope retrofits or duplicate facts
+					// referencing the exact same provenance_activity_id that already
+					// landed before lastVerifiedProgressID (or already counted after it).
+					fc := factMetaByID[yid]
+					if fc.ProvenanceActivityID > 0 {
+						if seenActBeforeProgress[fc.ProvenanceActivityID] || seenActAfterProgress[fc.ProvenanceActivityID] {
+							continue
+						}
+						seenActAfterProgress[fc.ProvenanceActivityID] = true
+					}
+					if refID := referencedStructuredSupplementFactID(fc.Summary); refID > 0 && refID <= lastVerifiedProgressID && factByID[refID] != nil {
+						continue
+					}
 					negSinceProgress++
 					if scoped {
 						scopedSinceProgress++
@@ -262,14 +318,15 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 		}
 		if negSinceProgress >= reInIntentDeadEndThreshold {
 			spinning = append(spinning, map[string]any{
-				"intent_id":                  rn.ID,
-				"summary":                    summ,
-				"negative_facts":             totalNeg,
-				"negative_facts_since_model": negSinceProgress,
-				"last_verified_progress_id":  lastVerifiedProgressID,
-				"scoped_dead_ends":           scopedSinceProgress,
-				"has_verified_math_model":    hasVerifiedModel,
-				"unscoped_warning":           scopedSinceProgress < negSinceProgress,
+				"intent_id":                    rn.ID,
+				"summary":                      summ,
+				"negative_facts":               totalNeg,
+				"negative_facts_since_model":   negSinceProgress,
+				"last_verified_progress_id":    lastVerifiedProgressID,
+				"scoped_dead_ends":             scopedSinceProgress,
+				"has_verified_math_model":      hasVerifiedModel || verifiedMathModels > 0,
+				"intent_has_verified_math_model": hasVerifiedModel,
+				"unscoped_warning":             scopedSinceProgress < negSinceProgress,
 			})
 		}
 	}
@@ -784,6 +841,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// (math_model/milestone facts) and also detect in-intent dead-end spinning inside
 	// a single running intent. Pentest tasks keep original detectStagnation unchanged.
 	if re.NormalizeDomain(t.domain) == re.DomainRE {
+		for k, v := range buildREOverviewBlocks(t, factNodes, factFrom) {
+			out[k] = v
+		}
 		rep := detectREProgressAndStagnation(recentDone, running, vulnNodes, factNodes, yieldsOf)
 		out["re_progress_signals"] = rep.Signals
 		if len(rep.StaleDirections) > 0 || len(rep.SpinningInIntents) > 0 {
@@ -895,7 +955,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// (awareness of the target host count) and drop the coverage metrics
 	// denominator/tested/pct/by_type/note — avoids polluting the context and doesn't
 	// invite the hidden add_task_scope/list_untested_assets.
-	if t.as != nil && t.ts != nil && t.taskID > 0 {
+	if !t.IsREDomain() && t.as != nil && t.ts != nil && t.taskID > 0 {
 		{
 			m := map[string]any{}
 			if !t.coverageDisabled {
@@ -928,9 +988,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// program alias) plus accounts recorded by earlier runs. Surfaced every round so
 	// authenticated testing reuses them instead of re-registering, and so accounts
 	// this run registers get saved back (see save_task_credential).
-	if creds := t.taskCredentialOverview(); creds != nil {
-		out["task_credentials"] = creds
-		out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+	if !t.IsREDomain() {
+		if creds := t.taskCredentialOverview(); creds != nil {
+			out["task_credentials"] = creds
+			out["task_credentials_note"] = "test accounts for this task; use the matching entry for authenticated testing instead of registering a new account; entries with an empty password mean you must register that account first (strong unique password) and record it via save_task_credential; ALWAYS record accounts you register via save_task_credential"
+		}
 	}
 	return out
 }
@@ -1482,6 +1544,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	if t.IsREDomain() && len(anchors) > 0 {
+		return 0, fmt.Errorf("RE tasks do not use pentest asset_ids (received %v — artifact IDs are not pentest assets); omit asset_ids and reference artifact_id directly in the intent summary instead", anchors)
+	}
 	// Asset interception: if the assets bound to an intent hit the system's asset
 	// interception rules, the intent is forbidden from being dispatched.
 	if t.as != nil && len(anchors) > 0 {
@@ -1523,15 +1588,18 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
+	props := map[string]any{
+		"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below. The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
+		"summary":    str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly."),
+		"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
+		"priority":   intp("priority 0-10, default 5"),
+	}
+	if !t.IsREDomain() {
+		props["asset_ids"] = map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."}
+	}
 	return t.writeExpTool("add_intent", "Generate [exploration directions] into the frontier and link them into the exploration graph. An intent is an open exploration direction, not a fixed type — describe freely in one summary sentence what to explore/verify/exploit.\n"+
 		"★Batch preferred: put multiple new directions filtered in one round into the intents array in a single submission (saves round trips vs. one call per item). Returns an ids array, same length and order as intents (failed items get id=0, details in errors). For a single intent, omit intents and pass the top-level summary.",
-		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": "[Prefer this] array of exploration directions to add, processed in order. Each element has the same fields as the top-level ones below (summary/asset_ids/parent_ids/priority). The returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
-			"summary":    str("[single] one sentence describing this exploration direction: what to do + why. Just write the direction clearly; asset ids are not required."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "the [target asset ids] this direction tests/attacks (**pass whenever possible**, 0/1/many; these are asset ids from list_assets, not exploration node ids): which assets (sites/endpoints/parameters/hosts etc.) this direction targets. Whenever the direction revolves around concrete assets, be sure to pass them — it is the structured marker of 'which targets this exploration hits', used for coverage dedup and linking the intent into the asset lineage. Leave empty only for pure global recon with truly no concrete target assets."},
-			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "upstream anchor ids (optional, 0/1/many): which [confirmed fact/finding] nodes this direction is synthesized from. **Only existing fact/finding node ids may be passed — not intents/goals/hints** — an intent must anchor on confirmed knowledge, finding-driven rather than planned out of thin air. Pass several when multiple facts jointly produce one new intent; leave empty for a top-level brand-new recon direction (it is automatically attached to the task's origin fact)."},
-			"priority":   intp("priority 0-10, default 5"),
-		}),
+		obj(props),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Intents    []intentItem `json:"intents"`

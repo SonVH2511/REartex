@@ -167,7 +167,7 @@ func (s *Server) brainCreateIntent(w http.ResponseWriter, r *http.Request) {
 	if worker == "" {
 		worker = "external-brain"
 	}
-	payload := map[string]any{"summary": summary}
+	payload := map[string]any{"summary": summary, "external_brain": true}
 	if rationale := strings.TrimSpace(req.Rationale); rationale != "" {
 		payload["rationale"] = rationale
 	}

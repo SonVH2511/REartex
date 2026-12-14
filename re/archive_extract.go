@@ -24,14 +24,27 @@ type ArchiveExtractBudget struct {
 }
 
 // DefaultArchiveExtractBudget returns the standard static-ingestion extraction limits.
-// When ARTEX_RE_MAX_ARTIFACT_MB raises EffectiveMaxArtifactBytes() above 512 MiB,
-// MaxTotalBytes and MaxSingleFileBytes scale up to match so large single-file exports
-// (such as >512 MiB IDA HTML listings inside .rar/.7z/.zip) can be extracted cleanly.
+// Operators can override the single-file extraction cap via ARTEX_ARCHIVE_MAX_FILE_BYTES
+// (bytes) or ARTEX_ARCHIVE_MAX_FILE_MB (MiB), or scale both total and single-file caps
+// via ARTEX_RE_MAX_ARTIFACT_MB (MiB) when large single-file exports (such as >512 MiB
+// IDA HTML listings inside .rar/.7z/.zip) must be unpacked.
 func DefaultArchiveExtractBudget() ArchiveExtractBudget {
 	maxTotal := EffectiveMaxArtifactBytes()
 	maxSingle := int64(256 << 20)
 	if maxTotal > MaxArtifactBytes {
 		maxSingle = maxTotal
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_ARCHIVE_MAX_FILE_BYTES")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= (1<<20) {
+			maxSingle = v
+		}
+	} else if raw := strings.TrimSpace(os.Getenv("ARTEX_ARCHIVE_MAX_FILE_MB")); raw != "" {
+		if mb, err := strconv.ParseInt(raw, 10, 64); err == nil && mb >= 1 {
+			maxSingle = mb << 20
+		}
+	}
+	if maxSingle > maxTotal {
+		maxTotal = maxSingle
 	}
 	return ArchiveExtractBudget{
 		MaxFiles:           40,
@@ -65,7 +78,10 @@ type ErrArchiveBudgetExceeded struct {
 }
 
 func (e *ErrArchiveBudgetExceeded) Error() string {
-	return fmt.Sprintf("archive extraction budget exceeded (%s): %s", e.Phase, e.Reason)
+	return fmt.Sprintf(
+		"archive extraction budget exceeded (%s): %s [non-retryable: do NOT retry re_extract_archive, do NOT invoke 7z/unrar via subprocess, and do NOT run disassemblers on the archive container; use existing imported symbols/annotations/facts/flow instead, or raise ARTEX_ARCHIVE_MAX_FILE_MB / ARTEX_ARCHIVE_MAX_FILE_BYTES / ARTEX_RE_MAX_ARTIFACT_MB]",
+		e.Phase, e.Reason,
+	)
 }
 
 // ArchiveListingEntry holds metadata parsed from `7z l -slt` output before extracting.

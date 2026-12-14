@@ -382,6 +382,11 @@ func (e *Engine) Resume(t *Task) {
 	if e.IsDeleting(t.ID) {
 		return
 	}
+	// Settle any expired claims BEFORE clearing pause so stale external-brain
+	// intents transition to 'stopped' before the planner wakes or workers poll.
+	if t.Store != nil {
+		_, _ = t.Store.ResetRunningIntents()
+	}
 	e.paused.Delete(t.ID)
 	t.Notify()
 }

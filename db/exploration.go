@@ -485,18 +485,39 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 // unclaim_token fences the previous claimer out. The engine also calls this
 // periodically, so a claim that was still live at startup is taken over once it
 // expires.
+// ResetRunningIntents cleans up expired 'running' intent claims whose
+// last_heartbeat_at is older than IntentClaimTTL (or NULL):
+//   - Internal worker intents are returned to 'open' so a worker re-claims and
+//     resumes from its persisted transcript.
+//   - External-brain intents (origin='external-brain' or payload.external_brain=true)
+//     are transitioned to 'stopped' instead of 'open', because external sessions
+//     have no local worker transcript and auto-claiming them on Resume causes an
+//     internal worker to race against the planner.
+//
+// Live claims (heartbeat within IntentClaimTTL) are strictly left alone.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
+	stopRes, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='stopped', completed_at=now(), blocked_reason='external-brain session inactive; handed off to planner review', unclaim_token=NULL
 WHERE exploration_id=$1 AND kind='intent' AND state='running'
+  AND (origin='external-brain' OR COALESCE(payload->>'external_brain', '')='true')
   AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
 	if err != nil {
 		return 0, err
 	}
-	n, err := res.RowsAffected()
+	stopped, _ := stopRes.RowsAffected()
+
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, unclaim_token=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state='running'
+  AND NOT (origin='external-brain' OR COALESCE(payload->>'external_brain', '')='true')
+  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
 	if err != nil {
 		return 0, err
 	}
-	return n, nil
+	reopened, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return reopened + stopped, nil
 }
 
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)

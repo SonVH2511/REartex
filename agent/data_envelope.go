@@ -67,9 +67,13 @@ func frameLessonsBlock(block string) string {
 	return env.intro() + "\n\n" + env.wrap("lessons", block)
 }
 
-// overviewDerivedFields are the graph_overview keys whose content is derived
-// from agent or target text; renderOverviewSections frames each of them.
+// overviewDerivedFields are the always-present graph_overview keys whose content
+// is derived from agent or target text; renderOverviewSections frames each of them.
 var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks"}
+
+// reOverviewDerivedFields are RE-domain derived handoff blocks rendered first
+// inside the nonce data envelope whenever present (omitted on Pentest tasks).
+var reOverviewDerivedFields = []string{"re_flow_graph", "re_artifacts", "re_math_models", "re_dead_ends"}
 
 // intentSummaryKeys are the graph_overview intent lists whose summary is written
 // by a planner: the structured fields stay in the plain JSON, every summary goes
@@ -144,6 +148,12 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 			rest[k] = v
 		}
 	}
+	for _, k := range reOverviewDerivedFields {
+		if v, ok := rest[k]; ok {
+			derived[k] = v
+			delete(rest, k)
+		}
+	}
 	for _, k := range overviewDerivedFields {
 		if v, ok := rest[k]; ok {
 			derived[k] = v
@@ -205,7 +215,9 @@ func renderOverviewSections(data map[string]any, env dataEnvelope) string {
 		b.WriteString("\n\n")
 		b.WriteString(env.wrap("intent_summaries", string(js)))
 	}
-	fields := append([]string(nil), overviewDerivedFields...)
+	fields := make([]string, 0, len(reOverviewDerivedFields)+len(overviewDerivedFields)+3)
+	fields = append(fields, reOverviewDerivedFields...)
+	fields = append(fields, overviewDerivedFields...)
 	if _, ok := derived["stagnation_warning"]; ok {
 		fields = append(fields, "stagnation_warning")
 	}
