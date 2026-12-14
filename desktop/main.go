@@ -15,10 +15,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
+	"github.com/Autumn-27/artex/internal/appserver"
+	"github.com/Autumn-27/artex/server"
 	webview2 "github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
 )
@@ -26,16 +29,21 @@ import (
 //go:embed assets/logo-mark.svg
 var logoMarkSVG string
 
+// Source version from VERSION. build-desktop.ps1 overrides via -ldflags -X main.version=...
+var version = "1.0.0"
+
 const (
-	appTitle       = "REartex"
-	appUserModelID = "REartex.Desktop.App"
-	singleMutex    = "Local\\REartexDesktopApp_SingleInstance_v1"
+	appTitle          = "REartex"
+	appUserModelID    = "REartex.Desktop.App"
+	singleMutex       = "Local\\REartexDesktopApp_SingleInstance_v1"
+	activateEventName = "Local\\REartexDesktopApp_Activate_v1"
 
 	pgAddr      = "127.0.0.1:5433"
 	backendAddr = "127.0.0.1:8787"
 	proxyAddr   = "127.0.0.1:8788"
-	healthURL   = "http://127.0.0.1:8787/api/health"
-	startURL    = "http://127.0.0.1:8787/function/tasks"
+	baseURL     = "http://127.0.0.1:8787"
+	healthURL   = baseURL + "/api/health"
+	startURL    = baseURL + "/function/tasks"
 
 	createNoWindow              = 0x08000000
 	createNewProcessGroup       = 0x00000200
@@ -81,6 +89,12 @@ const (
 	monitorDefaultToNearest     = 2
 	vkLButton                   = 0x01
 	gwlpWndProc                 = ^uintptr(3) // -4
+	mbYesNo                     = 0x00000004
+	mbIconWarning               = 0x00000030
+	mbDefButton2                = 0x00000100
+	mbSetForeground             = 0x00010000
+	idYes                       = 6
+	attachParentProcess         = ^uintptr(0)
 )
 
 type winRect struct {
@@ -122,6 +136,8 @@ var (
 	procFindWindowW            = user32.NewProc("FindWindowW")
 	procShowWindow             = user32.NewProc("ShowWindow")
 	procSetForegroundWindow    = user32.NewProc("SetForegroundWindow")
+	procAllowSetForegroundWin  = user32.NewProc("AllowSetForegroundWindow")
+	procMessageBoxW            = user32.NewProc("MessageBoxW")
 	procIsIconic               = user32.NewProc("IsIconic")
 	procIsZoomed               = user32.NewProc("IsZoomed")
 	procIsWindow               = user32.NewProc("IsWindow")
@@ -136,17 +152,350 @@ var (
 	procMonitorFromWindow      = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW        = user32.NewProc("GetMonitorInfoW")
 	procGenerateConsoleCtrlEvt = kernel32.NewProc("GenerateConsoleCtrlEvent")
+	procAttachConsole          = kernel32.NewProc("AttachConsole")
 
 	framelessOrigWndProc uintptr
 	framelessCallback    uintptr
 	framelessWebview     webview2.WebView
 	framelessLastMax     bool
 	framelessHasLastMax  bool
+
+	appController desktopController
 )
 
-func init() {
-	// Win32 UI message loop and WebView2 COM STA strictly require OS thread affinity.
-	runtime.LockOSThread()
+type desktopStatePayload struct {
+	CloseBehavior CloseBehavior `json:"closeBehavior"`
+	TrayAvailable bool          `json:"trayAvailable"`
+	ExitScope     ExitScope     `json:"exitScope"`
+	LastRoute     *SavedRoute   `json:"lastRoute,omitempty"`
+}
+
+type desktopController struct {
+	mu             sync.Mutex
+	rootDir        string
+	hwnd           uintptr
+	wv             webview2.WebView
+	sm             *serviceManager
+	prefs          DesktopPreferences
+	trayAvailable  bool
+	appLoaded      bool
+	exiting        bool
+	exitPromptOpen bool
+	exitPromptSeq  int
+	exitMountedCh  chan int
+	booting        bool
+}
+
+func (c *desktopController) init(rootDir string, sm *serviceManager) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rootDir = rootDir
+	c.sm = sm
+	c.prefs = loadDesktopPreferences(rootDir)
+}
+
+func (c *desktopController) attachWindow(hwnd uintptr, w webview2.WebView, trayAvail bool) {
+	c.mu.Lock()
+	c.hwnd = hwnd
+	c.wv = w
+	c.trayAvailable = trayAvail
+	c.mu.Unlock()
+}
+
+func (c *desktopController) exitScope() ExitScope {
+	c.mu.Lock()
+	sm := c.sm
+	c.mu.Unlock()
+	if sm != nil && sm.willStopBackendOnExit() {
+		return ExitScopeApp
+	}
+	return ExitScopeDesktop
+}
+
+func (c *desktopController) snapshotState() desktopStatePayload {
+	c.mu.Lock()
+	prefs := c.prefs
+	trayAvail := c.trayAvailable
+	sm := c.sm
+	c.mu.Unlock()
+
+	scope := ExitScopeDesktop
+	if sm != nil && sm.willStopBackendOnExit() {
+		scope = ExitScopeApp
+	}
+	return desktopStatePayload{
+		CloseBehavior: normalizeCloseBehavior(string(prefs.CloseBehavior)),
+		TrayAvailable: trayAvail,
+		ExitScope:     scope,
+		LastRoute:     prefs.LastRoute,
+	}
+}
+
+func (c *desktopController) pushStateToWeb() {
+	c.mu.Lock()
+	w := c.wv
+	c.mu.Unlock()
+	if w == nil {
+		return
+	}
+	b, err := json.Marshal(c.snapshotState())
+	if err != nil {
+		return
+	}
+	script := "window.__reartexApplyDesktopState && window.__reartexApplyDesktopState(" + string(b) + ")"
+	w.Dispatch(func() {
+		w.Eval(script)
+	})
+}
+
+func (c *desktopController) setTrayAvailable(avail bool) {
+	c.mu.Lock()
+	changed := c.trayAvailable != avail
+	c.trayAvailable = avail
+	c.mu.Unlock()
+	if changed {
+		c.pushStateToWeb()
+	}
+}
+
+func (c *desktopController) setAppLoaded(loaded bool) {
+	c.mu.Lock()
+	c.appLoaded = loaded
+	c.mu.Unlock()
+	c.pushStateToWeb()
+}
+
+func (c *desktopController) setCloseBehavior(raw string) desktopStatePayload {
+	behavior := normalizeCloseBehavior(raw)
+	c.mu.Lock()
+	c.prefs.CloseBehavior = behavior
+	rootDir := c.rootDir
+	prefsCopy := c.prefs
+	c.mu.Unlock()
+	_ = saveDesktopPreferences(rootDir, prefsCopy)
+	c.pushStateToWeb()
+	return c.snapshotState()
+}
+
+func (c *desktopController) saveLastRoute(user, path string) {
+	user = strings.TrimSpace(user)
+	path = SanitizeSavedRoutePath(path)
+	if user == "" || path == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.prefs.LastRoute != nil && c.prefs.LastRoute.User == user && c.prefs.LastRoute.Path == path {
+		c.mu.Unlock()
+		return
+	}
+	c.prefs.LastRoute = &SavedRoute{
+		User:      user,
+		Path:      path,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	rootDir := c.rootDir
+	prefsCopy := c.prefs
+	c.mu.Unlock()
+	_ = saveDesktopPreferences(rootDir, prefsCopy)
+}
+
+func (c *desktopController) clearLastRoute() {
+	c.mu.Lock()
+	if c.prefs.LastRoute == nil {
+		c.mu.Unlock()
+		return
+	}
+	c.prefs.LastRoute = nil
+	rootDir := c.rootDir
+	prefsCopy := c.prefs
+	c.mu.Unlock()
+	_ = saveDesktopPreferences(rootDir, prefsCopy)
+}
+
+func (c *desktopController) openApplicationPreferences() {
+	c.mu.Lock()
+	w := c.wv
+	loaded := c.appLoaded
+	c.mu.Unlock()
+	if w == nil || !loaded {
+		return
+	}
+	w.Dispatch(func() {
+		w.Eval("window.__reartexOpenAppPreferences && window.__reartexOpenAppPreferences()")
+	})
+}
+
+// handleWindowClose runs on the Win32 UI thread inside WM_CLOSE.
+// Returns true if WM_CLOSE is handled (window should NOT be destroyed yet).
+func (c *desktopController) handleWindowClose(hwnd uintptr) bool {
+	c.mu.Lock()
+	appLoaded := c.appLoaded
+	behavior := c.prefs.CloseBehavior
+	exiting := c.exiting
+	c.mu.Unlock()
+
+	if exiting {
+		return false
+	}
+
+	trayOK := appTray.ensure()
+	c.setTrayAvailable(trayOK)
+	action := DecideCloseAction(appLoaded, behavior, trayOK)
+	switch action {
+	case ActionExitDirect:
+		c.mu.Lock()
+		c.exiting = true
+		c.mu.Unlock()
+		appTray.exiting = true
+		appTray.remove()
+		return false
+	case ActionHideToTray:
+		procShowWindow.Call(hwnd, swHide)
+		appTray.startHiddenWatch(hwnd)
+		return true
+	case ActionMinimizeTaskbar:
+		procShowWindow.Call(hwnd, swMinimize)
+		return true
+	case ActionConfirmExit:
+		c.requestExit("window_close")
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *desktopController) requestExit(source string) {
+	c.mu.Lock()
+	if c.exiting {
+		c.mu.Unlock()
+		return
+	}
+	if !c.appLoaded {
+		c.mu.Unlock()
+		c.performConfirmedExit()
+		return
+	}
+	if c.exitPromptOpen {
+		hwnd := c.hwnd
+		w := c.wv
+		c.mu.Unlock()
+		if w != nil && hwnd != 0 {
+			w.Dispatch(func() { showMainWindow(hwnd) })
+		}
+		return
+	}
+	c.exitPromptOpen = true
+	c.exitPromptSeq++
+	seq := c.exitPromptSeq
+	mountedCh := make(chan int, 1)
+	c.exitMountedCh = mountedCh
+	hwnd := c.hwnd
+	w := c.wv
+	behavior := c.prefs.CloseBehavior
+	scope := ExitScopeDesktop
+	if c.sm != nil && c.sm.willStopBackendOnExit() {
+		scope = ExitScopeApp
+	}
+	c.mu.Unlock()
+
+	go func() {
+		if w != nil && hwnd != 0 {
+			w.Dispatch(func() {
+				showMainWindow(hwnd)
+				payload, _ := json.Marshal(map[string]any{
+					"seq":           seq,
+					"source":        source,
+					"scope":         scope,
+					"closeBehavior": behavior,
+				})
+				w.Eval("window.__reartexBeginExitFlow && window.__reartexBeginExitFlow(" + string(payload) + ")")
+			})
+		}
+
+		// If the web UI does not acknowledge mounting the exit modal (e.g., blank or
+		// crashed renderer), fall back to a native Win32 confirmation dialog with
+		// Cancel/No focused by default so exit never stalls or loses safety.
+		select {
+		case <-mountedCh:
+			return
+		case <-time.After(650 * time.Millisecond):
+		}
+
+		c.mu.Lock()
+		stillWaiting := c.exitPromptOpen && c.exitPromptSeq == seq && !c.exiting
+		c.mu.Unlock()
+		if !stillWaiting {
+			return
+		}
+
+		title := ExitActionLabel(scope) + "?"
+		var msg string
+		if scope == ExitScopeApp {
+			msg = "Exiting REartex stops the local server (http://127.0.0.1:8787), interrupts any active tasks or solver jobs, and disconnects open web browser sessions. Unsaved drafts in this window will also be discarded.\n\nDo you want to exit REartex?"
+		} else {
+			msg = "Closing the REartex desktop window may discard unsaved drafts in this window. The local REartex service and any open web browser sessions will continue running.\n\nDo you want to exit desktop?"
+		}
+		titlePtr, _ := windows.UTF16PtrFromString(title)
+		msgPtr, _ := windows.UTF16PtrFromString(msg)
+		res, _, _ := procMessageBoxW.Call(
+			hwnd,
+			uintptr(unsafe.Pointer(msgPtr)),
+			uintptr(unsafe.Pointer(titlePtr)),
+			mbYesNo|mbIconWarning|mbDefButton2|mbSetForeground,
+		)
+		if res == idYes {
+			c.performConfirmedExit()
+		} else {
+			c.resolveExit(seq, false)
+		}
+	}()
+}
+
+func (c *desktopController) ackExitDialogMounted(seq int) {
+	c.mu.Lock()
+	if c.exitPromptSeq == seq && c.exitMountedCh != nil {
+		select {
+		case c.exitMountedCh <- seq:
+		default:
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *desktopController) resolveExit(seq int, confirmed bool) {
+	c.mu.Lock()
+	if seq != 0 && c.exitPromptSeq != seq {
+		c.mu.Unlock()
+		return
+	}
+	if !confirmed {
+		c.exitPromptOpen = false
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	c.performConfirmedExit()
+}
+
+func (c *desktopController) performConfirmedExit() {
+	c.mu.Lock()
+	if c.exiting {
+		c.mu.Unlock()
+		return
+	}
+	c.exiting = true
+	c.exitPromptOpen = false
+	hwnd := c.hwnd
+	w := c.wv
+	c.mu.Unlock()
+
+	if w != nil && hwnd != 0 {
+		w.Dispatch(func() {
+			appTray.exiting = true
+			appTray.remove()
+			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		})
+	}
 }
 
 type serviceManager struct {
@@ -171,13 +520,16 @@ func newServiceManager(rootDir string) *serviceManager {
 	}
 }
 
+func (sm *serviceManager) willStopBackendOnExit() bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return sm.startedBackend && !desktopKeepBackendOnClose()
+}
+
 func findPostgresBinDir(rootDir string) string {
 	candidates := []string{
 		os.Getenv("ARTEX_PG_BIN"),
 		filepath.Join(rootDir, "pgsql", "bin"),
-
-
-
 	}
 	for _, dir := range candidates {
 		if dir == "" {
@@ -212,11 +564,23 @@ func isBackendHealthy(timeout time.Duration) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+func readLogTail(path string, maxLines int) string {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
 func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(string)) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	// Fast path: backend is already running & healthy
+	// Fast path: backend is already running & healthy (independent server process)
 	if isBackendHealthy(600 * time.Millisecond) {
 		onStatus("Connecting to REartex engine…")
 		return nil
@@ -225,10 +589,10 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 	// Step 1: Ensure PostgreSQL on 127.0.0.1:5433
 	if !isTCPReady(pgAddr, 400*time.Millisecond) {
 		if sm.pgBinDir == "" {
-			return fmt.Errorf("PostgreSQL is not running on %s and postgres.exe could not be located (set ARTEX_PG_BIN or start PostgreSQL manually)", pgAddr)
+			return fmt.Errorf("PostgreSQL is not running on %s and postgres.exe could not be located.\n\nStart PostgreSQL on port 5433 or set ARTEX_PG_BIN to the PostgreSQL bin directory, then click Retry.", pgAddr)
 		}
 		if _, err := os.Stat(sm.pgDataDir); err != nil {
-			return fmt.Errorf("PostgreSQL data directory not found at %s", sm.pgDataDir)
+			return fmt.Errorf("PostgreSQL data directory was not found at:\n%s\n\nInitialize or point REartex at your PostgreSQL cluster, then click Retry.", sm.pgDataDir)
 		}
 		onStatus("Starting PostgreSQL database…")
 		pgExe := filepath.Join(sm.pgBinDir, "postgres.exe")
@@ -239,7 +603,7 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 			CreationFlags: createNoWindow,
 		}
 		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("failed to start PostgreSQL (%s): %w", pgExe, err)
+			return fmt.Errorf("Failed to start PostgreSQL (%s):\n%v", pgExe, err)
 		}
 		sm.startedPG = true
 
@@ -269,27 +633,32 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 				return ctx.Err()
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("timed out waiting for PostgreSQL on %s", pgAddr)
+				return fmt.Errorf("Timed out waiting for PostgreSQL on %s.\n\nVerify your PostgreSQL service and data directory (%s), then click Retry.", pgAddr, sm.pgDataDir)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
 
-	// Step 2: Ensure artex.exe backend on 127.0.0.1:8787
+	// Step 2: Launch embedded REartex server from THIS single binary (`REartex.exe --server`)
+	// in its own process group so a desktop UI crash never interrupts active backend jobs or web sessions.
 	if !isBackendHealthy(600 * time.Millisecond) {
-		artexExe := filepath.Join(sm.rootDir, "artex.exe")
-		if _, err := os.Stat(artexExe); err != nil {
-			return fmt.Errorf("backend binary not found at %s", artexExe)
+		selfExe, err := os.Executable()
+		if err != nil || selfExe == "" {
+			return fmt.Errorf("Could not resolve REartex executable path: %v", err)
 		}
 		onStatus("Starting REartex backend engine…")
 
 		_ = os.MkdirAll(filepath.Dir(sm.logFilePath), 0o755)
+		if sm.backendLogFile != nil {
+			_ = sm.backendLogFile.Close()
+			sm.backendLogFile = nil
+		}
 		logFile, err := os.OpenFile(sm.logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err == nil {
-			_, _ = fmt.Fprintf(logFile, "\n--- REartex desktop launch %s ---\n", time.Now().Format(time.RFC3339))
+			_, _ = fmt.Fprintf(logFile, "\n--- REartex desktop launch %s (single-binary --server) ---\n", time.Now().Format(time.RFC3339))
 		}
 
-		cmd := exec.Command(artexExe, "-addr", backendAddr, "-proxy", proxyAddr)
+		cmd := exec.Command(selfExe, "--server", "-addr", backendAddr, "-proxy", proxyAddr)
 		cmd.Dir = sm.rootDir
 		cmd.Env = os.Environ()
 		if logFile != nil {
@@ -302,12 +671,11 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 			CreationFlags: createNoWindow | createNewProcessGroup,
 		}
 		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("failed to launch artex.exe: %w", err)
+			return fmt.Errorf("Failed to launch REartex backend (%s --server):\n%v", selfExe, err)
 		}
 		sm.backendCmd = cmd
 		sm.startedBackend = true
 
-		// Watch exit once so both startup and graceful shutdown share the same Wait channel
 		exited := make(chan error, 1)
 		sm.backendExited = exited
 		go func() { exited <- cmd.Wait() }()
@@ -316,13 +684,18 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 		for !isBackendHealthy(500 * time.Millisecond) {
 			select {
 			case err := <-exited:
-				return fmt.Errorf("artex.exe exited prematurely (%v). Check log: %s", err, sm.logFilePath)
+				sm.startedBackend = false
+				detail := readLogTail(sm.logFilePath, 14)
+				if detail != "" {
+					return fmt.Errorf("REartex backend exited before becoming ready (%v).\n\nLog file: %s\n\nRecent log output:\n%s", err, sm.logFilePath, detail)
+				}
+				return fmt.Errorf("REartex backend exited before becoming ready (%v).\n\nCheck log: %s", err, sm.logFilePath)
 			case <-ctx.Done():
 				return ctx.Err()
 			default:
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("timed out waiting for REartex backend on %s. Check log: %s", backendAddr, sm.logFilePath)
+				return fmt.Errorf("Timed out waiting for REartex backend on %s.\n\nCheck log: %s", backendAddr, sm.logFilePath)
 			}
 			time.Sleep(250 * time.Millisecond)
 		}
@@ -332,15 +705,6 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 	return nil
 }
 
-
-// desktopShutdownPolicy determines what happens to desktop-launched background services
-// when the window closes:
-//   - Pre-existing external engines (!sm.startedBackend) are NEVER stopped (independent lifecycle).
-//   - If ARTEX_DESKTOP_KEEP_BACKEND=1 or ARTEX_DESKTOP_SHUTDOWN_POLICY=keep, desktop-launched
-//     services stay running in the background so long-running RE tasks survive window close.
-//   - Default ("graceful"): delivers CTRL_BREAK_EVENT to artex.exe's process group so its
-//     httpSrv.Shutdown + task drain + DB flush complete cleanly (12s grace), falling back to
-//     Process.Kill only if the engine hangs, and then stops PostgreSQL via pg_ctl -m fast stop.
 func desktopKeepBackendOnClose() bool {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_DESKTOP_SHUTDOWN_POLICY")), "keep") {
 		return true
@@ -367,7 +731,6 @@ func (sm *serviceManager) shutdown() {
 		if sm.backendLogFile != nil {
 			_, _ = fmt.Fprintf(sm.backendLogFile, "--- REartex desktop graceful shutdown %s (pid=%d) ---\n", time.Now().Format(time.RFC3339), pid)
 		}
-		// Trigger artex.exe's graceful signal.NotifyContext(os.Interrupt) drain via CTRL_BREAK_EVENT
 		r1, _, _ := procGenerateConsoleCtrlEvt.Call(uintptr(ctrlBreakEvent), uintptr(pid))
 		graceful := false
 		if r1 != 0 && sm.backendExited != nil {
@@ -409,33 +772,72 @@ func (sm *serviceManager) shutdown() {
 	}
 }
 
-func focusExistingInstance() (windows.Handle, bool) {
+// acquireSingleInstance enforces strictly one desktop window per session.
+// Secondary launches during cold startup signal the activation event (waiting up
+// to 3s for the primary instance to register it) so rapid double-clicks never
+// open a second blank window.
+func acquireSingleInstance() (windows.Handle, windows.Handle, bool) {
 	namePtr, err := windows.UTF16PtrFromString(singleMutex)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	h, err := windows.CreateMutex(nil, false, namePtr)
 	if err == windows.ERROR_ALREADY_EXISTS {
+		_, _, _ = procAllowSetForegroundWin.Call(^uintptr(0))
+		evPtr, _ := windows.UTF16PtrFromString(activateEventName)
+		for attempt := 0; attempt < 30; attempt++ {
+			ev, openErr := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, evPtr)
+			if openErr == nil && ev != 0 {
+				_ = windows.SetEvent(ev)
+				_ = windows.CloseHandle(ev)
+				if h != 0 {
+					_ = windows.CloseHandle(h)
+				}
+				return 0, 0, true
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		// Fallback for an older instance without the activation event.
 		titlePtr, _ := windows.UTF16PtrFromString(appTitle)
-		// Retry briefly in case the first instance is still creating its window.
-		for attempt := 0; attempt < 4; attempt++ {
-			hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
-			if hwnd != 0 {
-				valid, _, _ := procIsWindow.Call(hwnd)
-				if valid != 0 {
-					showMainWindow(hwnd)
-					if h != 0 {
-						_ = windows.CloseHandle(h)
-					}
-					return 0, true
+		if hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr))); hwnd != 0 {
+			if valid, _, _ := procIsWindow.Call(hwnd); valid != 0 {
+				showMainWindow(hwnd)
+				if h != 0 {
+					_ = windows.CloseHandle(h)
+				}
+				return 0, 0, true
+			}
+		}
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+		return 0, 0, true
+	}
+
+	evPtr, _ := windows.UTF16PtrFromString(activateEventName)
+	ev, _ := windows.CreateEvent(nil, 0, 0, evPtr)
+	return h, ev, false
+}
+
+func startActivationWatcher(ctx context.Context, ev windows.Handle, hwndPtr *atomic.Uintptr, pending *atomic.Bool) {
+	if ev == 0 {
+		return
+	}
+	go func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			res, _ := windows.WaitForSingleObject(ev, 400)
+			if res == windows.WAIT_OBJECT_0 {
+				if h := hwndPtr.Load(); h != 0 {
+					procPostMessageW.Call(h, wmActivateApp, 0, 0)
+				} else {
+					pending.Store(true)
 				}
 			}
-			time.Sleep(80 * time.Millisecond)
 		}
-		// Existing mutex holder has no window (zombie process) — do NOT block launching a fresh window.
-		return h, false
-	}
-	return h, false
+	}()
 }
 
 func setAppUserModelID() {
@@ -464,7 +866,6 @@ func computeWindowSize() (uint, uint) {
 		}
 	}
 
-	// Target generous 1500x920 logical px scaled for HiDPI displays, clamped to 92% x 88% of screen.
 	w := 1500 * dpi / 96
 	h := 920 * dpi / 96
 	maxW := screenW * 92 / 100
@@ -502,7 +903,6 @@ func rgbToColorRef(r, g, b int) uint32 {
 	} else if b > 255 {
 		b = 255
 	}
-	// Win32 COLORREF is 0x00BBGGRR
 	return uint32(r) | (uint32(g) << 8) | (uint32(b) << 16)
 }
 
@@ -517,7 +917,6 @@ func applyWindowTheme(hwnd uintptr, isDark bool, captionColor uint32) {
 	_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaUseImmersiveDarkMode, uintptr(unsafe.Pointer(&dark)), unsafe.Sizeof(dark))
 	_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaCaptionColor, uintptr(unsafe.Pointer(&captionColor)), unsafe.Sizeof(captionColor))
 
-	// Harmonized subtle 1px Windows 11 outer border: dark #2e2e36, light #d4d4d8
 	borderColor := rgbToColorRef(0xd4, 0xd4, 0xd8)
 	if isDark {
 		borderColor = rgbToColorRef(0x2e, 0x2e, 0x36)
@@ -529,17 +928,14 @@ func applyNativeWindowPolish(hwnd uintptr) {
 	if hwnd == 0 {
 		return
 	}
-	// Initial theme matches the dark splash screen; web pages sync dynamically via __reartexSyncTheme.
 	applyWindowTheme(hwnd, true, rgbToColorRef(0x0d, 0x0d, 0x13))
 
-	// Native Windows 11 rounded corners + 1px DWM glass frame extension to keep native drop shadow.
 	var cornerPref uint32 = dwmwcpRound
 	_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&cornerPref)), unsafe.Sizeof(cornerPref))
 
 	margins := dwmMargins{CyTopHeight: 1}
 	_, _, _ = procDwmExtendFrame.Call(hwnd, uintptr(unsafe.Pointer(&margins)))
 
-	// Explicitly set crisp high-DPI big (taskbar/Alt+Tab) and small icons from embedded resource ID 1.
 	var hinst windows.Handle
 	if windows.GetModuleHandleEx(0, nil, &hinst) == nil {
 		dpi := uintptr(96)
@@ -629,7 +1025,6 @@ func framelessWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 		if wParam != 0 && lParam != 0 {
 			params := (*ncCalcSizeParams)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
 			origTop := params.Rgrc[0].Top
-			// Let the default WndProc compute native invisible side/bottom resize borders.
 			res, _, _ := procCallWindowProcW.Call(framelessOrigWndProc, hwnd, msg, wParam, lParam)
 			zoomed, _, _ := procIsZoomed.Call(hwnd)
 			if zoomed != 0 {
@@ -639,13 +1034,11 @@ func framelessWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 				}
 				params.Rgrc[0].Top = top
 			} else {
-				// Reclaim the entire top OS caption bar seamlessly.
 				params.Rgrc[0].Top = origTop
 			}
 			return res
 		}
 	case wmNCActivate:
-		// Pass lParam=-1 so DefWindowProc updates activation state without repainting a classic titlebar.
 		res, _, _ := procCallWindowProcW.Call(framelessOrigWndProc, hwnd, msg, wParam, ^uintptr(0))
 		return res
 	case wmSize:
@@ -678,14 +1071,12 @@ func installFramelessChrome(hwnd uintptr, w webview2.WebView) {
 	framelessWebview = w
 	framelessCallback = windows.NewCallback(framelessWndProc)
 	framelessOrigWndProc, _, _ = procSetWindowLongPtrW.Call(hwnd, gwlpWndProc, framelessCallback)
-	// Force immediate WM_NCCALCSIZE + WM_SIZE so WebView2 expands into the reclaimed top bar.
 	_, _, _ = procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 }
 
 func bindWindowControls(hwnd uintptr, w webview2.WebView) {
 	_ = w.Bind("__reartexWinStartDrag", func() {
 		w.Dispatch(func() {
-			// Guard against quick click/double-click where left button was already released.
 			state, _, _ := procGetAsyncKeyState.Call(vkLButton)
 			if state&0x8000 == 0 {
 				return
@@ -724,218 +1115,42 @@ func bindWindowControls(hwnd uintptr, w webview2.WebView) {
 			applyWindowTheme(hwnd, isDark, colorRef)
 		})
 	})
+	_ = w.Bind("__reartexGetDesktopState", func() desktopStatePayload {
+		return appController.snapshotState()
+	})
+	_ = w.Bind("__reartexSetCloseBehavior", func(behavior string) desktopStatePayload {
+		return appController.setCloseBehavior(behavior)
+	})
+	_ = w.Bind("__reartexSaveLastRoute", func(user, path string) {
+		appController.saveLastRoute(user, path)
+	})
+	_ = w.Bind("__reartexClearLastRoute", func() {
+		appController.clearLastRoute()
+	})
+	_ = w.Bind("__reartexOpenInBrowser", func(path string) {
+		safe := SanitizeSavedRoutePath(path)
+		if safe == "" {
+			openURLInBrowser(startURL)
+			return
+		}
+		openURLInBrowser(baseURL + safe)
+	})
+	_ = w.Bind("__reartexRequestExit", func(source string) {
+		if strings.TrimSpace(source) == "" {
+			source = "window_close"
+		}
+		appController.requestExit(source)
+	})
+	_ = w.Bind("__reartexExitDialogMounted", func(seq int) {
+		appController.ackExitDialogMounted(seq)
+	})
+	_ = w.Bind("__reartexResolveExit", func(seq int, confirmed bool) {
+		appController.resolveExit(seq, confirmed)
+	})
 }
 
-func buildSplashHTML() string {
-	return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>REartex</title>
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body {
-    width: 100%;
-    height: 100%;
-    background: #0d0d13;
-    color: #f4f4f5;
-    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    user-select: none;
-  }
-  .titlebar {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 40px;
-    display: flex;
-    align-items: stretch;
-    justify-content: flex-end;
-    z-index: 20;
-  }
-  .drag-zone {
-    flex: 1;
-    height: 100%;
-  }
-  .win-btn {
-    width: 44px;
-    height: 40px;
-    border: none;
-    background: transparent;
-    color: #a1a1aa;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: default;
-    transition: background-color 120ms ease, color 120ms ease;
-  }
-  .win-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #f4f4f5;
-  }
-  .win-btn.close:hover {
-    background: #e81123;
-    color: #ffffff;
-  }
-  .wrap {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 22px;
-    max-width: 460px;
-    padding: 32px;
-    text-align: center;
-  }
-  .mark {
-    width: 168px;
-    height: auto;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    animation: breathe 2.2s ease-in-out infinite;
-  }
-  .mark svg {
-    width: 100%;
-    height: auto;
-    display: block;
-  }
-  @keyframes breathe {
-    0%, 100% { opacity: 0.92; transform: translateY(0); }
-    50% { opacity: 1; transform: translateY(-2px); }
-  }
-  .brand {
-    font-size: 20px;
-    font-weight: 500;
-    letter-spacing: 0.24em;
-    padding-left: 0.24em;
-    color: #f4f4f5;
-  }
-  .brand .re {
-    color: #818cf8;
-    font-weight: 600;
-  }
-  .status-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 13px;
-    color: #a1a1aa;
-  }
-  .spinner {
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    border: 2px solid rgba(129, 140, 248, 0.22);
-    border-top-color: #818cf8;
-    animation: spin 0.75s linear infinite;
-  }
-  @keyframes spin {
-    to { transform: rotate(360deg); }
-  }
-  .error-box {
-    display: none;
-    flex-direction: column;
-    gap: 12px;
-    padding: 16px 18px;
-    border-radius: 10px;
-    background: rgba(239, 68, 68, 0.1);
-    border: 1px solid rgba(239, 68, 68, 0.35);
-    color: #fecaca;
-    font-size: 12.5px;
-    line-height: 1.5;
-    text-align: left;
-    user-select: text;
-    width: 100%;
-    word-break: break-word;
-  }
-  .retry-btn {
-    align-self: flex-start;
-    padding: 7px 16px;
-    border-radius: 7px;
-    border: 1px solid rgba(129, 140, 248, 0.45);
-    background: #4f46e5;
-    color: #ffffff;
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  .retry-btn:hover { background: #6366f1; }
-</style>
-</head>
-<body>
-  <div class="titlebar">
-    <div class="drag-zone" id="splash-drag"></div>
-    <button class="win-btn" type="button" aria-label="Minimize" onclick="window.__reartexWinMinimize && window.__reartexWinMinimize()">
-      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.1"/></svg>
-    </button>
-    <button class="win-btn" type="button" aria-label="Maximize" onclick="window.__reartexWinToggleMaximize && window.__reartexWinToggleMaximize()">
-      <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
-    </button>
-    <button class="win-btn close" type="button" aria-label="Close" onclick="window.__reartexWinClose && window.__reartexWinClose()">
-      <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.1"/></svg>
-    </button>
-  </div>
-  <div class="wrap">
-    <div class="mark">` + logoMarkSVG + `</div>
-    <div class="brand"><span class="re">RE</span>ARTEX</div>
-    <div id="status-row" class="status-row">
-      <div class="spinner"></div>
-      <span id="status-text">Initializing REartex…</span>
-    </div>
-    <div id="error-box" class="error-box">
-      <div id="error-text"></div>
-      <button class="retry-btn" onclick="window.reartexRetry && window.reartexRetry()">Retry</button>
-    </div>
-  </div>
-  <script>
-    (function() {
-      var drag = document.getElementById('splash-drag');
-      if (drag) {
-        drag.addEventListener('mousedown', function(e) {
-          if (e.button === 0 && e.detail === 1 && window.__reartexWinStartDrag) {
-            window.__reartexWinStartDrag();
-          }
-        });
-        drag.addEventListener('dblclick', function() {
-          if (window.__reartexWinToggleMaximize) window.__reartexWinToggleMaximize();
-        });
-      }
-      var notifyReady = function() {
-        if (window.__ARTEX_DESKTOP__ && typeof window.__reartexWinClose === 'function' && typeof window.__reartexSplashReady === 'function') {
-          window.__reartexSplashReady();
-          return true;
-        }
-        return false;
-      };
-      if (!notifyReady()) {
-        var tries = 0;
-        var timer = setInterval(function() {
-          if (notifyReady() || ++tries > 40) clearInterval(timer);
-        }, 15);
-      }
-    })();
-    window.__setStatus = function(msg) {
-      document.getElementById('status-row').style.display = 'flex';
-      document.getElementById('error-box').style.display = 'none';
-      document.getElementById('status-text').textContent = msg;
-    };
-    window.__setError = function(msg) {
-      document.getElementById('status-row').style.display = 'none';
-      document.getElementById('error-box').style.display = 'flex';
-      document.getElementById('error-text').textContent = msg;
-    };
-  </script>
-</body>
-</html>`
-}
-
-// desktopInitScript bridges native frameless window controls & dynamic theme sync to the web UI,
-// and prevents browser-only shortcuts (like F5 reload or Alt+Left/Right history back) from
-// disrupting the IDA-style Reverse Engineering IDE while preserving Ctrl+C/V/X/A/Z and Ctrl+Shift+R.
+// desktopInitScript bridges native frameless window controls, desktop preferences,
+// exit confirmation events, tray Settings navigation, and dynamic theme sync.
 const desktopInitScript = `
 (function() {
   if (window.__reartexDesktopInit) return;
@@ -950,6 +1165,28 @@ const desktopInitScript = `
     window.dispatchEvent(new CustomEvent('reartex-desktop-ready'));
   } catch (_) {}
 
+  window.__reartexApplyDesktopState = function(state) {
+    if (!state || typeof state !== 'object') return;
+    window.__reartexDesktopState = state;
+    try {
+      window.dispatchEvent(new CustomEvent('reartex-desktop-state', { detail: state }));
+    } catch (_) {}
+  };
+
+  window.__reartexBeginExitFlow = function(payload) {
+    window.__reartexPendingExitRequest = payload || null;
+    try {
+      window.dispatchEvent(new CustomEvent('reartex-desktop-exit-request', { detail: payload }));
+    } catch (_) {}
+  };
+
+  window.__reartexOpenAppPreferences = function() {
+    window.__reartexPendingOpenAppPrefs = true;
+    try {
+      window.dispatchEvent(new CustomEvent('reartex-open-app-preferences'));
+    } catch (_) {}
+  };
+
   window.__reartexSetMaximizedState = function(maximized) {
     window.__reartexMaximized = !!maximized;
     try {
@@ -960,6 +1197,11 @@ const desktopInitScript = `
   if (typeof window.__reartexWinIsMaximized === 'function') {
     window.__reartexWinIsMaximized().then(function(m) {
       window.__reartexSetMaximizedState(!!m);
+    }).catch(function() {});
+  }
+  if (typeof window.__reartexGetDesktopState === 'function') {
+    window.__reartexGetDesktopState().then(function(st) {
+      window.__reartexApplyDesktopState(st);
     }).catch(function() {});
   }
 
@@ -1072,22 +1314,18 @@ const desktopInitScript = `
   window.addEventListener('auxclick', blockMouseSideNav, true);
 
   window.addEventListener('keydown', function(e) {
-    // Allow intentional hard reload with Ctrl+Shift+R
     if (e.ctrlKey && e.shiftKey && (e.key === 'R' || e.key === 'r')) {
       return;
     }
-    // Prevent native F5 page refresh so RE IDE can handle F5 (Decompile) cleanly
     if (e.key === 'F5') {
       e.preventDefault();
       return;
     }
-    // Route Alt+Left / Alt+Right globally through REartex's 3-tier navigation stack
     if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       window.__reartexDispatchAppNav(e.key === 'ArrowLeft' ? 'back' : 'forward');
       return;
     }
-    // Prevent native browser print / save-page dialogs
     if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === 'p' || e.key === 'P' || e.key === 's' || e.key === 'S')) {
       e.preventDefault();
       return;
@@ -1096,39 +1334,59 @@ const desktopInitScript = `
 })();
 `
 
-func resolveRootDir() string {
-	exePath, err := os.Executable()
-	if err == nil {
-		dir := filepath.Dir(exePath)
-		if _, err := os.Stat(filepath.Join(dir, "artex.exe")); err == nil {
-			return dir
-		}
-		// Fallback: if running from desktop/ subdirectory during development
-		parent := filepath.Dir(dir)
-		if _, err := os.Stat(filepath.Join(parent, "artex.exe")); err == nil {
-			return parent
-		}
-		return dir
+func attachParentConsoleIfNeeded() {
+	if _, err := os.Stdout.Stat(); err == nil {
+		return
 	}
-	wd, _ := os.Getwd()
-	return wd
+	if r1, _, _ := procAttachConsole.Call(attachParentProcess); r1 != 0 {
+		if f, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+			os.Stdout = f
+			os.Stderr = f
+		}
+	}
+}
+
+func resolveRootDir() string {
+	exePath, _ := os.Executable()
+	return ResolveAppRootDir(exePath, os.Stat)
 }
 
 func main() {
+	// 1. Exec shim / MCP drop mode.
+	server.RunExecShimIfRequested(os.Args)
+
+	// 2. Single-binary headless server mode (`REartex.exe --server ...` or server CLI flags).
+	if isServer, serverArgs := ParseServerModeArgs(os.Args[1:]); isServer {
+		attachParentConsoleIfNeeded()
+		server.SealProcessEnv()
+		os.Exit(appserver.Run(version, serverArgs))
+	}
+
+	// 3. Desktop GUI mode: lock Win32 STA UI thread ONLY for GUI mode.
+	runtime.LockOSThread()
 	setAppUserModelID()
-	mutexHandle, alreadyOpen := focusExistingInstance()
+
+	mutexHandle, activateEvent, alreadyOpen := acquireSingleInstance()
 	if alreadyOpen {
 		return
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	var hwndAtomic atomic.Uintptr
+	var pendingActivate atomic.Bool
+	startActivationWatcher(ctx, activateEvent, &hwndAtomic, &pendingActivate)
+
 	rootDir := resolveRootDir()
+	sm := newServiceManager(rootDir)
+	appController.init(rootDir, sm)
+
 	profileDir := filepath.Join(rootDir, "data", "webview2_profile")
 	_ = os.MkdirAll(profileDir, 0o755)
 
 	winW, winH := computeWindowSize()
 
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
-		Debug:     true, // preserves standard Copy/Paste right-click menu & F12 DevTools if needed
+		Debug:     true,
 		DataPath:  profileDir,
 		AutoFocus: true,
 		WindowOptions: webview2.WindowOptions{
@@ -1140,6 +1398,10 @@ func main() {
 		},
 	})
 	if w == nil {
+		cancel()
+		if activateEvent != 0 {
+			_ = windows.CloseHandle(activateEvent)
+		}
 		if mutexHandle != 0 {
 			_ = windows.CloseHandle(mutexHandle)
 		}
@@ -1147,9 +1409,14 @@ func main() {
 	}
 
 	hwnd := uintptr(w.Window())
+	hwndAtomic.Store(hwnd)
 	applyNativeWindowPolish(hwnd)
 	installFramelessChrome(hwnd, w)
-	appTray.install(hwnd)
+	trayAvail := appTray.install(hwnd)
+	appController.attachWindow(hwnd, w, trayAvail)
+	if pendingActivate.Swap(false) {
+		showMainWindow(hwnd)
+	}
 
 	bridgeReady := make(chan struct{})
 	var bridgeReadyOnce sync.Once
@@ -1159,11 +1426,7 @@ func main() {
 
 	bindWindowControls(hwnd, w)
 	w.Init(desktopInitScript)
-	w.SetHtml(buildSplashHTML())
-
-	sm := newServiceManager(rootDir)
-
-	ctx, cancel := context.WithCancel(context.Background())
+	w.SetHtml(BuildSplashHTML(logoMarkSVG))
 
 	setSplashStatus := func(msg string) {
 		b, _ := json.Marshal(msg)
@@ -1178,27 +1441,38 @@ func main() {
 		})
 	}
 
-	var boot func()
-	boot = func() {
+	boot := func() {
+		appController.mu.Lock()
+		if appController.booting || appController.exiting {
+			appController.mu.Unlock()
+			return
+		}
+		appController.booting = true
+		appController.mu.Unlock()
+
 		go func() {
+			defer func() {
+				appController.mu.Lock()
+				appController.booting = false
+				appController.mu.Unlock()
+			}()
+
 			if err := sm.ensureStarted(ctx, setSplashStatus); err != nil {
 				if ctx.Err() == nil {
 					setSplashError(err.Error())
 				}
 				return
 			}
-			// Wait until WebView2 finishes registering all AddScriptToExecuteOnDocumentCreated
-			// IPC bindings before triggering the first HTTP navigation (prevents fast-path race).
 			select {
 			case <-bridgeReady:
 			case <-time.After(350 * time.Millisecond):
 			case <-ctx.Done():
 				return
 			}
+			appController.setAppLoaded(true)
 			w.Dispatch(func() {
 				w.Navigate(startURL)
 			})
-			// Belt-and-suspenders re-notify in case React hydrated slightly before script registration.
 			go func() {
 				for _, delay := range []time.Duration{450 * time.Millisecond, 1200 * time.Millisecond} {
 					select {
@@ -1207,6 +1481,7 @@ func main() {
 							w.Eval(desktopInitScript)
 							w.Eval("window.dispatchEvent(new CustomEvent('reartex-desktop-ready'))")
 						})
+						appController.pushStateToWeb()
 					case <-ctx.Done():
 						return
 					}
@@ -1224,9 +1499,11 @@ func main() {
 	w.Run()
 	appTray.remove()
 
-	// Clean, immediate shutdown so WebView2 COM threads never leave a ghost REartex.exe process.
 	cancel()
 	sm.shutdown()
+	if activateEvent != 0 {
+		_ = windows.CloseHandle(activateEvent)
+	}
 	if mutexHandle != 0 {
 		_ = windows.CloseHandle(mutexHandle)
 	}
