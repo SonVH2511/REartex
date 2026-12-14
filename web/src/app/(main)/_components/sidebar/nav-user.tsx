@@ -16,6 +16,7 @@ import {
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
 import { t } from "@/i18n";
 import { auth } from "@/lib/auth";
+import { clearDesktopLastRoute } from "@/lib/desktop-bridge";
 import { getInitials } from "@/lib/utils";
 
 import { ChangePasswordDialog } from "./change-password-dialog";
@@ -33,6 +34,7 @@ export function NavUser({
   const [pwOpen, setPwOpen] = React.useState(false);
 
   function handleLogout() {
+    clearDesktopLastRoute();
     auth.clearToken();
     // Hard navigation: let the browser start a fresh request with the cleared cookie,
     // so middleware reads the empty token correctly and lets /login through

@@ -1940,4 +1940,12 @@ export const api = {
       language,
       save,
     }).then((r) => r.client_report),
+  desktopExitImpact: () =>
+    get<{
+      running_tasks: number;
+      running_solver_jobs: number;
+      active_chat_runs: number;
+      active_streams: number;
+      web_tabs_measurable: boolean;
+    }>("/desktop/exit-impact"),
 };

@@ -228,36 +228,33 @@ On first use, the server prints a one-time setup token to its console. Open [the
 
 ### Windows desktop
 
-**Open `REartex.exe` for the desktop app.** The two executables have different jobs.
+**Open `REartex.exe`.** On Windows, the desktop WebView2 client and the embedded REartex web/API service are compiled into **one executable (`REartex.exe`)**.
 
-| File | What you get | Where to find it |
-| --- | --- | --- |
-| `REartex.exe` | Windows client with the REartex icon, WebView2 window and tray menu | Repository root after [build-desktop.ps1](build-desktop.ps1) |
-| `artex.exe` | Console service that serves the web UI and API | `dist\artex-windows-amd64\artex.exe` after the Windows target of [build.sh](build.sh) |
+| How you run `REartex.exe` | What it does |
+| --- | --- |
+| Double-click `REartex.exe` | Opens the desktop app, connects to a running local service on `127.0.0.1:8787` or starts `REartex.exe --server` in a separate process, and keeps your data in sync with web browser sessions. |
+| `REartex.exe --server` | Runs the embedded web UI and HTTP API headless without opening a desktop window or tray icon (also accepts `-addr`, `-proxy`, `-data`, `--version`). |
 
-#### Build the window
+#### Build `REartex.exe`
 
-Use **PowerShell on Windows x64** in the folder containing `build-desktop.ps1`. Install [Go for Windows](https://go.dev/dl/) 1.27.4 or newer, then reopen the terminal. Go installed inside WSL belongs to a separate environment. The window also needs [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Use **PowerShell on Windows x64** in the folder containing `build-desktop.ps1`. Install [Go for Windows](https://go.dev/dl/) 1.26.11 or newer, then reopen the terminal. Go installed inside WSL belongs to a separate environment. The desktop window also needs [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 ```powershell
 go version
-.\build-desktop.ps1
+.\build-desktop.ps1 -BuildUI
 .\build-desktop.ps1 -Check
 ```
 
-Look for `REartex.exe` beside `build-desktop.ps1`. The script generates the icon and manifest from [winres.json](desktop/winres/winres.json), then builds the [desktop module](desktop/go.mod). The first build downloads Go dependencies and the pinned resource generator. Use `-Check` alone to inspect readiness without rebuilding.
-
-> **A successful client build only confirms that the window was compiled.** If both backend checks print `False`, the window has no service to display. The client build leaves services, configuration and database files untouched.
+Look for `REartex.exe` beside `build-desktop.ps1`. The script generates the icon and manifest from [winres.json](desktop/winres/winres.json), exports the static UI into `server\webui\dist` when `-BuildUI` is passed, and builds the unified binary (`-tags embedui`) from [desktop/](desktop/). Use `-Check` alone to inspect readiness without rebuilding.
 
 #### Before opening the window
 
-1. **If the local web UI already works** at [127.0.0.1:8787](http://127.0.0.1:8787), the launcher can reuse that service. A second backend is unnecessary.
-2. **If you have the Windows server build** in `dist`, the launcher expects `artex.exe` next to `REartex.exe` when it needs to start the service. Keep the complete installation and its [configuration](#database-and-local-state) together. The launcher does not search `dist`.
-3. **On a fresh machine**, check the [installation options](#installation) first. Building the window does not install PostgreSQL or create a database. For local startup the launcher checks port `5433`, then looks for PostgreSQL binaries and an initialized `data\pgdata` cluster. An empty folder cannot substitute for a cluster. If the server is already running, the launcher skips this step.
+1. **If the local web UI already works** at [127.0.0.1:8787](http://127.0.0.1:8787), `REartex.exe` reuses that running service without starting a second backend.
+2. **On a fresh machine**, check the [installation options](#installation) first. Building `REartex.exe` does not install PostgreSQL or create a database. For local startup, `REartex.exe` checks port `5433`, then looks for PostgreSQL binaries and an initialized `data\pgdata` cluster. An empty folder cannot substitute for a cluster. If the server is already running, startup skips this step.
 
-Once the service is ready, double-click **REartex.exe**. The first visit uses the [setup page](http://127.0.0.1:8787/setup). If the launcher started the service, its console output goes to `data\logs\desktop-backend.log`. Keep that log private, as it can contain the setup token.
+Once the service is ready, double-click **REartex.exe**. The first visit uses the [setup page](http://127.0.0.1:8787/setup). When `REartex.exe` starts the embedded `--server` child process, its console output goes to `data\logs\desktop-backend.log`. Keep that log private, as it can contain the setup token.
 
-**Window controls** · Close hides the window when the tray icon is available. Click the icon to restore it or use **Exit REartex** to quit before rebuilding. Windows may put the icon under **Show hidden icons**.
+**Window controls, tray & Preferences** · By default, closing the window (`X` / `Alt+F4`) hides it to the system tray (or minimizes to the taskbar if no tray is available) without interrupting web sessions or background tasks. Configure close behavior under **Settings → Preferences** (`Hide to tray` or `Ask before exiting`), or quit via the tray menu (**Open REartex**, **Open in browser**, **Settings**, **Exit REartex** / **Exit desktop**). Exiting shows an impact dialog listing active tasks, solver jobs, chats, and unsaved drafts before stopping the local service. Windows may place the tray icon under **Show hidden icons**.
 
 ## First task
 

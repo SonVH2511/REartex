@@ -2,6 +2,8 @@
 
 import { Settings } from "lucide-react";
 
+import { DesktopApplicationBehaviorControl } from "@/components/desktop-shell-host";
+import { useIsDesktop } from "@/components/desktop-window-controls";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -24,6 +26,7 @@ import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 import { type Locale, LOCALES, locale, setLocale, t } from "@/i18n";
 
 export function LayoutControls() {
+  const isDesktop = useIsDesktop();
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const resolvedThemeMode = usePreferencesStore((s) => s.resolvedThemeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
@@ -272,6 +275,13 @@ export function LayoutControls() {
                 </ToggleGroupItem>
               </ToggleGroup>
             </div>
+
+            {isDesktop && (
+              <div className="space-y-2 border-t pt-3">
+                <div className="font-medium text-xs text-foreground">{t("Application")}</div>
+                <DesktopApplicationBehaviorControl compact />
+              </div>
+            )}
 
             <Button type="button" size="sm" variant="outline" className="w-full text-xs" onClick={handleRestore}>
               {t("Restore Defaults")}

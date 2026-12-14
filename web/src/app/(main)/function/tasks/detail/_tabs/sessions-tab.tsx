@@ -52,6 +52,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { useDesktopDirtySource } from "@/lib/desktop-bridge";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
@@ -564,6 +565,10 @@ export function SessionsTab({
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  useDesktopDirtySource(
+    `task-sessions-composer:${taskId}`,
+    input.trim().length > 0 || workerMessage.trim().length > 0 || attachments.length > 0,
+  );
 
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;

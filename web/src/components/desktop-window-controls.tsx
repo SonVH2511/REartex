@@ -5,6 +5,7 @@ import * as React from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 import { handleAppNavInput } from "@/lib/app-nav-history";
+import { resolveDesktopCloseLabel, useDesktopState } from "@/lib/desktop-bridge";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
@@ -107,6 +108,8 @@ const windowButton =
 
 function DesktopWindowControls() {
   const maximized = useWindowMaximized(true);
+  const desktopState = useDesktopState(true);
+  const closeLabel = t(resolveDesktopCloseLabel(desktopState));
 
   return (
     <div data-no-drag="true" className="flex h-full shrink-0 items-stretch select-none">
@@ -162,8 +165,8 @@ function DesktopWindowControls() {
       </button>
       <button
         type="button"
-        aria-label={t("Hide to system tray")}
-        title={t("Hide to system tray")}
+        aria-label={closeLabel}
+        title={closeLabel}
         onClick={() => void window.__reartexWinClose?.()}
         className={cn(windowButton, "hover:bg-[#e81123] hover:text-white")}
       >
