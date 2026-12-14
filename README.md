@@ -33,7 +33,7 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 ## Latest Release
 
-**v1.0.0** · 15 December 2026 · Draft
+**v1.0.0** · 15 December 2026
 
 - [Analysis Coverage](#analysis-coverage) shows which stages have supporting evidence and what still needs review.
 - Removed the standalone **Call Chain** tab. Open it from **Analysis Coverage → Functions** or double-click a function in [Call Map](#binary-topology).
