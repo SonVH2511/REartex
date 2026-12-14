@@ -55,9 +55,8 @@ func logConfigSnapshot(s configSnapshot) {
 	log.Printf("[config] snapshot %s", b)
 }
 
-// version is the build version, injected at release time via
-// -ldflags "-X main.version=<tag>". Defaults to "dev" for local builds.
-var version = "dev"
+// Source version from VERSION. An explicit linker version takes precedence.
+var version = "1.0.0"
 
 const banner = `
     _    ____ _____ _______  __

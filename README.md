@@ -13,7 +13,7 @@ Map a program’s execution, trace each finding back to the bytes, and hand the 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)](docker-compose.yml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-218759)](cmd/reartex-mcp/)
 
-[Latest update](#latest-update) · [Windows desktop](#windows-desktop) · [Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+[Latest release](#latest-release) · [Windows desktop](#windows-desktop) · [Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
 **[How I built REartex](https://sonvh2511.github.io/post/?slug=blog4)** · Read the design story on my blog (in Vietnamese).
 
@@ -31,15 +31,14 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 ---
 
-## Latest update
+## Latest Release
 
-**14 December 2026 · Coverage, tool tags and the Windows client**
+**v1.0.0** · 14 December 2026 · Draft
 
-- [Analysis Coverage](#analysis-coverage) has its own task tab. The demo shows all 11 stages backed by evidence, with two facts still awaiting review. Click a cell to inspect the source.
-- [Call Map](#binary-topology) starts with helper functions visible. Open Call Chain from a function when you need its immediate neighbors.
-- The code viewer can show a listing preview while pseudocode loads. Coverage loads the function inventory in parallel so the evidence map can appear first.
-- [Tool Manager](#tool-manager) puts tools in one list with clickable tags, icons and versions. An inventory entry can have several tags.
-- The [Windows client](#windows-desktop) keeps its title bar visible while you scroll. Closing the window hides it in the notification area when the tray icon is available.
+- [Analysis Coverage](#analysis-coverage) shows which stages have supporting evidence and what still needs review.
+- Removed the standalone **Call Chain** tab. Open it from **Analysis Coverage → Functions** or double-click a function in [Call Map](#binary-topology).
+- [Tool Manager](#tool-manager) lets you organize and filter tools by tag.
+- The [Windows client](#windows-desktop) has a cleaner interface that's easier to navigate.
 
 [![Desktop layout showing the evidence map, linked records and review counts](docs/images/reartex/analysis-coverage.png)](docs/images/reartex/analysis-coverage.png)
 
@@ -115,7 +114,7 @@ The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` 
 
 ## Screenshots
 
-Click an image to inspect it at full resolution. The [desktop layout above](#latest-update) is a browser preview of the Windows interface. The screenshots show a recorded demo task with sample names. Answers and local installation paths are hidden. The smaller examples use the DLL from the quick start.
+Click an image to inspect it at full resolution. The [desktop layout above](#latest-release) is a browser preview of the Windows interface. The screenshots show a recorded demo task with sample names. Answers and local installation paths are hidden. The smaller examples use the DLL from the quick start.
 
 ### Execution Flow
 
