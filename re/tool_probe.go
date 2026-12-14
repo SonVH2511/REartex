@@ -22,6 +22,12 @@ var adapterPrograms = map[string]string{
 	"python": "python([0-9]+([.][0-9]+)?)?|py", "sage": "sage", "wsl_python": "python3([.][0-9]+)?",
 }
 
+// IsToolAdapter also bounds keys used for host-side display preferences.
+func IsToolAdapter(id string) bool {
+	_, ok := adapterPrograms[id]
+	return ok
+}
+
 func (v ToolSelection) validate() error {
 	pattern, ok := adapterPrograms[v.Adapter]
 	if !ok {
@@ -111,7 +117,7 @@ func probeTool(ctx context.Context, t *ToolTest) error {
 		return errors.New("missing Ghidra application.version")
 	}
 	if t.Adapter == "ilspy" && strings.EqualFold(filepath.Base(t.Path), "dnSpy.Console.exe") {
-		version, err := launcherVersion(t.Path)
+		version, err := LauncherVersion(t.Path)
 		if err != nil {
 			return fmt.Errorf("dnSpy launcher: %w", err)
 		}

@@ -49,6 +49,9 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	toolIcons     toolIconCache
+	inventory     softwareInventoryStore
+
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
@@ -994,6 +997,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/agents/{key}/visibility", s.pgSetAgentVisibility)
 	// built-in tool catalog (description/param defaults editable, bound per agent; key and handler live in code)
 	mux.HandleFunc("GET /api/tools", s.pgListTools)
+	mux.HandleFunc("GET /api/tools/inventory", s.softwareInventory)
+	mux.HandleFunc("POST /api/tools/inventory", s.softwareInventory)
 	mux.HandleFunc("PUT /api/tools/{key}", s.pgUpdateTool)
 	mux.HandleFunc("POST /api/tools/custom", s.pgCreateCustomTool)
 	mux.HandleFunc("POST /api/tools/custom/test", s.pgTestCustomTool)

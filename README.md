@@ -117,7 +117,7 @@ Open an image at full size to read the labels. The Vault screenshots show a reco
 | <img src="docs/images/reartex/vault-workspace.webp" width="460" alt="A function graph alongside IDA pseudocode"> | <img src="docs/images/reartex/report.png" width="460" alt="Markdown draft with its rendered report"> |
 
 <details>
-<summary>More screenshots (sections, strings, bytes, annotations, evidence and toolchain)</summary>
+<summary>More screenshots (sections, strings, bytes, annotations, evidence and Tool Manager)</summary>
 
 | Sections | Strings |
 | :---: | :---: |
@@ -131,7 +131,7 @@ Open an image at full size to read the labels. The Vault screenshots show a reco
 | :---: | :---: |
 | <img src="docs/images/reartex/execution-flow.png" width="460" alt="The three stages of the addition example"> | <img src="docs/images/reartex/exploration.png" width="460" alt="The offset check leads to an observation and a finding"> |
 
-| Finding & evidence | RE Toolchain |
+| Finding & evidence | Tool Manager |
 | :---: | :---: |
 | <img src="docs/images/reartex/finding.png" width="460" alt="A finding bound to four bytes of the sample"> | <img src="docs/images/reartex/toolchain.png" width="460" alt="Unsaved example configuration with the current installation path hidden"> |
 
@@ -225,15 +225,19 @@ The first three bytes encode `lea eax, [rcx + rdx]`. The last byte is `ret`. The
 
 </details>
 
-## Toolchain
+## Tool Manager
 
-Open **System → Tools → RE Toolchain** to see the active backend and UI revisions, detected tools, and saved paths. Paths refer to the machine running the backend. A browser on another computer cannot supply its own installation of an analyzer.
+Open **System → Tools → Tool Manager** to see the active backend and UI revisions, detected tools, and saved paths. Paths refer to the machine running the backend. A browser on another computer cannot supply its own installation of an analyzer.
+
+Click a tag beside a tool's name to filter the list. Click it again to clear the filter. You can also type an exact tag such as `#RE` in the search box.
+
+Use **Add tool → Inventory only** to record a name, absolute path, version and icon without an adapter. Tags are optional. Separate multiple tags with commas. These entries do not grant agents permission to launch programs. On Windows, Tool Manager can read the embedded icon and version from a registered local executable. You can also supply them manually. Select a supported adapter to configure a tool for analysis.
 
 ### Switch IDA versions
 
 Suppose 9.4 is active and 9.5 is installed alongside it.
 
-The [toolchain screenshot](#screenshots) shows an unsaved example with the current path hidden. Check the version returned by **Test** before applying a change.
+The [Tool Manager screenshot](#screenshots) shows an unsaved example with the current path hidden. Check the version returned by **Test** before applying a change.
 
 1. Open the IDA entry. Give the configuration a display name and enter the full path to the new `idat` or `idat64` executable.
 2. Click **Test**. REartex sends the bundled fixture to that executable and reads the kernel version and exported functions. The result separately indicates whether Hex-Rays returned pseudocode.
@@ -315,7 +319,7 @@ By default, the backend looks for `config.json` in the current directory and the
 
 | Location | Contents |
 | --- | --- |
-| `data/` | Local task files, artifact storage, and the saved `re-toolchain.json` selections. The backend's `-data` option changes this root. |
+| `data/` | Local task files, artifact storage, and `tool-inventory.json` software records and saved `re-toolchain.json` adapter selections. The backend's `-data` option changes this root. |
 | `skills/` | Instructions available to the workspace. `ARTEX_SKILL_DIR` takes precedence over `skill_dir` in the configuration. |
 | `ARTEX_JWT_KEY_DIR` | Directory for local key files. The native default is the executable's directory. Compose uses a separate `keys/` mount. |
 
@@ -349,10 +353,10 @@ The export lands in `web/out/`. The running embedded UI changes after the backen
 | --- | --- |
 | The setup page asks for a token | Check the console of the current backend process. After setup, use the login page. |
 | The database connection fails | Compare the configured host and port with the running database. Check whether an environment variable overrides the file. |
-| An analyzer is detected but returns no functions | Test the exact executable in **RE Toolchain** and inspect the task's **Analysis log**. Verify format support and any required license. |
+| An analyzer is detected but returns no functions | Test the exact executable in **Tool Manager** and inspect the task's **Analysis log**. Verify format support and any required license. |
 | An import succeeds locally but fails in a job | Compare the selected runtime, WSL distribution, and module location with **Last successful check**. Retest after changing packages. |
 | The agent reports a result that is missing from the task | Read the activity list. An external client's local terminal output stays with that client until it is recorded. |
-| A UI change is missing | Compare the UI and backend revisions in **RE Toolchain**. For embedded builds, check which static export was packaged. |
+| A UI change is missing | Compare the UI and backend revisions in **Tool Manager**. For embedded builds, check which static export was packaged. |
 
 ## Project references
 

@@ -7,9 +7,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// dnSpy.Console has no version flag. Read the selected launcher's fixed
+// LauncherVersion reads the selected program's fixed
 // version resource without interpreting the version strings in its help text.
-func launcherVersion(path string) (string, error) {
+func LauncherVersion(path string) (string, error) {
 	size, err := windows.GetFileVersionInfoSize(path, nil)
 	if err != nil {
 		return "", err

@@ -36,7 +36,7 @@ import {
 } from "@/components/ui/sheet";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import { REToolchain } from "./re-toolchain";
+import { ToolManager } from "./tool-manager";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global traffic capture switch: bindable, but
@@ -415,13 +415,13 @@ export default function ToolsPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t("Tools")}</h1>
-          <p className="text-muted-foreground text-sm">{t("Descriptions/bindings for system tools, plus custom tools (command/script/http)")}</p>
+          <p className="text-muted-foreground text-sm">{t("Manage system tools, custom tools and installed software.")}</p>
         </div>
         <div className="relative w-64">
           <SearchIcon className="text-muted-foreground absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2" />
           <Input
             className="h-8 pl-8 text-sm"
-            placeholder={t("Search tool name, description, agent…")}
+            placeholder={t("Search tools…")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -432,10 +432,10 @@ export default function ToolsPage() {
         <TabsList>
           <TabsTrigger value="system">{t("System tools")}</TabsTrigger>
           <TabsTrigger value="custom">{t("Custom tools")}</TabsTrigger>
-          <TabsTrigger value="re-toolchain">{t("RE Toolchain")}</TabsTrigger>
+          <TabsTrigger value="tool-manager">{t("Tool Manager")}</TabsTrigger>
         </TabsList>
-        <TabsContent value="re-toolchain">
-          <REToolchain query={query} />
+        <TabsContent value="tool-manager">
+          <ToolManager query={query} onSearch={setQuery} />
         </TabsContent>
 
         <TabsContent value="system">

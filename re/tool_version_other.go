@@ -4,6 +4,6 @@ package re
 
 import "errors"
 
-func launcherVersion(string) (string, error) {
+func LauncherVersion(string) (string, error) {
 	return "", errors.New("dnSpy.Console file version requires Windows")
 }

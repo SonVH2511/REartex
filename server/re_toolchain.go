@@ -48,7 +48,10 @@ func (s *Server) reToolchain(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 400, err.Error())
 				return
 			}
-			writeJSON(w, 200, result)
+			writeJSON(w, 200, struct {
+				re.ToolTest
+				Icon toolIcon `json:"icon"`
+			}{result, s.toolIcons.resolve(result.ToolSelection, false)})
 			return
 		case "apply", "remove":
 			if err := re.UpdateToolchain(req.ToolSelection, req.Previous, req.CheckedAt, req.Action == "remove"); err != nil {
@@ -60,5 +63,18 @@ func (s *Server) reToolchain(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, 200, map[string]any{"tools": re.ListToolchain(ctx, r.URL.Query().Get("refresh") == "1"), "build": backendBuild()})
+	refresh := r.URL.Query().Get("refresh") == "1"
+	tools := re.ListToolchain(ctx, refresh)
+	icons := make(map[string]toolIcon, len(tools))
+	for _, slot := range tools {
+		var icon toolIcon
+		if slot.Active != nil {
+			icon = s.toolIcons.resolve(slot.Active.ToolSelection, refresh)
+		} else if slot.Detected != nil {
+			icon = s.toolIcons.resolve(*slot.Detected, refresh)
+		}
+		icon.Custom = readCustomIcon(s.m.dir, slot.Adapter)
+		icons[slot.Adapter] = icon
+	}
+	writeJSON(w, 200, map[string]any{"tools": tools, "icons": icons, "build": backendBuild()})
 }
