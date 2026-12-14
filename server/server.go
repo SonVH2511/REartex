@@ -49,6 +49,7 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	topologyStats topologyStatsCache
 	toolIcons     toolIconCache
 	inventory     softwareInventoryStore
 

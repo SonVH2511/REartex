@@ -13,7 +13,7 @@ Map a program’s execution, trace each finding back to the bytes, and hand the 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)](docker-compose.yml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-218759)](cmd/reartex-mcp/)
 
-[Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+[Latest update](#latest-update) · [Windows desktop](#windows-desktop) · [Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
 **[How I built REartex](https://sonvh2511.github.io/post/?slug=blog4)** · Read the design story on my blog (in Vietnamese).
 
@@ -25,14 +25,31 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 - **Execution Flow** maps the stages of a program, including branches and the evidence for each transition.
 - **Exploration Graph** connects goals, work in progress, observations and findings.
+- **Analysis Coverage** shows which stages have supporting evidence and which records need review.
 - **Binary topology** lets you follow a call across modules and open the corresponding code.
 - **Agent handoff** lets a new reviewer pick up the same task through the web UI, CLI or MCP.
 
 ---
 
+## Latest update
+
+**14 December 2026 · Coverage, tool tags and the Windows client**
+
+- [Analysis Coverage](#analysis-coverage) has its own task tab. The demo shows all 11 stages backed by evidence, with two facts still awaiting review. Click a cell to inspect the source.
+- [Call Map](#binary-topology) starts with helper functions visible. Open Call Chain from a function when you need its immediate neighbors.
+- The code viewer can show a listing preview while pseudocode loads. Coverage loads the function inventory in parallel so the evidence map can appear first.
+- [Tool Manager](#tool-manager) puts tools in one list with clickable tags, icons and versions. An inventory entry can have several tags.
+- The [Windows client](#windows-desktop) keeps its title bar visible while you scroll. Closing the window hides it in the notification area when the tray icon is available.
+
+[![Desktop layout showing the evidence map, linked records and review counts](docs/images/reartex/analysis-coverage.png)](docs/images/reartex/analysis-coverage.png)
+
 ## Quick start
 
-Already running REartex? [Create your first task](#first-task). For a local example with no database or model, use Go 1.26.11 or later to inspect the [synthetic DLL](re/fixtures.go).
+**Want the Windows app?** Go to [Windows desktop](#windows-desktop). **Already running REartex?** [Create your first task](#first-task).
+
+### Try the sample without a server
+
+The following example inspects a [synthetic DLL](re/fixtures.go) with Go 1.26.11 or later. It runs in a terminal and needs no database or model. It does not build the desktop app.
 
 ```sh
 git clone https://github.com/SonVH2511/REartex.git
@@ -98,26 +115,28 @@ The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` 
 
 ## Screenshots
 
-Open an image at full size to read the labels. The Vault screenshots show a recorded task with the answer redacted. The smaller examples use the DLL from the quick start.
+Click an image to inspect it at full resolution. The [desktop layout above](#latest-update) is a browser preview of the Windows interface. The screenshots show a recorded demo task with sample names. Answers and local installation paths are hidden. The smaller examples use the DLL from the quick start.
 
-| Execution Flow · Vault | Artifacts & metadata |
-| :---: | :---: |
-| <img src="docs/images/reartex/vault-flow.webp" width="460" alt="All 11 stages and transitions across three phases"> | <img src="docs/images/reartex/metadata.png" width="460" alt="File identity, address mapping and analysis history"> |
+### Execution Flow
 
-| Exploration Graph · Vault | Call Chain · Vault |
-| :---: | :---: |
-| <img src="docs/images/reartex/vault-exploration.webp" width="460" alt="The Vault investigation with goals, intents, facts and findings"> | <img src="docs/images/reartex/vault-chain.webp" width="460" alt="Callers and outgoing references around BN_mod_inverse"> |
+Follow all 11 stages across three phases. The lower branch shows where the checks converge on rejection.
 
-| Call Map · Vault | Intent & activity trace |
-| :---: | :---: |
-| <img src="docs/images/reartex/vault-map.webp" width="460" alt="All 10 modules including helpers and standalone modules"> | <img src="docs/images/reartex/intent.png" width="460" alt="Tool output and evidence attached to a completed intent"> |
+[![Execution flow with all 11 stages and 11 transitions](docs/images/reartex/execution-flow-overview.png)](docs/images/reartex/execution-flow-overview.png)
 
-| Functions & annotations · Vault | Report editor & preview |
+| Call Map | Exploration Graph |
 | :---: | :---: |
-| <img src="docs/images/reartex/vault-workspace.webp" width="460" alt="A function graph alongside IDA pseudocode"> | <img src="docs/images/reartex/report.png" width="460" alt="Markdown draft with its rendered report"> |
+| <img src="docs/images/reartex/call-map.png" width="390" alt="All 10 modules, including helper groups and standalone modules"> | <img src="docs/images/reartex/exploration-graph.png" width="530" alt="Links between goals, intents, facts and findings"><br><br>**Tool Manager**<br><br><img src="docs/images/reartex/tool-manager.png" width="530" alt="Tool icons, tags, versions and configuration status"> |
+
+| Artifacts & metadata | Intent & activity trace |
+| :---: | :---: |
+| <img src="docs/images/reartex/metadata.png" width="460" alt="File identity, address mapping and analysis history"> | <img src="docs/images/reartex/intent.png" width="460" alt="Tool output and evidence attached to a completed intent"> |
+
+| Functions & annotations | Report editor & preview |
+| :---: | :---: |
+| <img src="docs/images/reartex/functions-and-annotations.png" width="460" alt="A function graph alongside IDA pseudocode"> | <img src="docs/images/reartex/report.png" width="460" alt="Markdown draft with its rendered report"> |
 
 <details>
-<summary>More screenshots (sections, strings, bytes, annotations, evidence and Tool Manager)</summary>
+<summary>More screenshots (sections, strings, bytes, annotations and evidence)</summary>
 
 | Sections | Strings |
 | :---: | :---: |
@@ -131,9 +150,9 @@ Open an image at full size to read the labels. The Vault screenshots show a reco
 | :---: | :---: |
 | <img src="docs/images/reartex/execution-flow.png" width="460" alt="The three stages of the addition example"> | <img src="docs/images/reartex/exploration.png" width="460" alt="The offset check leads to an observation and a finding"> |
 
-| Finding & evidence | Tool Manager |
-| :---: | :---: |
-| <img src="docs/images/reartex/finding.png" width="460" alt="A finding bound to four bytes of the sample"> | <img src="docs/images/reartex/toolchain.png" width="460" alt="Unsaved example configuration with the current installation path hidden"> |
+**Finding & evidence**
+
+<img src="docs/images/reartex/finding.png" width="720" alt="A finding bound to four bytes of the sample">
 
 </details>
 
@@ -141,9 +160,9 @@ Open an image at full size to read the labels. The Vault screenshots show a reco
 
 ### Execution Flow and Exploration Graph
 
-**Execution Flow** records what the program does. In Vault, the analyst mapped 11 stages and 11 transitions across three phases. Two checks lead to one rejection path. The flow records that ordering and the evidence supporting it. A new task starts with an empty flow.
+**Execution Flow** records what the program does. The demo shows 11 stages and 11 transitions across three phases. Two checks lead to one rejection path. The flow records that ordering and the evidence supporting it. A new task starts with an empty flow.
 
-**Exploration Graph** records how the team reached those conclusions. Vault’s 25 nodes capture parallel lines of inquiry. Select an intent to see what ran, what it produced and which observations led to the next step.
+**Exploration Graph** records how the team reached those conclusions. Parallel branches show which questions the team explored at the same time. Select an intent to see what ran, what it produced and which observations led to the next step.
 
 ### Agent handoff
 
@@ -171,11 +190,18 @@ For example, the sample's export table supports the statement “the DLL exports
 
 ## Features
 
+### Analysis Coverage
+
+Open **Analysis Coverage** beside **Exploration graph** in an RE task. The tab compares task goals, evidence for stages and transitions, and verified facts. Select a colored cell to see every place that cites the same record.
+
+- **Review** lists unmet goals, active or blocked intents, and facts below the verified tier. It works before the first execution flow is published.
+- **Functions** lists the nodes returned by the task topology. Select a function to inspect its code or follow its Call Chain. The separate pseudocode count measures code availability.
+
 ### Binary topology
 
-- **Call Map** groups functions by artifact. Choose **All Stages** and click the **noise hidden** count to reveal helper functions. Vault shows all 10 modules in this view. **Focus key flow** restores the smaller view.
-- **Call Chain** shows a function between its callers and its outgoing references. Select a card and choose **Focus Call Chain** to follow a different function.
-- **Functions & annotations** places the control-flow graph beside the available pseudocode. In the Vault screenshot, the selected artifact has 11,892 symbols. The pseudocode comes from IDA.
+- **Call Map** groups functions by artifact and includes unanalyzed helpers by default. **All Stages** shows all 10 modules in the demo. Select **Focus key flow** to narrow the map, then click the **noise hidden** count to restore it. **Layers** controls linked libraries separately.
+- **Call Chain** is a contextual view. Open **Analysis Coverage → Functions**, select a function and choose **Call Chain**, or double-click a function in **Call Map**. The center column holds the selected function. Its callers appear on the left and outgoing references on the right.
+- **Functions & annotations** places the control-flow graph beside the available pseudocode. The screenshot shows a function selected from 11,892 symbols, with its IDA pseudocode on the right.
 
 ### Artifacts and evidence
 
@@ -200,6 +226,39 @@ The Go service stores task records in PostgreSQL and serves the web UI at [127.0
 | The Windows desktop launcher | The launcher checks for a local PostgreSQL instance on port `5433` and the backend on port `8787`. It expects an initialized database cluster if it needs to start PostgreSQL itself. |
 
 On first use, the server prints a one-time setup token to its console. Open [the setup page](http://127.0.0.1:8787/setup), enter the token, and choose a password of at least 12 characters. The account name is `ARTEX`. The setup token belongs to the running server process, so use the latest console output after a restart.
+
+### Windows desktop
+
+**Open `REartex.exe` for the desktop app.** The two executables have different jobs.
+
+| File | What you get | Where to find it |
+| --- | --- | --- |
+| `REartex.exe` | Windows client with the REartex icon, WebView2 window and tray menu | Repository root after [build-desktop.ps1](build-desktop.ps1) |
+| `artex.exe` | Console service that serves the web UI and API | `dist\artex-windows-amd64\artex.exe` after the Windows target of [build.sh](build.sh) |
+
+#### Build the window
+
+Use **PowerShell on Windows x64** in the folder containing `build-desktop.ps1`. Install [Go for Windows](https://go.dev/dl/) 1.27.4 or newer, then reopen the terminal. Go installed inside WSL belongs to a separate environment. The window also needs [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+
+```powershell
+go version
+.\build-desktop.ps1
+.\build-desktop.ps1 -Check
+```
+
+Look for `REartex.exe` beside `build-desktop.ps1`. The script generates the icon and manifest from [winres.json](desktop/winres/winres.json), then builds the [desktop module](desktop/go.mod). The first build downloads Go dependencies and the pinned resource generator. Use `-Check` alone to inspect readiness without rebuilding.
+
+> **A successful client build only confirms that the window was compiled.** If both backend checks print `False`, the window has no service to display. The client build leaves services, configuration and database files untouched.
+
+#### Before opening the window
+
+1. **If the local web UI already works** at [127.0.0.1:8787](http://127.0.0.1:8787), the launcher can reuse that service. A second backend is unnecessary.
+2. **If you have the Windows server build** in `dist`, the launcher expects `artex.exe` next to `REartex.exe` when it needs to start the service. Keep the complete installation and its [configuration](#database-and-local-state) together. The launcher does not search `dist`.
+3. **On a fresh machine**, check the [installation options](#installation) first. Building the window does not install PostgreSQL or create a database. For local startup the launcher checks port `5433`, then looks for PostgreSQL binaries and an initialized `data\pgdata` cluster. An empty folder cannot substitute for a cluster. If the server is already running, the launcher skips this step.
+
+Once the service is ready, double-click **REartex.exe**. The first visit uses the [setup page](http://127.0.0.1:8787/setup). If the launcher started the service, its console output goes to `data\logs\desktop-backend.log`. Keep that log private, as it can contain the setup token.
+
+**Window controls** · Close hides the window when the tray icon is available. Click the icon to restore it or use **Exit REartex** to quit before rebuilding. Windows may put the icon under **Show hidden icons**.
 
 ## First task
 
@@ -237,7 +296,7 @@ Use **Add tool → Inventory only** to record a name, absolute path, version and
 
 Suppose 9.4 is active and 9.5 is installed alongside it.
 
-The [Tool Manager screenshot](#screenshots) shows an unsaved example with the current path hidden. Check the version returned by **Test** before applying a change.
+The [Tool Manager screenshot](docs/images/reartex/tool-manager.png) shows detected and configured tools with local folders hidden. Check the version returned by **Test** before applying a change.
 
 1. Open the IDA entry. Give the configuration a display name and enter the full path to the new `idat` or `idat64` executable.
 2. Click **Test**. REartex sends the bundled fixture to that executable and reads the kernel version and exported functions. The result separately indicates whether Hex-Rays returned pseudocode.
@@ -351,6 +410,12 @@ The export lands in `web/out/`. The running embedded UI changes after the backen
 
 | Symptom | What to check |
 | --- | --- |
+| Double-clicking the file in `dist` opens a console or the window disappears | That file is the service. Check its terminal output for errors. Use [Windows desktop](#windows-desktop) for the window with the app icon. |
+| PowerShell says `go` is not recognized | Run `Get-Command go.exe` in Windows PowerShell. Install the Windows toolchain if missing and reopen PowerShell. |
+| Bash reports `invalid option name` near `pipefail` | Check `git ls-files --eol build.sh`. Bash expects LF. A fresh checkout with the repository attributes uses LF for shell scripts. |
+| The window reports a missing backend or database | Run `.\build-desktop.ps1 -Check`. Check the two filenames, the active service and the initialized database separately. |
+| The client shows an old UI | The launcher displays the service's frontend. Rebuilding only the window leaves the served UI unchanged. |
+| The window disappears after clicking Close | Check the Windows notification area, including hidden icons. Use the tray menu to reopen or exit. |
 | The setup page asks for a token | Check the console of the current backend process. After setup, use the login page. |
 | The database connection fails | Compare the configured host and port with the running database. Check whether an environment variable overrides the file. |
 | An analyzer is detected but returns no functions | Test the exact executable in **Tool Manager** and inspect the task's **Analysis log**. Verify format support and any required license. |

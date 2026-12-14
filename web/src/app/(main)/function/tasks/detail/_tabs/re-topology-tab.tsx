@@ -501,7 +501,7 @@ function buildModuleClusters(
   }
   const analyzedFnCount = coreAnalyzedSet.size;
 
-  // Smart Auto-Fallback: only hide unanalyzed `sub_*` / boilerplate exports when >= 3 analyzed functions exist!
+  // Focus key flow is opt-in and needs enough analyzed functions to be useful.
   const focusAnalyzedActive = !opts.includeUnanalyzed && analyzedFnCount >= 3;
 
   // Build quick adjacency to recognize entrypoints connected directly to analyzed functions
@@ -534,7 +534,7 @@ function buildModuleClusters(
       return false;
     }
 
-    // Raw mode (fresh task or user toggled "Unanalyzed helpers" ON)
+    // The default map includes helpers. Linked libraries have their own layer.
     if (!opts.includeNativeLibs && n.origin_class === "native_lib" && n.kind !== "entry") return false;
     keptFnSet.add(n.key);
     return true;
@@ -2601,6 +2601,13 @@ function TopologyInspectorSheet({
 // ---------------------------------------------------------------------------
 // Main Binary Topology Inner Component
 // ---------------------------------------------------------------------------
+export interface TopologyFocus {
+  artifactId?: number;
+  nodeKey?: string;
+  va: string;
+  nonce: number;
+}
+
 interface TopoHistorySnapshot {
   viewMode: TopoViewMode;
   artifactId?: number;
@@ -2616,7 +2623,7 @@ function BinaryTopologyInner({
   onOpenFindings,
 }: {
   taskId: string;
-  initialFocus?: { artifactId?: number; va: string; nonce: number } | null;
+  initialFocus?: TopologyFocus | null;
   onOpenInCode?: (artifactId: number, target: { symbolId?: number; va?: string; name?: string }) => void;
   onOpenExploration?: () => void;
   onOpenFindings?: () => void;
@@ -2629,14 +2636,15 @@ function BinaryTopologyInner({
   useTrackpadPinchZoom(canvasWrapRef, rfRef, { minZoom: 0.18, maxZoom: 1.75 });
 
   const [artifacts, setArtifacts] = React.useState<REArtifact[]>([]);
-  const [artifactId, setArtifactId] = React.useState<number | undefined>(undefined);
-  const [viewMode, setViewMode] = React.useState<TopoViewMode>("architecture");
-  const [focusKey, setFocusKey] = React.useState<string | null>(null);
-  const [focusVa, setFocusVa] = React.useState<string>("");
+  // An incoming task-tab jump starts at the selected function, without a synthetic map history entry.
+  const [artifactId, setArtifactId] = React.useState(initialFocus?.artifactId);
+  const [viewMode, setViewMode] = React.useState<TopoViewMode>(initialFocus ? "callchain" : "architecture");
+  const [focusKey, setFocusKey] = React.useState<string | null>(initialFocus?.nodeKey ?? null);
+  const [focusVa, setFocusVa] = React.useState(initialFocus?.va ?? "");
   const [queryInput, setQueryInput] = React.useState("");
   const [query, setQuery] = React.useState("");
   const [showCoverage, setShowCoverage] = React.useState(true);
-  const [includeUnanalyzed, setIncludeUnanalyzed] = React.useState(false);
+  const [includeUnanalyzed, setIncludeUnanalyzed] = React.useState(true);
   const [includeNativeLibs, setIncludeNativeLibs] = React.useState(false);
   const [showExternalSurface, setShowExternalSurface] = React.useState(false);
   const [flowLayoutMode, setFlowLayoutMode] = React.useState<FlowLayoutMode>("grid");
@@ -2661,9 +2669,9 @@ function BinaryTopologyInner({
   const fetchSeqRef = React.useRef(0);
   const artifactsSeqRef = React.useRef(0);
   const flowSeqRef = React.useRef(0);
-  const lastInitialNonceRef = React.useRef(0);
+  const lastInitialNonceRef = React.useRef(initialFocus?.nonce ?? 0);
   const lastFittedKeyRef = React.useRef("");
-  const userPickedModeRef = React.useRef(false);
+  const userPickedModeRef = React.useRef(Boolean(initialFocus));
   const prevTaskIdRef = React.useRef(taskId);
   const hasFlowRef = React.useRef(false);
   hasFlowRef.current = Boolean(flowGraph && flowGraph.stages.length > 0);
@@ -2713,7 +2721,7 @@ function BinaryTopologyInner({
         applySnap(prev);
         return true;
       }
-      if (curSnapRef.current.viewMode === "callchain") {
+      if (curSnapRef.current.viewMode === "callchain" && !initialFocus) {
         topoForwardRef.current = [...topoForwardRef.current.slice(-29), { ...curSnapRef.current }];
         const fallbackMode: TopoViewMode = hasFlowRef.current ? "flow" : "architecture";
         applySnap({ viewMode: fallbackMode, artifactId: curSnapRef.current.artifactId, focusKey: null, focusVa: "" });
@@ -2735,14 +2743,14 @@ function BinaryTopologyInner({
   }, [queryInput]);
 
   React.useEffect(() => {
-    if (!initialFocus || !initialFocus.va || initialFocus.nonce === lastInitialNonceRef.current) return;
+    if (!initialFocus || initialFocus.nonce === lastInitialNonceRef.current) return;
     lastInitialNonceRef.current = initialFocus.nonce;
     userPickedModeRef.current = true;
     const nextAid = initialFocus.artifactId ?? artifactId;
-    pushTopoSnap({ viewMode: "callchain", artifactId: nextAid, focusKey: null, focusVa: initialFocus.va });
+    pushTopoSnap({ viewMode: "callchain", artifactId: nextAid, focusKey: initialFocus.nodeKey ?? null, focusVa: initialFocus.va });
     if (initialFocus.artifactId) setArtifactId(initialFocus.artifactId);
     setFocusVa(initialFocus.va);
-    setFocusKey(null);
+    setFocusKey(initialFocus.nodeKey ?? null);
     setViewMode("callchain");
     setSelectedNode(null);
     setSelectedClusterId(null);
@@ -2751,7 +2759,7 @@ function BinaryTopologyInner({
 
   const refreshArtifacts = React.useCallback(() => {
     const seq = ++artifactsSeqRef.current;
-    api
+    return api
       .reTaskArtifacts(taskId)
       .then((list) => {
         if (seq !== artifactsSeqRef.current) return;
@@ -2779,11 +2787,10 @@ function BinaryTopologyInner({
       setSelectedNode(null);
       setSelectedClusterId(null);
       setViewMode("architecture");
+      setArtifactId(undefined);
+      setIncludeUnanalyzed(true);
     }
-    setArtifactId(undefined);
-    setIncludeUnanalyzed(false);
-    refreshArtifacts();
-  }, [taskId, refreshArtifacts]);
+  }, [taskId]);
 
   const artifactNameById = React.useMemo(() => {
     const map = new Map<number, string>();
@@ -2796,8 +2803,8 @@ function BinaryTopologyInner({
   const fetchFlow = React.useCallback(
     (silent = false) => {
       const seq = ++flowSeqRef.current;
-      api
-        .reGetFlowGraph(taskId)
+      return api
+        .reGetFlowGraph(taskId, false)
         .then((res) => {
           if (seq !== flowSeqRef.current) return;
           const fg = res?.flow_graph ?? null;
@@ -2838,9 +2845,7 @@ function BinaryTopologyInner({
     (silent = false) => {
       const reqSeq = ++fetchSeqRef.current;
       if (!silent) setLoading(true);
-      refreshArtifacts();
-      fetchFlow(silent);
-      api
+      return api
         .reTaskTopology(taskId, { artifactId, focusVa: focusVa || undefined })
         .then((res) => {
           if (reqSeq !== fetchSeqRef.current) return;
@@ -2862,15 +2867,39 @@ function BinaryTopologyInner({
           if (!silent && reqSeq === fetchSeqRef.current) setLoading(false);
         });
     },
-    [taskId, artifactId, focusVa, refreshArtifacts, fetchFlow],
+    [taskId, artifactId, focusVa],
   );
 
+  // Flow and the artifact list are task-wide. Selecting a map node only
+  // changes the topology query, not these two resources.
+  const fetchHeader = React.useCallback(
+    (silent = false) => Promise.all([refreshArtifacts(), fetchFlow(silent)]),
+    [refreshArtifacts, fetchFlow],
+  );
   React.useEffect(() => {
+    void fetchHeader();
+    return setVisibleInterval(() => fetchHeader(true), 12000);
+  }, [fetchHeader]);
+
+  // Wait for the default view decision before building a potentially large
+  // call map. An explicit jump to a function can start immediately.
+  const needsMap = viewMode === "callchain" || (viewMode === "architecture" && flowLoaded);
+  React.useEffect(() => {
+    if (!needsMap) return;
     sigRef.current = "";
-    fetchTopo(false);
-    const stop = setVisibleInterval(() => fetchTopo(true), 12000);
-    return stop;
-  }, [fetchTopo]);
+    void fetchTopo();
+    return setVisibleInterval(() => fetchTopo(true), 12000);
+  }, [fetchTopo, needsMap]);
+
+  const [refreshing, setRefreshing] = React.useState(false);
+  const refreshView = async () => {
+    setRefreshing(true);
+    try {
+      await Promise.all([fetchHeader(), needsMap ? fetchTopo() : undefined]);
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const arch = React.useMemo(() => {
     if (!topo) {
@@ -3458,23 +3487,6 @@ function BinaryTopologyInner({
             <BoxesIcon className="size-3.5" />
             {t("Call Map")}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              userPickedModeRef.current = true;
-              if (viewMode === "callchain") return;
-              pushTopoSnap({ viewMode: "callchain", artifactId, focusKey: focusedNode?.key ?? null, focusVa });
-              setViewMode("callchain");
-              setSelectedFlowStage(null);
-            }}
-            className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded px-2.5 text-xs font-medium transition-colors",
-              viewMode === "callchain" ? "bg-background text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <GitForkIcon className="size-3.5" />
-            {t("Call Chain")}
-          </button>
         </div>
 
         <div className="relative min-w-52 flex-1 max-w-xs">
@@ -3601,7 +3613,7 @@ function BinaryTopologyInner({
                   <FilterIcon className="size-3.5 text-sky-500" />
                   <span>
                     {t("Unanalyzed helpers")}
-                    {arch.hiddenHelperNodes > 0 && (
+                    {arch.focusAnalyzedActive && arch.hiddenHelperNodes > 0 && (
                       <span className="ml-1 font-mono text-[10px] text-muted-foreground">
                         (+{arch.hiddenHelperNodes})
                       </span>
@@ -3737,8 +3749,8 @@ function BinaryTopologyInner({
               <strong className="text-foreground">{t("3-column Call Chain")}</strong> · {t("Double-click neighbor to step")}
             </span>
           )}
-          <Button variant="outline" size="icon-sm" onClick={() => fetchTopo(false)} title={t("Refresh")}>
-            <RefreshCwIcon className={cn(loading && "animate-spin")} />
+          <Button variant="outline" size="icon-sm" onClick={refreshView} disabled={refreshing} title={t("Refresh")}>
+            <RefreshCwIcon className={cn((refreshing || !flowLoaded || (needsMap && loading)) && "animate-spin")} />
           </Button>
         </div>
       </div>
@@ -3970,7 +3982,7 @@ function BinaryTopologyInner({
             </div>
           </div>
         ) : (
-          <div ref={canvasWrapRef} className="relative h-full min-h-[480px] w-full flex-1 overflow-hidden">
+          <div ref={canvasWrapRef} className="relative min-h-0 w-full flex-1 overflow-hidden">
             {isEmptySearch && (
               <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                 <div className="pointer-events-auto rounded-xl border bg-card/95 px-5 py-3 text-center text-xs shadow-sm backdrop-blur-sm">
@@ -4160,7 +4172,7 @@ export function RETopologyTab({
   onOpenFindings,
 }: {
   taskId: string;
-  initialFocus?: { artifactId?: number; va: string; nonce: number } | null;
+  initialFocus?: TopologyFocus | null;
   onOpenInCode?: (artifactId: number, target: { symbolId?: number; va?: string; name?: string }) => void;
   onOpenExploration?: () => void;
   onOpenFindings?: () => void;

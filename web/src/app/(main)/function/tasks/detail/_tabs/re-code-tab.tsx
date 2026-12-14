@@ -98,6 +98,26 @@ import { cn } from "@/lib/utils";
 type SymbolCategory = "all" | "analyzed" | "user" | "native_lib" | "dynamic_api" | "decompiled";
 type SymbolSort = "priority" | "va" | "size" | "name";
 type CodePaneLayout = "split" | "pseudocode" | "asm";
+type ViewerSymbol = RESymbol & { retryDecompile?: boolean };
+
+// Share work in progress across tab remounts. IDA can legitimately return
+// only assembly. Remember the miss briefly without caching any code.
+const decompiling = new Map<string, Promise<RESymbol>>();
+const emptyUntil = new Map<string, number>();
+function loadPseudocode(key: string, taskId: string, sym: RESymbol) {
+  const existing = decompiling.get(key);
+  if (existing) return existing;
+  const request = api.reGetSymbol(taskId, sym.artifact_id, sym.id).then((full) => {
+    if (!full.pseudocode) {
+      const now = Date.now();
+      for (const [k, until] of emptyUntil) if (until <= now) emptyUntil.delete(k);
+      emptyUntil.set(key, now + 60_000);
+    }
+    return full;
+  }).finally(() => decompiling.delete(key));
+  decompiling.set(key, request);
+  return request;
+}
 type AsmViewMode = "function" | "linear" | "graph";
 type BottomDockTab = "xrefs" | "notes" | "edits" | null;
 
@@ -301,7 +321,7 @@ export function RECodeTab({
   onOpenInTopology?: (artifactId: number, va: string) => void;
 }) {
   const [artifacts, setArtifacts] = React.useState<REArtifact[]>([]);
-  const [artifactId, setArtifactId] = React.useState<number | null>(null);
+  const [artifactId, setArtifactId] = React.useState<number | null>(initialTarget?.artifactId ?? null);
   const [sidebarOpen, setSidebarOpen] = React.useState(true);
   const [category, setCategory] = React.useState<SymbolCategory>("all");
   const [sortBy, setSortBy] = React.useState<SymbolSort>("priority");
@@ -329,7 +349,12 @@ export function RECodeTab({
   const [listLoading, setListLoading] = React.useState(false);
 
   // Multi-tab Pseudocode Workspace state (`Pseudocode-A / B / C ...`)
-  const [openTabs, setOpenTabs] = React.useState<RESymbol[]>([]);
+  const [openTabs, setOpenTabs] = React.useState<ViewerSymbol[]>([]);
+  const openTabsRef = React.useRef(openTabs);
+  openTabsRef.current = openTabs;
+  const catalogSeq = React.useRef(0);
+  const annotationSeq = React.useRef(0);
+  const idbSeq = React.useRef(0);
   const [activeTabId, setActiveTabId] = React.useState<number | null>(null);
   const [symLoading, setSymLoading] = React.useState(false);
   const [backStack, setBackStack] = React.useState<HistoryEntry[]>([]);
@@ -398,6 +423,25 @@ export function RECodeTab({
     () => openTabs.find((tb) => tb.id === activeTabId) ?? openTabs[0] ?? null,
     [openTabs, activeTabId],
   );
+  const needsPseudocode = paneLayout !== "asm" || !selectedSym?.disasm;
+  React.useEffect(() => {
+    if (!needsPseudocode || !selectedSym?.decompile_pending || selectedSym.artifact_id !== artifactId) return;
+    const key = `${taskId}/${artifactId}/${selectedSym.id}`;
+    const finish = (full: RESymbol) => {
+      const next = { ...full, disasm: full.disasm || selectedSym.disasm, decompile_pending: false, retryDecompile: !full.pseudocode };
+      // Never steal focus or overwrite a newer edit, reload or reopened tab.
+      setOpenTabs((tabs) => tabs.map((tab) => tab === selectedSym ? next : tab));
+    };
+    if ((emptyUntil.get(key) ?? 0) > Date.now() && selectedSym.disasm) {
+      finish(selectedSym);
+      return;
+    }
+    // Skip functions passed through while quickly navigating the list.
+    const timer = window.setTimeout(() => {
+      void loadPseudocode(key, taskId, selectedSym).then(finish, () => finish(selectedSym));
+    }, selectedSym.disasm ? 150 : 0);
+    return () => window.clearTimeout(timer);
+  }, [artifactId, needsPseudocode, selectedSym, taskId]);
   const currentArtifact = React.useMemo(
     () => artifacts.find((a) => a.id === artifactId) ?? null,
     [artifacts, artifactId],
@@ -516,9 +560,13 @@ export function RECodeTab({
   };
 
   React.useEffect(() => {
-    const tmr = window.setTimeout(() => setDebouncedQuery(symQuery), 180);
+    if (symQuery === debouncedQuery) return;
+    const tmr = window.setTimeout(() => {
+      setDebouncedQuery(symQuery);
+      setSymLimit(350);
+    }, 180);
     return () => window.clearTimeout(tmr);
-  }, [symQuery]);
+  }, [symQuery, debouncedQuery]);
 
   React.useEffect(() => {
     api.reTaskArtifacts(taskId).then((arts) => {
@@ -532,14 +580,16 @@ export function RECodeTab({
 
   const loadIDBOps = React.useCallback(
     (aid: number) => {
+      const seq = ++idbSeq.current;
       api
         .reListIDBOps(taskId, aid, false)
         .then((res) => {
+          if (seq !== idbSeq.current) return;
           setIdbOps(res.ops);
           setHasIDB(res.has_idb);
         })
         .catch(() => {
-          setIdbOps([]);
+          if (seq === idbSeq.current) setIdbOps([]);
         });
     },
     [taskId],
@@ -670,8 +720,21 @@ export function RECodeTab({
     [pushHistorySnapshot],
   );
 
+  // Late responses must not open a function or request its xrefs after navigation.
+  const selectionSeq = React.useRef(0);
+  const xrefSeq = React.useRef(0);
+  React.useEffect(() => {
+    setSymLoading(false);
+    return () => {
+      selectionSeq.current++;
+      xrefSeq.current++;
+      catalogSeq.current++;
+    };
+  }, [artifactId]);
+
   const loadXrefsForSymbol = React.useCallback(
     (aid: number, full: RESymbol) => {
+      const seq = ++xrefSeq.current;
       setXrefTarget({
         va: full.va,
         vaHex: full.va !== undefined ? fmtHex(full.va) : undefined,
@@ -683,8 +746,8 @@ export function RECodeTab({
             va: full.va !== undefined ? fmtHex(full.va) : undefined,
             symbol: full.va === undefined ? full.name : undefined,
           })
-          .then(setXrefs)
-          .catch(() => setXrefs([]));
+          .then((rows) => { if (seq === xrefSeq.current) setXrefs(rows); })
+          .catch(() => { if (seq === xrefSeq.current) setXrefs([]); });
       } else {
         setXrefs([]);
       }
@@ -695,6 +758,7 @@ export function RECodeTab({
   const handleShowXrefs = React.useCallback(
     (target: { va?: string; name?: string }) => {
       if (!artifactId) return;
+      const seq = ++xrefSeq.current;
       const numVa = parseHexNum(target.va);
       setXrefTarget({ va: numVa, vaHex: target.va, name: target.name });
       setBottomDock("xrefs");
@@ -703,8 +767,8 @@ export function RECodeTab({
           va: target.va,
           symbol: !target.va ? target.name : undefined,
         })
-        .then(setXrefs)
-        .catch(() => setXrefs([]));
+        .then((rows) => { if (seq === xrefSeq.current) setXrefs(rows); })
+        .catch(() => { if (seq === xrefSeq.current) setXrefs([]); });
     },
     [artifactId, taskId],
   );
@@ -717,11 +781,13 @@ export function RECodeTab({
       forceReload = false,
       restore?: { va?: string; pseudoLine?: number; asmMode?: AsmViewMode },
     ) => {
+      const seq = ++selectionSeq.current;
       const targetMode = restore?.asmMode ?? asmModeRef.current;
       // Instant 0ms tab switch if already open & not forced reload
       if (!forceReload) {
-        const cached = openTabs.find((tb) => tb.id === sid && tb.artifact_id === aid);
+        const cached = openTabsRef.current.find((tb) => tb.id === sid && tb.artifact_id === aid);
         if (cached) {
+          setSymLoading(false);
           if (pushHistory && selectedSymRef.current && selectedSymRef.current.id !== cached.id) {
             pushHistorySnapshot();
           }
@@ -752,7 +818,8 @@ export function RECodeTab({
 
       setSymLoading(true);
       try {
-        const full = await api.reGetSymbol(taskId, aid, sid);
+        const full = await api.reGetSymbol(taskId, aid, sid, !forceReload);
+        if (seq !== selectionSeq.current) return;
         upsertOpenTab(full, pushHistory, restore);
         loadXrefsForSymbol(aid, full);
         if (targetMode === "linear") {
@@ -760,12 +827,12 @@ export function RECodeTab({
           if (lVa) jumpLinearOrLoad(aid, lVa);
         }
       } catch {
-        toast.error(t("Could not load symbol details"));
+        if (seq === selectionSeq.current) toast.error(t("Could not load symbol details"));
       } finally {
-        setSymLoading(false);
+        if (seq === selectionSeq.current) setSymLoading(false);
       }
     },
-    [jumpLinearOrLoad, loadXrefsForSymbol, openTabs, pushHistorySnapshot, taskId, upsertOpenTab],
+    [jumpLinearOrLoad, loadXrefsForSymbol, pushHistorySnapshot, taskId, upsertOpenTab],
   );
 
   const navigateToTarget = React.useCallback(
@@ -835,12 +902,15 @@ export function RECodeTab({
         return;
       }
 
+      const seq = ++selectionSeq.current;
       setSymLoading(true);
       try {
-        const resolved = await api.reResolveSymbol(taskId, artifactId, { va: target.va, name: target.name });
+        const resolved = await api.reResolveSymbol(taskId, artifactId, { va: target.va, name: target.name }, true);
+        if (seq !== selectionSeq.current) return;
         upsertOpenTab(resolved, true);
         loadXrefsForSymbol(artifactId, resolved);
       } catch {
+        if (seq !== selectionSeq.current) return;
         // Fallback: if address isn't a function start, jump straight to Full Program Linear View!
         if (target.va) {
           pushHistorySnapshot();
@@ -855,7 +925,7 @@ export function RECodeTab({
           toast.info(t("Target {ref} is outside indexed function symbols", { ref: target.name || target.va || "" }));
         }
       } finally {
-        setSymLoading(false);
+        if (seq === selectionSeq.current) setSymLoading(false);
       }
     },
     [artifactId, jumpLinearOrLoad, loadXrefsForSymbol, pushHistorySnapshot, selectSymbolById, symbols, taskId, upsertOpenTab],
@@ -1063,6 +1133,9 @@ export function RECodeTab({
   const loadCatalog = React.useCallback(
     (autoSelectFirst = false) => {
       if (!artifactId) return;
+      // A catalog response must not replace the function requested by another task tab.
+      const jumping = initialTarget && initialTarget.nonce !== lastJumpNonceRef.current;
+      const seq = ++catalogSeq.current;
       setListLoading(true);
       api
         .reListSymbolsCatalog(taskId, artifactId, {
@@ -1072,31 +1145,46 @@ export function RECodeTab({
           limit: symLimit,
         })
         .then((res) => {
+          if (seq !== catalogSeq.current) return;
           setSymbols(res.symbols);
           setCounts(res.counts);
           const curSym = selectedSymRef.current;
-          if (res.symbols.length > 0 && (autoSelectFirst || !curSym || curSym.artifact_id !== artifactId)) {
+          if (!jumping && res.symbols.length > 0 && (autoSelectFirst || !curSym || curSym.artifact_id !== artifactId)) {
             void selectSymbolById(artifactId, res.symbols[0].id, false);
           }
         })
-        .catch(() => setSymbols([]))
-        .finally(() => setListLoading(false));
-
-      api
-        .reListAnnotations(taskId, artifactId)
-        .then(setAnnotations)
-        .catch(() => setAnnotations([]));
-      loadIDBOps(artifactId);
+        .catch(() => {
+          if (seq === catalogSeq.current) setSymbols([]);
+        })
+        .finally(() => {
+          if (seq === catalogSeq.current) setListLoading(false);
+        });
     },
-    [artifactId, category, debouncedQuery, loadIDBOps, selectSymbolById, sortBy, symLimit, taskId],
+    [artifactId, category, debouncedQuery, initialTarget, selectSymbolById, sortBy, symLimit, taskId],
   );
 
-  React.useEffect(() => {
-    setSymLimit(350);
-  }, [artifactId, category, debouncedQuery, sortBy]);
+  const loadAnnotations = React.useCallback(() => {
+    if (!artifactId) return;
+    const seq = ++annotationSeq.current;
+    api
+      .reListAnnotations(taskId, artifactId)
+      .then((rows) => {
+        if (seq === annotationSeq.current) setAnnotations(rows);
+      })
+      .catch(() => {
+        if (seq === annotationSeq.current) setAnnotations([]);
+      });
+  }, [artifactId, taskId]);
 
+  // Filtering and opening a symbol do not change the artifact's notes or edits.
+  const loadMetadata = React.useCallback(() => {
+    if (!artifactId) return;
+    loadAnnotations();
+    loadIDBOps(artifactId);
+  }, [artifactId, loadAnnotations, loadIDBOps]);
+  React.useEffect(loadMetadata, [loadMetadata]);
   React.useEffect(() => {
-    loadCatalog(false);
+    loadCatalog();
   }, [loadCatalog]);
 
   // Initial load for whole-program linear view ONLY when chunks are empty for this artifact
@@ -1110,15 +1198,16 @@ export function RECodeTab({
     void loadLinearAt(artifactId, targetVa);
   }, [asmMode, artifactId, loadLinearAt]);
 
-  // Cross-tab jump from Binary topology / Artifacts log
+  // Cross-tab jumps must wait for the target artifact before resolving an address.
   React.useEffect(() => {
     if (!initialTarget || initialTarget.nonce === lastJumpNonceRef.current) return;
     const targetAid = initialTarget.artifactId ?? artifactId;
     if (!targetAid) return;
-    lastJumpNonceRef.current = initialTarget.nonce;
-    if (initialTarget.artifactId && initialTarget.artifactId !== artifactId) {
-      setArtifactId(initialTarget.artifactId);
+    if (targetAid !== artifactId) {
+      setArtifactId(targetAid);
+      return;
     }
+    lastJumpNonceRef.current = initialTarget.nonce;
     if (initialTarget.symbolId && initialTarget.symbolId > 0) {
       void selectSymbolById(targetAid, initialTarget.symbolId, true);
     } else if (initialTarget.va || initialTarget.name) {
@@ -1421,7 +1510,8 @@ export function RECodeTab({
       toast.success(t("Annotation saved"));
       setComment("");
       setEvidenceRef("");
-      loadCatalog(false);
+      loadCatalog();
+      loadAnnotations();
       if (selectedSym && selectedSym.id > 0) {
         void selectSymbolById(artifactId, selectedSym.id, false, true);
       }
@@ -1433,7 +1523,8 @@ export function RECodeTab({
   async function removeAnnotation(id: number) {
     try {
       await api.reDeleteAnnotation(taskId, id);
-      loadCatalog(false);
+      loadCatalog();
+      loadAnnotations();
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -1774,7 +1865,9 @@ export function RECodeTab({
           title={selectedSym?.renamed_to || selectedSym?.name || "Pseudocode-A"}
           badge={engineBadge}
           code={selectedSym?.pseudocode || ""}
-          emptyMessage={t("// No decompiler pseudocode for this symbol")}
+          emptyMessage={selectedSym?.decompile_pending
+            ? t("Loading pseudocode…")
+            : t("// No decompiler pseudocode for this symbol")}
           fillHeight
           fontSize={fontSize}
           funcVa={activeFuncVaHex}
@@ -1797,6 +1890,20 @@ export function RECodeTab({
           onShowXrefs={handleShowXrefs}
           onShowShortcuts={() => setShortcutsOpen(true)}
         />
+        {selectedSym?.retryDecompile && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              emptyUntil.delete(`${taskId}/${selectedSym.artifact_id}/${selectedSym.id}`);
+              setOpenTabs((tabs) => tabs.map((tab) => tab === selectedSym
+                ? { ...tab, decompile_pending: true, retryDecompile: false }
+                : tab));
+            }}
+          >
+            <RefreshCwIcon /> {t("Retry")}
+          </Button>
+        )}
       </div>
     );
   };
@@ -1850,6 +1957,7 @@ export function RECodeTab({
           <Select
             value={artifactId ? String(artifactId) : ""}
             onValueChange={(v) => {
+              setSymLimit(350);
               setArtifactId(Number(v));
               setOpenTabs([]);
               setActiveTabId(null);
@@ -2107,7 +2215,7 @@ export function RECodeTab({
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="w-48 text-xs">
                       <DropdownMenuLabel className="text-[11px] text-muted-foreground">{t("Sort by")}</DropdownMenuLabel>
-                      <DropdownMenuRadioGroup value={sortBy} onValueChange={(v) => setSortBy(v as SymbolSort)}>
+                      <DropdownMenuRadioGroup value={sortBy} onValueChange={(v) => { setSortBy(v as SymbolSort); setSymLimit(350); }}>
                         <DropdownMenuRadioItem value="priority">{t("AI & user priority")}</DropdownMenuRadioItem>
                         <DropdownMenuRadioItem value="va">{t("Address (VA)")}</DropdownMenuRadioItem>
                         <DropdownMenuRadioItem value="size">{t("Largest size")}</DropdownMenuRadioItem>
@@ -2115,7 +2223,7 @@ export function RECodeTab({
                       </DropdownMenuRadioGroup>
                     </DropdownMenuContent>
                   </DropdownMenu>
-                  <Button variant="ghost" size="icon-xs" onClick={() => loadCatalog(false)} title={t("Refresh")}>
+                  <Button variant="ghost" size="icon-xs" onClick={() => { loadCatalog(); loadMetadata(); }} title={t("Refresh")}>
                     <RefreshCwIcon className={cn(listLoading && "animate-spin")} />
                   </Button>
                 </div>
@@ -2136,7 +2244,7 @@ export function RECodeTab({
                       <button
                         key={c.id}
                         type="button"
-                        onClick={() => setCategory(c.id)}
+                        onClick={() => { setCategory(c.id); setSymLimit(350); }}
                         aria-pressed={active}
                         className={cn(
                           "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors",

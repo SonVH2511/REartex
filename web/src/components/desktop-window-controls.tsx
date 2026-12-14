@@ -2,6 +2,9 @@
 
 import * as React from "react";
 
+import { ChevronLeft, ChevronRight } from "lucide-react";
+
+import { handleAppNavInput } from "@/lib/app-nav-history";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 
@@ -99,108 +102,111 @@ export function useDesktopDragHandlers(enabled: boolean) {
   );
 }
 
-export function DesktopWindowControls({
-  variant = "header",
-  className,
-}: {
-  variant?: "header" | "compact" | "overlay";
-  className?: string;
-}) {
-  const isDesktop = useIsDesktop();
-  const maximized = useWindowMaximized(isDesktop);
+const windowButton =
+  "inline-flex h-full w-[46px] items-center justify-center text-foreground/80 transition-colors hover:bg-foreground/10 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
 
-  if (!isDesktop) return null;
-
-  const btnHeight = variant === "header" ? "h-12" : "h-10";
-  const showDivider = variant !== "overlay";
+function DesktopWindowControls() {
+  const maximized = useWindowMaximized(true);
 
   return (
-    <div
-      data-no-drag="true"
-      className={cn("flex shrink-0 items-center select-none", className)}
-    >
-      {showDivider && (
-        <span
-          aria-hidden="true"
-          className="mr-1.5 ml-1 h-4 w-px shrink-0 bg-border/80"
-        />
-      )}
-      <div className="flex items-stretch">
-        <button
-          type="button"
-          aria-label={t("Minimize")}
-          title={t("Minimize")}
-          onClick={() => void window.__reartexWinMinimize?.()}
-          className={cn(
-            "inline-flex w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground focus-visible:outline-none",
-            btnHeight,
-          )}
-        >
-          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-            <path d="M1 5h8" stroke="currentColor" strokeWidth="1.15" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          aria-label={maximized ? t("Restore") : t("Maximize")}
-          title={maximized ? t("Restore") : t("Maximize")}
-          onClick={() => void window.__reartexWinToggleMaximize?.()}
-          className={cn(
-            "inline-flex w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground focus-visible:outline-none",
-            btnHeight,
-          )}
-        >
-          {maximized ? (
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <path
-                d="M2.5 3.5V1.5h6v6h-2"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.1"
-              />
-              <rect
-                x="1.5"
-                y="3.5"
-                width="5"
-                height="5"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.1"
-              />
-            </svg>
-          ) : (
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
-              <rect
-                x="1.5"
-                y="1.5"
-                width="7"
-                height="7"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.1"
-              />
-            </svg>
-          )}
-        </button>
-        <button
-          type="button"
-          aria-label={t("Close")}
-          title={t("Close")}
-          onClick={() => void window.__reartexWinClose?.()}
-          className={cn(
-            "inline-flex w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-[#e81123] hover:text-white focus-visible:outline-none",
-            btnHeight,
-          )}
-        >
-          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+    <div data-no-drag="true" className="flex h-full shrink-0 items-stretch select-none">
+      <button
+        type="button"
+        aria-label={t("Minimize")}
+        title={t("Minimize")}
+        onClick={() => void window.__reartexWinMinimize?.()}
+        className={windowButton}
+      >
+        <svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true">
+          <path d="M1 5h8" stroke="currentColor" strokeWidth="1.15" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        aria-label={maximized ? t("Restore") : t("Maximize")}
+        title={maximized ? t("Restore") : t("Maximize")}
+        onClick={() => void window.__reartexWinToggleMaximize?.()}
+        className={windowButton}
+      >
+        {maximized ? (
+          <svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true">
             <path
-              d="M1.5 1.5l7 7M8.5 1.5l-7 7"
+              d="M2.5 3.5V1.5h6v6h-2"
+              fill="none"
               stroke="currentColor"
-              strokeWidth="1.15"
+              strokeWidth="1.1"
+            />
+            <rect
+              x="1.5"
+              y="3.5"
+              width="5"
+              height="5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.1"
             />
           </svg>
-        </button>
-      </div>
+        ) : (
+          <svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true">
+            <rect
+              x="1.5"
+              y="1.5"
+              width="7"
+              height="7"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.1"
+            />
+          </svg>
+        )}
+      </button>
+      <button
+        type="button"
+        aria-label={t("Hide to system tray")}
+        title={t("Hide to system tray")}
+        onClick={() => void window.__reartexWinClose?.()}
+        className={cn(windowButton, "hover:bg-[#e81123] hover:text-white")}
+      >
+        <svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true">
+          <path
+            d="M1.5 1.5l7 7M8.5 1.5l-7 7"
+            stroke="currentColor"
+            strokeWidth="1.15"
+          />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
+// The shell reserves this row above both the sidebar and the page scrollport.
+export function DesktopTitlebar({ children }: { children: React.ReactNode }) {
+  const dragHandlers = useDesktopDragHandlers(true);
+  return (
+    <div
+      {...dragHandlers}
+      data-slot="desktop-titlebar"
+      className="fixed inset-x-0 top-0 z-40 flex h-(--titlebar-height) items-center gap-1 bg-sidebar pl-2 select-none"
+    >
+      {children}
+      {(["back", "forward"] as const).map((dir) => {
+        const Icon = dir === "back" ? ChevronLeft : ChevronRight;
+        const label = dir === "back" ? t("Back") : t("Forward");
+        return (
+          <button
+            type="button"
+            key={dir}
+            aria-label={label}
+            title={label}
+            onClick={() => handleAppNavInput(dir)}
+            className="grid size-7 place-items-center rounded-md text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-ring"
+          >
+            <Icon className="size-4" />
+          </button>
+        );
+      })}
+      <div className="h-full flex-1" />
+      <DesktopWindowControls />
     </div>
   );
 }
@@ -216,7 +222,7 @@ export function DesktopOverlayTitlebar() {
       {...dragHandlers}
       className="fixed inset-x-0 top-0 z-50 flex h-10 items-center justify-end select-none"
     >
-      <DesktopWindowControls variant="overlay" />
+      <DesktopWindowControls />
     </div>
   );
 }

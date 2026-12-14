@@ -7,6 +7,7 @@
 @import "../styles/presets/neon.css";
 @import "../styles/presets/soft-pop.css";
 @import "../styles/presets/tangerine.css";
+@import "../styles/desktop.css";
 
 @custom-variant dark (&:is(.dark *));
 

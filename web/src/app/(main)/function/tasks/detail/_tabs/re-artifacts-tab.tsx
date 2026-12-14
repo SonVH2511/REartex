@@ -306,63 +306,82 @@ export function REArtifactsTab({
     return () => clearTimeout(tmr);
   }, [strInput]);
 
-  // Fixed: no longer depends on selectedId, so switching artifacts never triggers redundant refetches
+  const filesSeq = React.useRef(0);
+  const bytesSeq = React.useRef(0);
+  const stringsKey = React.useRef("");
   const load = React.useCallback(() => {
+    const seq = ++filesSeq.current;
     setLoading(true);
-    Promise.all([api.reTaskArtifacts(taskId), api.reProviders().catch((error) => {
-      toast.error(error.message);
-      return [] as REProviderDiagnostic[];
-    })])
-      .then(([arts, provs]) => {
+    api
+      .reTaskArtifacts(taskId)
+      .then((arts) => {
+        if (seq !== filesSeq.current) return;
         setArtifacts(arts);
-        setProviders(provs);
-        if (arts.length > 0) {
-          const prim = arts.find((a) => a.role === "primary") ?? arts[0];
-          setSelectedId((cur) => (cur !== null && arts.some((a) => a.id === cur) ? cur : prim.id));
-        }
+        const prim = arts.find((a) => a.role === "primary") ?? arts[0];
+        setSelectedId((cur) => (arts.some((a) => a.id === cur) ? cur : prim?.id ?? null));
       })
-      .finally(() => setLoading(false));
+      .catch((error) => {
+        if (seq === filesSeq.current) toast.error(error.message);
+      })
+      .finally(() => {
+        if (seq === filesSeq.current) setLoading(false);
+      });
   }, [taskId]);
 
   React.useEffect(() => {
     load();
+    // Provider diagnostics should never block selection of the first artifact.
+    api.reProviders().then(setProviders).catch((error) => toast.error(error.message));
   }, [load]);
 
-  // Fixed: runs ONLY when selectedId or taskId changes (does NOT reset address when byteLen changes!)
   React.useEffect(() => {
-    if (!selectedId) {
-      setRecords([]);
-      setByteView(null);
-      return;
-    }
+    bytesSeq.current++;
+    stringsKey.current = "";
+    setRecords([]);
+    setByteView(null);
+    setStrings([]);
+    setStringsTruncated(false);
+    if (!selectedId) return;
     setLogProviderFilter("all");
     setShowAllLibs(false);
-    api
-      .reArtifactDetail(taskId, selectedId)
-      .then((res) => setRecords(res.analysis_records))
-      .catch(() => setRecords([]));
+    let alive = true;
+    api.reArtifactDetail(taskId, selectedId).then((res) => {
+      if (alive) setRecords(res.analysis_records);
+    }).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [selectedId, taskId]);
+
+  React.useEffect(() => {
+    if (subTab !== "bytes" || !selectedId || byteView) return;
+    const seq = ++bytesSeq.current;
     api
       .reReadBytes(taskId, selectedId, "file_offset", "0x0", 256)
       .then((v) => {
+        if (seq !== bytesSeq.current) return;
         setByteView(v);
         setAddrKind("file_offset");
         setAddrInput("0x0");
         setByteLen(256);
       })
-      .catch(() => setByteView(null));
-  }, [selectedId, taskId]);
+      .catch(() => {
+        if (seq === bytesSeq.current) setByteView(null);
+      });
+  }, [selectedId, taskId, subTab, byteView]);
 
   React.useEffect(() => {
-    if (!selectedId) {
-      setStrings([]);
-      return;
-    }
+    if (subTab !== "strings" || !selectedId) return;
+    const key = JSON.stringify([selectedId, strQuery, strRegex]);
+    if (key === stringsKey.current) return;
+    stringsKey.current = "";
     let alive = true;
     setStringsLoading(true);
     api
       .reSearchStrings(taskId, selectedId, { q: strQuery, regex: strRegex, utf16le: true, limit: 200 })
       .then((res) => {
         if (!alive) return;
+        stringsKey.current = key;
         setStrings(res.strings);
         setStringsTruncated(res.truncated);
       })
@@ -375,7 +394,7 @@ export function REArtifactsTab({
     return () => {
       alive = false;
     };
-  }, [selectedId, strQuery, strRegex, taskId]);
+  }, [selectedId, strQuery, strRegex, taskId, subTab]);
 
   async function onUploadFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
@@ -439,9 +458,11 @@ export function REArtifactsTab({
     lenOverride?: number,
   ) {
     if (!selectedId) return;
+    const seq = ++bytesSeq.current;
     const targetLen = lenOverride ?? byteLen;
     try {
       const res = await api.reReadBytes(taskId, selectedId, kind, address || "0x0", targetLen);
+      if (seq !== bytesSeq.current) return;
       setAddrKind(kind);
       setAddrInput(address);
       setByteView(res);

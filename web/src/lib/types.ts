@@ -159,6 +159,7 @@ export interface REAnalysisRecord {
 }
 
 export interface RESymbol {
+  decompile_pending?: boolean;
   id: number;
   artifact_id: number;
   analysis_id?: number;

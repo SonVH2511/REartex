@@ -567,6 +567,35 @@ func parseBeforeIDParam(r *http.Request, name string) int64 {
 	return 0
 }
 
+// The Coverage tab needs the same record tiers and pagination as handoff, but
+// must not trigger runtime probes or assemble a full agent resume package.
+func coverageHandoff(taskID, originID int64, status string, arts []re.Artifact, buckets handoffNodeBuckets) map[string]any {
+	type fact struct {
+		ID       int64  `json:"id"`
+		State    string `json:"state"`
+		FactType string `json:"fact_type"`
+		Tier     string `json:"tier"`
+		Summary  string `json:"summary"`
+	}
+	type artifact struct {
+		ID       int64  `json:"id"`
+		Filename string `json:"filename"`
+	}
+	facts := make([]fact, 0, len(buckets.Facts))
+	for _, f := range buckets.Facts {
+		facts = append(facts, fact{f.ID, f.State, f.FactType, f.Tier, f.Summary})
+	}
+	files := make([]artifact, 0, len(arts))
+	for _, a := range arts {
+		files = append(files, artifact{a.ID, a.Filename})
+	}
+	return map[string]any{
+		"task_id": taskID, "origin_fact_id": originID, "status": status, "generated_at": time.Now().UTC(),
+		"goals": buckets.Goals, "open_intents": buckets.OpenIntents, "done_intents": buckets.DoneIntents,
+		"inactive_intents": buckets.InactiveIntents, "facts": facts, "artifacts": files, "pagination": buckets.Pagination,
+	}
+}
+
 // brainHandoff serves a single compact, SVG-free resume snapshot so a freshly
 // spawned internal or external agent can continue an interrupted task in 1 call.
 // Always queries live open goals, active (open/running) intents, origin fact, and
@@ -593,7 +622,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 	beforeFactID := parseBeforeIDParam(r, "before_fact_id")
 	beforeFindingID := parseBeforeIDParam(r, "before_finding_id")
 
-	lifecycle := t.lifecycleSnapshot()
+	coverageOnly := r.URL.Query().Get("view") == "coverage"
 	originID, _ := t.Store.OriginFactID()
 	var originNode *db.Node
 	if originID > 0 {
@@ -606,9 +635,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 	goalNodes, hasMoreGoals, _ := t.Store.ListByKindPage(db.KindGoal, beforeGoalID, goalsLimit)
 	intentNodes, hasMoreIntents, _ := t.Store.ListByKindPage(db.KindIntent, beforeIntentID, intentsLimit)
 	factNodes, hasMoreFacts, _ := t.Store.ListByKindPage(db.KindFact, beforeFactID, factsLimit)
-	findingNodes, hasMoreFindings, _ := t.Store.ListByKindPage(db.KindFinding, beforeFindingID, findingsLimit)
 	arts, _ := pg.ListTaskArtifacts(taskID)
-	anns, _ := pg.ListREAnnotations(taskID, 0)
 
 	// Collect provenance activity IDs across both paged and pinned facts so legacy
 	// facts without execution_origin still report accurate backend_executed vs external_reported.
@@ -643,14 +670,20 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 
 	findingIDByNodeID := map[int64]int64{}
-	if rows, qErr := pg.Query(`SELECT id, COALESCE(node_id, 0) FROM findings WHERE task_id = $1 AND node_id IS NOT NULL`, taskID); qErr == nil {
-		for rows.Next() {
-			var fid, nid int64
-			if rows.Scan(&fid, &nid) == nil && fid > 0 && nid > 0 {
-				findingIDByNodeID[nid] = fid
+	var findingNodes []*db.Node
+	var hasMoreFindings bool
+	if !coverageOnly {
+		findingNodes, hasMoreFindings, _ = t.Store.ListByKindPage(db.KindFinding, beforeFindingID, findingsLimit)
+		if rows, qErr := pg.Query(`SELECT id, COALESCE(node_id, 0) FROM findings WHERE task_id = $1 AND node_id IS NOT NULL`, taskID); qErr == nil {
+			for rows.Next() {
+				var fid, nid int64
+				if rows.Scan(&fid, &nid) == nil && fid > 0 && nid > 0 {
+					findingIDByNodeID[nid] = fid
+				}
 			}
+			_ = rows.Close()
 		}
-		_ = rows.Close()
+
 	}
 
 	buckets := buildHandoffNodeBuckets(handoffBucketInput{
@@ -674,6 +707,12 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		ActByID:             actByID,
 		FindingIDByNodeID:   findingIDByNodeID,
 	})
+	if coverageOnly {
+		writeJSON(w, http.StatusOK, coverageHandoff(taskID, originID, s.resolvedTaskStatus(t), arts, buckets))
+		return
+	}
+	lifecycle := t.lifecycleSnapshot()
+	anns, _ := pg.ListREAnnotations(taskID, 0)
 	goals := buckets.Goals
 	openIntents := buckets.OpenIntents
 	doneIntents := buckets.DoneIntents

@@ -4,7 +4,8 @@ import type { ReactNode } from "react";
 import * as React from "react";
 
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
-import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
+import { DesktopTitlebar, useIsDesktop } from "@/components/desktop-window-controls";
+import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
 import {
@@ -57,18 +58,33 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     PREFERENCE_DEFAULTS.sidebar_collapsible,
   );
 
+  const isDesktop = useIsDesktop();
   if (!authed) return null;
 
   return (
     <SidebarProvider
       defaultOpen={defaultOpen}
+      data-desktop-shell={isDesktop || undefined}
+      className={cn(
+        "has-data-[task-viewport=true]:h-dvh has-data-[task-viewport=true]:min-h-0",
+        isDesktop && "h-dvh min-h-0 overflow-hidden bg-sidebar pt-(--titlebar-height) [--titlebar-height:40px] [--workspace-height:calc(100dvh-var(--titlebar-height))]",
+      )}
       style={
         {
           "--sidebar-width": "calc(var(--spacing) * 68)",
         } as React.CSSProperties
       }
     >
-      <AppSidebar variant={variant} collapsible={collapsible} />
+      {isDesktop && (
+        <DesktopTitlebar>
+          <SidebarTrigger className="size-7 rounded-md text-muted-foreground hover:text-foreground" />
+        </DesktopTitlebar>
+      )}
+      <AppSidebar
+        variant={variant}
+        collapsible={collapsible}
+        className={isDesktop ? "top-(--titlebar-height) h-auto" : undefined}
+      />
       <SidebarInset
         className={cn(
           "[html[data-content-layout=centered]_&>*]:mx-auto",

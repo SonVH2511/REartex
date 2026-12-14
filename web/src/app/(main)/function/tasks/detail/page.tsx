@@ -9,19 +9,13 @@ import {
   ArchiveIcon,
   ArrowLeftIcon,
   BrainIcon,
-  CheckIcon,
   CircleAlertIcon,
   PauseIcon,
   PlayIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import {
-  DesktopOverlayTitlebar,
-  DesktopWindowControls,
-  useDesktopDragHandlers,
-  useIsDesktop,
-} from "@/components/desktop-window-controls";
+import { useIsDesktop } from "@/components/desktop-window-controls";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -53,7 +47,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { NAV_PRIORITY_PAGE_TABS, replaceUrlPreservingGuard, useAppNavHandler } from "@/lib/app-nav-history";
-import type { LLMProfile, Task } from "@/lib/types";
+import type { InterceptApprovalRow, LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -63,9 +57,10 @@ import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
+import { AnalysisCoverage } from "./_tabs/re-analysis-coverage";
 import { REArtifactsTab } from "./_tabs/re-artifacts-tab";
 import { RECodeTab } from "./_tabs/re-code-tab";
-import { RETopologyTab } from "./_tabs/re-topology-tab";
+import { RETopologyTab, type TopologyFocus } from "./_tabs/re-topology-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
@@ -87,18 +82,57 @@ const PENTEST_TABS = [
   { value: "report", label: t("Report") },
 ];
 
-const RE_TABS = [
-  { value: "sessions", label: t("Sessions") },
-  { value: "overview", label: t("Overview") },
-  { value: "graph", label: t("Exploration graph") },
-  { value: "re-topology", label: t("Binary topology") },
-  { value: "re-code", label: t("Functions & annotations") },
-  { value: "re-artifacts", label: t("Artifacts & metadata") },
-  { value: "findings", label: t("Findings") },
-  { value: "report", label: t("Report") },
-  { value: "broadcast", label: t("Broadcast") },
-  { value: "intercept", label: t("Interception approval") },
+// Keep each part of the RE workflow together when the tab strip wraps.
+const RE_TAB_GROUPS = [
+  [
+    { value: "sessions", label: t("Sessions") },
+    { value: "overview", label: t("Overview") },
+    { value: "graph", label: t("Exploration graph") },
+    { value: "re-coverage", label: t("Analysis Coverage") },
+  ],
+  [
+    { value: "re-topology", label: t("Binary topology") },
+    { value: "re-code", label: t("Functions & annotations") },
+    { value: "re-artifacts", label: t("Artifacts & metadata") },
+  ],
+  [
+    { value: "findings", label: t("Findings") },
+    { value: "report", label: t("Report") },
+  ],
+  [
+    { value: "broadcast", label: t("Broadcast") },
+    { value: "intercept", label: t("Interception approval") },
+  ],
 ];
+
+function TaskTabs({ re, pending }: { re: boolean; pending: number }) {
+  const trigger = (item: { value: string; label: string }) => (
+    <TabsTrigger key={item.value} value={item.value} className={cn(re && "h-7 flex-none text-xs")}>
+      {item.label}
+      {item.value === "intercept" && pending > 0 && (
+        <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
+          {pending > 99 ? "99+" : pending}
+        </span>
+      )}
+    </TabsTrigger>
+  );
+  if (!re) {
+    return (
+      <div className="no-scrollbar flex min-w-0 items-center overflow-x-auto">
+        <TabsList variant="default" className="min-w-max">{PENTEST_TABS.map(trigger)}</TabsList>
+      </div>
+    );
+  }
+  return (
+    <TabsList variant="default" className="h-auto! w-full flex-wrap justify-start gap-x-2 gap-y-1 bg-transparent p-0">
+      {RE_TAB_GROUPS.map((group) => (
+        <div key={group[0].value} role="presentation" className="flex max-w-full flex-wrap rounded-lg bg-muted p-0.5 last:ml-auto">
+          {group.map(trigger)}
+        </div>
+      ))}
+    </TabsList>
+  );
+}
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -311,16 +345,16 @@ function TaskDetailInner() {
     name?: string;
     nonce: number;
   } | null>(null);
-  const [reTopoJump, setReTopoJump] = React.useState<{
-    artifactId?: number;
-    va: string;
-    nonce: number;
-  } | null>(null);
-  const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const [reTopoJump, setReTopoJump] = React.useState<TopologyFocus | null>(null);
+  const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
   const isDesktop = useIsDesktop();
-  const dragHandlers = useDesktopDragHandlers(isDesktop);
+  const scrollArea = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    // A shared scroll container must not transfer the previous tab's offset.
+    scrollArea.current?.scrollTo(0, 0);
+  }, [id, tab]);
 
   React.useEffect(() => {
     api
@@ -331,11 +365,12 @@ function TaskDetailInner() {
 
   React.useEffect(() => {
     let alive = true;
+    setPendingIntercepts([]);
     const load = () =>
       api
         .interceptTask(id)
         .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
@@ -410,23 +445,19 @@ function TaskDetailInner() {
 
   if (!task) {
     return (
-      <>
-        <DesktopOverlayTitlebar />
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-          <p className="text-muted-foreground">{loaded ? t("Task {id} was deleted, archived, or does not exist", { id }) : t("Loading…")}</p>
-          {loaded && (
-            <Button asChild variant="outline">
-              <Link href="/function/tasks">
-                <ArrowLeftIcon /> {t("Back to task list")}
-              </Link>
-            </Button>
-          )}
-        </div>
-      </>
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
+        <p className="text-muted-foreground">{loaded ? t("Task {id} was deleted, archived, or does not exist", { id }) : t("Loading…")}</p>
+        {loaded && (
+          <Button asChild variant="outline">
+            <Link href="/function/tasks">
+              <ArrowLeftIcon /> {t("Back to task list")}
+            </Link>
+          </Button>
+        )}
+      </div>
     );
   }
 
-  const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout"].includes(task.status);
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
@@ -438,18 +469,6 @@ function TaskDetailInner() {
     );
   }
   const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
-  let controlVariant: "default" | "secondary" | "outline" = "outline";
-  let controlIcon = <PauseIcon data-icon="inline-start" />;
-  let controlLabel = t("Pause");
-  if (terminal) {
-    controlVariant = "secondary";
-    controlIcon = <CheckIcon data-icon="inline-start" />;
-    controlLabel = completed ? t("Completed") : t("Ended");
-  } else if (paused) {
-    controlVariant = "default";
-    controlIcon = <PlayIcon data-icon="inline-start" />;
-    controlLabel = t("Resume");
-  }
   const archiveTrigger = (
     <Button
       size="icon-sm"
@@ -461,28 +480,33 @@ function TaskDetailInner() {
     </Button>
   );
 
-  const isViewportLockedTab = tab === "re-code" || tab === "re-topology";
+  const isFullBleed = ["graph", "re-code", "re-topology", "re-coverage", "coverage"].includes(tab);
+  const isViewportLockedTab = isFullBleed || tab === "sessions";
+  const openTaskTab = (next: string) => {
+    if (next === "re-topology") setReTopoJump(null);
+    selectTab(next);
+  };
 
   return (
     <Tabs
       value={tab}
-      onValueChange={selectTab}
+      data-task-viewport={isViewportLockedTab || undefined}
+      onValueChange={openTaskTab}
       className={cn(
         "flex flex-1 flex-col gap-0",
-        isViewportLockedTab && "h-[calc(100svh-18px)] max-h-[calc(100svh-18px)] min-h-0 overflow-hidden",
+        (isDesktop || isViewportLockedTab) && "min-h-0 overflow-hidden",
       )}
     >
       {/* Top fixed area (compact on viewport-locked IDE tabs to maximize code/graph area) */}
       <header
-        {...dragHandlers}
         className={cn(
           "sticky top-0 z-10 flex shrink-0 flex-col border-b bg-background/95 backdrop-blur",
-          isViewportLockedTab ? "gap-1.5 px-3 py-1.5 lg:px-4" : "gap-2 px-4 py-2.5 lg:px-6",
+          isFullBleed ? "gap-1.5 px-3 py-1.5 lg:px-4" : "gap-2 px-4 py-2.5 lg:px-6",
           isDesktop && "select-none",
         )}
       >
         <div className="flex items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
+          {!isDesktop && <SidebarTrigger className="-ml-1" />}
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/tasks">
               <ArrowLeftIcon />
@@ -531,54 +555,71 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
-          <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
-            {controlIcon}
-            {controlLabel}
-          </Button>
-          {isDesktop && (
-            <DesktopWindowControls
-              variant="compact"
-              className={cn("self-start", isViewportLockedTab ? "-mt-1.5 -mr-3 lg:-mr-4" : "-mt-2.5 -mr-4 lg:-mr-6")}
-            />
+          {!terminal && (
+            <Button size="sm" variant={paused ? "default" : "outline"} onClick={togglePause}>
+              {paused ? <PlayIcon data-icon="inline-start" /> : <PauseIcon data-icon="inline-start" />}
+              {paused ? t("Resume") : t("Pause")}
+            </Button>
           )}
         </div>
-        {!isViewportLockedTab && task.goal && (
+        {!isFullBleed && task.goal && (
           <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
         )}
         {/* Tabs */}
-        <div className="no-scrollbar flex min-w-0 items-center overflow-x-auto">
-          <TabsList variant="default" className={cn("min-w-max", isViewportLockedTab && "h-8")}>
-            {(task.domain === "re" ? RE_TABS : PENTEST_TABS).map((tabItem) => (
-              <TabsTrigger key={tabItem.value} value={tabItem.value} className={cn(isViewportLockedTab && "text-xs")}>
-                {tabItem.label}
-                {tabItem.value === "intercept" && interceptPendingCount > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
-                    {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
-                  </span>
-                )}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </div>
+        <TaskTabs re={task.domain === "re"} pending={pendingIntercepts.length} />
       </header>
 
-      {/* Tab content (edge-to-edge full-bleed for viewport-locked IDE tabs) */}
+      {/* Only the panel scrolls on desktop. The task header stays outside it. */}
       <div
+        ref={scrollArea}
         className={cn(
           "flex-1",
-          isViewportLockedTab ? "flex min-h-0 flex-col overflow-hidden p-0" : "p-4 lg:p-6",
+          isViewportLockedTab ? "flex min-h-0 flex-col overflow-hidden" : "p-4 lg:p-6",
+          isDesktop && !isViewportLockedTab && "min-h-0 overflow-auto",
+          tab === "sessions" && "p-2",
         )}
       >
-        <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} taskPaused={task?.status === "paused"} />
+        <TabsContent value="sessions" className="mt-0 min-h-0 flex-1">
+          <SessionsTab taskId={id} taskPaused={task?.status === "paused"} pendingIntercepts={pendingIntercepts} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} onSelectTab={selectTab} />
+          <OverviewTab key={id} task={task} taskId={id} onSelectTab={openTaskTab} />
         </TabsContent>
         {task.domain === "re" && (
           <>
+            <TabsContent
+              value="re-coverage"
+              forceMount
+              className="mt-0 min-h-0 flex-1 flex-col data-[state=active]:flex data-[state=inactive]:hidden"
+            >
+              <AnalysisCoverage
+                key={id}
+                taskId={id}
+                visible={tab === "re-coverage"}
+                onCode={(node) => {
+                  setReCodeJump({
+                    artifactId: node.artifact_id,
+                    symbolId: node.symbol_id,
+                    va: node.va == null ? undefined : `0x${node.va.toString(16)}`,
+                    name: node.label,
+                    nonce: Date.now(),
+                  });
+                  selectTab("re-code");
+                }}
+                onReferences={(node) => {
+                  setReTopoJump({
+                    artifactId: node.artifact_id,
+                    nodeKey: node.key,
+                    va: node.va == null ? "" : `0x${node.va.toString(16)}`,
+                    nonce: Date.now(),
+                  });
+                  selectTab("re-topology");
+                }}
+              />
+            </TabsContent>
             <TabsContent value="re-topology" className="mt-0 min-h-0 flex-1 flex-col data-[state=active]:flex data-[state=inactive]:hidden">
               <RETopologyTab
+                key={id}
                 taskId={id}
                 initialFocus={reTopoJump}
                 onOpenInCode={(aid, target) => {
@@ -591,6 +632,7 @@ function TaskDetailInner() {
             </TabsContent>
             <TabsContent value="re-artifacts" className="mt-0">
               <REArtifactsTab
+                key={id}
                 taskId={id}
                 onJumpToCode={(aid, target) => {
                   setReCodeJump({ artifactId: aid, ...target, nonce: Date.now() });
@@ -604,6 +646,7 @@ function TaskDetailInner() {
             </TabsContent>
             <TabsContent value="re-code" className="mt-0 min-h-0 flex-1 flex-col data-[state=active]:flex data-[state=inactive]:hidden">
               <RECodeTab
+                key={id}
                 taskId={id}
                 initialTarget={reCodeJump}
                 onOpenInTopology={(aid, va) => {
@@ -614,7 +657,7 @@ function TaskDetailInner() {
             </TabsContent>
           </>
         )}
-        <TabsContent value="graph" className="mt-0">
+        <TabsContent value="graph" className="mt-0 min-h-0 flex-1 flex-col data-[state=active]:flex data-[state=inactive]:hidden">
           <GraphTab
             taskId={id}
             domain={task.domain}
@@ -630,7 +673,7 @@ function TaskDetailInner() {
               task.domain === "re"
                 ? (target) => {
                     setReCodeJump({ ...target, nonce: Date.now() });
-                    setTab("re-code");
+                    selectTab("re-code");
                   }
                 : undefined
             }
@@ -651,7 +694,7 @@ function TaskDetailInner() {
         <TabsContent value="credentials" className="mt-0">
           <CredentialsTab taskId={id} />
         </TabsContent>
-        <TabsContent value="coverage" className="mt-0">
+        <TabsContent value="coverage" className="mt-0 min-h-0 flex-1">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">

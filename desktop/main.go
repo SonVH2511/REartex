@@ -423,13 +423,7 @@ func focusExistingInstance() (windows.Handle, bool) {
 			if hwnd != 0 {
 				valid, _, _ := procIsWindow.Call(hwnd)
 				if valid != 0 {
-					iconic, _, _ := procIsIconic.Call(hwnd)
-					if iconic != 0 {
-						_, _, _ = procShowWindow.Call(hwnd, swRestore)
-					} else {
-						_, _, _ = procShowWindow.Call(hwnd, swShow)
-					}
-					_, _, _ = procSetForegroundWindow.Call(hwnd)
+					showMainWindow(hwnd)
 					if h != 0 {
 						_ = windows.CloseHandle(h)
 					}
@@ -627,6 +621,9 @@ func notifyWindowMaximized(isMax bool) {
 }
 
 func framelessWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	if appTray.handle(hwnd, msg, wParam, lParam) {
+		return 0
+	}
 	switch msg {
 	case wmNCCalcSize:
 		if wParam != 0 && lParam != 0 {
@@ -1152,6 +1149,7 @@ func main() {
 	hwnd := uintptr(w.Window())
 	applyNativeWindowPolish(hwnd)
 	installFramelessChrome(hwnd, w)
+	appTray.install(hwnd)
 
 	bridgeReady := make(chan struct{})
 	var bridgeReadyOnce sync.Once
@@ -1224,6 +1222,7 @@ func main() {
 
 	boot()
 	w.Run()
+	appTray.remove()
 
 	// Clean, immediate shutdown so WebView2 COM threads never leave a ghost REartex.exe process.
 	cancel()

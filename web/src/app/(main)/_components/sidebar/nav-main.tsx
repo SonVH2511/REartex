@@ -88,7 +88,7 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 export function NavMain({ items }: NavMainProps) {
   const rawPath = usePathname();
   // Route segments contain Chinese, so the pathname may be percent-encoded; decode it before comparing against nav urls so highlighting hits.
-  const path = (() => {
+  const decodedPath = (() => {
     try {
       return decodeURIComponent(rawPath);
     } catch {
@@ -96,12 +96,14 @@ export function NavMain({ items }: NavMainProps) {
     }
   })();
 
+  const path = decodedPath.replace(/\/+$/, "") || "/";
+
   const isItemActive = (item: NavMainItem) => {
     if (hasSubItems(item)) {
       return item.subItems.some((sub) => path.startsWith(sub.url));
     }
 
-    return path === item.url;
+    return path === item.url || (item.id === "tasks" && path.startsWith("/function/tasks/"));
   };
 
   const isSubItemActive = (url: string) => {

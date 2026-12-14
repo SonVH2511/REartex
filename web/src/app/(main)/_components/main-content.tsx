@@ -6,11 +6,7 @@ import { usePathname } from "next/navigation";
 
 import { X } from "lucide-react";
 
-import {
-  DesktopWindowControls,
-  useDesktopDragHandlers,
-  useIsDesktop,
-} from "@/components/desktop-window-controls";
+import { useIsDesktop } from "@/components/desktop-window-controls";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
@@ -46,7 +42,6 @@ export function MainContent({ children }: { children: ReactNode }) {
   const currentUser = useCurrentUser();
   const pathname = usePathname();
   const isDesktop = useIsDesktop();
-  const dragHandlers = useDesktopDragHandlers(isDesktop);
   const [version, setVersion] = useState("");
   // Only set when the backend has the opt-in update check on (ARTEX_UPDATE_CHECK) and found a newer release.
   const [latest, setLatest] = useState("");
@@ -92,25 +87,20 @@ export function MainContent({ children }: { children: ReactNode }) {
   return (
     <>
       <header
-        {...dragHandlers}
         className={cn(
           "flex h-12 shrink-0 items-center gap-2 border-b transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12",
           isDesktop && "select-none",
           "[html[data-navbar-style=sticky]_&]:sticky [html[data-navbar-style=sticky]_&]:top-0 [html[data-navbar-style=sticky]_&]:z-50 [html[data-navbar-style=sticky]_&]:overflow-hidden [html[data-navbar-style=sticky]_&]:rounded-t-[inherit] [html[data-navbar-style=sticky]_&]:bg-background/85 [html[data-navbar-style=sticky]_&]:backdrop-blur-md",
         )}
       >
-        <div
-          className={cn(
-            "flex h-full w-full items-center justify-between pl-4 lg:pl-6",
-            isDesktop ? "pr-0" : "pr-4 lg:pr-6",
-          )}
-        >
+        <div className="flex h-full w-full items-center justify-between px-4 lg:px-6">
           <div className="flex items-center gap-1 lg:gap-2">
-            <SidebarTrigger className="-ml-1" />
-            <Separator
-              orientation="vertical"
-              className="mx-2 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
-            />
+            {!isDesktop && (
+              <>
+                <SidebarTrigger className="-ml-1" />
+                <Separator orientation="vertical" className="mx-2 data-[orientation=vertical]:h-4 lg:mx-3" />
+              </>
+            )}
             <SearchDialog />
           </div>
           <div className="flex h-full items-center gap-2">
@@ -120,7 +110,6 @@ export function MainContent({ children }: { children: ReactNode }) {
             <LayoutControls />
             <ThemeSwitcher />
             <AccountSwitcher users={[currentUser]} />
-            {isDesktop && <DesktopWindowControls variant="header" />}
           </div>
         </div>
       </header>

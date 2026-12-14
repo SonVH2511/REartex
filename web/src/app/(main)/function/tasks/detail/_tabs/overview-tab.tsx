@@ -38,7 +38,6 @@ import type {
   NewAssetType,
   REArtifact,
   RETopologyStats,
-  Stats,
   Task,
   TaskConstraint,
   TaskGoal,
@@ -117,20 +116,21 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
   React.useEffect(() => {
     let alive = true;
     const loadRE = () => {
-      api
+      const files = api
         .reTaskArtifacts(taskId)
         .then((list) => {
           if (alive) setArtifacts(list);
         })
         .catch(() => {});
-      api
-        .reTaskTopology(taskId)
+      const inventory = api
+        .reTopologyStats(taskId)
         .then((res) => {
           if (alive) setTopoStats(res.stats);
         })
         .catch(() => {});
+      return Promise.all([files, inventory]);
     };
-    loadRE();
+    void loadRE();
     const stop = setVisibleInterval(loadRE, 10000);
     return () => {
       alive = false;
@@ -151,7 +151,7 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="flex items-center gap-2 text-base">
-              <WorkflowIcon className="size-4 text-primary" /> {t("Binary static & AI analysis coverage")}
+              <WorkflowIcon className="size-4 text-primary" /> {t("Function inventory")}
             </CardTitle>
             {primaryArt && (
               <span className="rounded bg-muted px-2 py-0.5 font-mono text-xs text-muted-foreground">
@@ -162,14 +162,17 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
           </div>
           {onSelectTab && (
             <div className="flex flex-wrap items-center gap-1.5">
-              <Button size="sm" variant="outline" onClick={() => onSelectTab("re-artifacts")}>
-                {t("Artifacts & metadata")}
+              <Button size="sm" variant="outline" onClick={() => onSelectTab("re-coverage")}>
+                {t("Analysis Coverage")}
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => onSelectTab("re-topology")}>
+                {t("Binary topology")}
               </Button>
               <Button size="sm" variant="outline" onClick={() => onSelectTab("re-code")}>
                 {t("Functions & annotations")}
               </Button>
-              <Button size="sm" variant="outline" onClick={() => onSelectTab("re-topology")}>
-                {t("Binary topology")}
+              <Button size="sm" variant="outline" onClick={() => onSelectTab("re-artifacts")}>
+                {t("Artifacts & metadata")}
               </Button>
             </div>
           )}
@@ -225,9 +228,12 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
   );
 }
 
-export function OverviewTab({ taskId, onSelectTab }: { taskId: string; onSelectTab?: (tab: string) => void }) {
-  const [task, setTask] = React.useState<Task | null>(null);
-  const [stats, setStats] = React.useState<Stats | null>(null);
+export function OverviewTab({ taskId, task, onSelectTab }: {
+  taskId: string;
+  task: Task;
+  onSelectTab?: (tab: string) => void;
+}) {
+  const isRE = task.domain === "re";
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [coverage, setCoverage] = React.useState<{
@@ -479,29 +485,12 @@ export function OverviewTab({ taskId, onSelectTab }: { taskId: string; onSelectT
       if (loading) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
-          api.task(taskId),
-          api.stats(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
-        ]);
+        // Task detail already polls task state and merges the active engine stats.
+        const [intentsResp, findingsResp] = await Promise.all([api.intents(taskId), api.findings(taskId)]);
         if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
-            ? {
-                ...taskResp,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
-              }
-            : taskResp,
-        );
-        setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
+        if (isRE) return;
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -520,7 +509,7 @@ export function OverviewTab({ taskId, onSelectTab }: { taskId: string; onSelectT
     };
 
     void load();
-    void loadScope();
+    if (!isRE) void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
@@ -534,7 +523,7 @@ export function OverviewTab({ taskId, onSelectTab }: { taskId: string; onSelectT
       cancelled = true;
       stopPolling();
     };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [taskId, isRE, loadScope, loadTokens, loadGoals, loadConstraints]);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -1072,7 +1061,7 @@ export function OverviewTab({ taskId, onSelectTab }: { taskId: string; onSelectT
             <div className="text-xs text-muted-foreground">{t("Engine state")}</div>
             <StatusBadge
               domain="engine"
-              value={stats?.engine_mode ?? task?.engine_mode ?? "idle"}
+              value={task.engine_mode ?? "idle"}
               dot
               className="mt-1"
             />

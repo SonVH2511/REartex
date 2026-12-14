@@ -57,8 +57,8 @@ export function GraphTab({
   }, [taskId]);
 
   return (
-    <Card>
-      <CardContent className="p-0">
+    <Card className="min-h-0 flex-1 gap-0 overflow-hidden rounded-none border-0 py-0">
+      <CardContent className="min-h-0 flex-1 p-0">
         <ExplorationGraph
           nodes={nodes}
           edges={edges}
@@ -66,7 +66,7 @@ export function GraphTab({
           domain={domain}
           onJumpToTopology={onJumpToTopology}
           onJumpToCode={onJumpToCode}
-          className="h-[72vh]"
+          className="h-full"
         />
       </CardContent>
     </Card>

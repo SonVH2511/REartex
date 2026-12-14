@@ -1,0 +1,147 @@
+/* Keep the desktop palette available to menus mounted outside the sidebar root. */
+html.dark[data-theme-preset="default"]:has([data-desktop-shell]) {
+  --background: #181818;
+  --foreground: #e2e2e2;
+  --card: #1e1e1e;
+  --card-foreground: var(--foreground);
+  --popover: #252525;
+  --popover-foreground: var(--foreground);
+  --secondary: #303030;
+  --secondary-foreground: var(--foreground);
+  --muted: #242424;
+  --muted-foreground: #a6a6a6;
+  --accent: #303030;
+  --accent-foreground: #ededed;
+  --border: rgb(255 255 255 / 7%);
+  --input: rgb(255 255 255 / 12%);
+  --sidebar: #1e1e1e;
+  --sidebar-foreground: #cecece;
+  --sidebar-accent: #2d2d2d;
+  --sidebar-accent-foreground: #ededed;
+  --sidebar-border: var(--border);
+}
+
+/* Floating is the default. Keep the user's explicit inset and docked layouts. */
+[data-desktop-shell] [data-variant="floating"][data-slot="sidebar"] {
+  & [data-slot="sidebar-inner"] {
+    border-radius: 0;
+    box-shadow: none;
+  }
+  & [data-slot="sidebar-container"] {
+    padding-block: 0;
+  }
+  /* Extend only the scrollport through the floating sidebar's p-2 gutter. */
+  & [data-slot="sidebar-content"] {
+    margin-right: calc(-2 * var(--spacing));
+    padding-right: calc(2 * var(--spacing));
+  }
+  & ~ [data-slot="sidebar-inset"] {
+    border-top-left-radius: 14px;
+    box-shadow: 0 0 0 1px var(--border);
+  }
+}
+
+[data-desktop-shell] [data-slot="sidebar"][data-state="expanded"] {
+  & [data-slot="sidebar-header"] {
+    padding-top: 10px;
+  }
+  & [data-slot="sidebar-header"] a[data-slot="sidebar-menu-button"] {
+    height: 38px;
+    gap: 10px;
+  }
+  & [data-slot="sidebar-header"] a[data-slot="sidebar-menu-button"] > span {
+    font-size: 18px;
+    letter-spacing: -0.035em;
+  }
+  & [data-slot="sidebar-group-label"] {
+    color: var(--muted-foreground);
+    font-weight: 500;
+  }
+  & [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"] {
+    height: 36px;
+    gap: 12px;
+    border-radius: 9px;
+    font-weight: 400;
+  }
+  & [data-slot="sidebar-menu-button"] svg {
+    stroke-width: 1.65;
+  }
+  & [data-slot="sidebar-content"] [data-active="true"] {
+    background: color-mix(in srgb, var(--sidebar-foreground) 10%, transparent);
+    color: var(--sidebar-accent-foreground);
+    font-weight: 500;
+  }
+}
+
+/* The task list already sits inside a pane. Align filters and tabs to its edge. */
+[data-desktop-shell] [data-task-list] {
+  /* Sticky cells must stay opaque over the rows during horizontal scrolling. */
+  --card: var(--background);
+  container-type: inline-size;
+  & [data-task-search] {
+    max-width: clamp(12rem, 100cqi - 51rem, 20rem);
+  }
+  & > [data-slot="tabs-list"] {
+    margin-inline: 0;
+    background: transparent;
+    padding: 0;
+    gap: 4px;
+  }
+  & > [data-slot="tabs-list"] [role="tab"] {
+    padding-inline: 12px;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  & > [data-slot="tabs-list"] [aria-selected="true"] {
+    background: var(--accent);
+    color: var(--accent-foreground);
+  }
+  & > [role="tabpanel"] > [data-slot="card"] {
+    padding-top: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  & > [role="tabpanel"] > [data-slot="card"] > [data-slot="card-content"] {
+    padding-top: 0;
+  }
+  & > [role="tabpanel"] > [data-slot="card"] > [data-slot="card-content"] > div:first-child {
+    padding-inline: 0;
+  }
+  & [data-slot="table-head"] {
+    color: var(--muted-foreground);
+  }
+}
+
+/* Keep every nav item reachable even in the collapsed icon rail. */
+[data-desktop-shell] [data-slot="sidebar-content"] {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+}
+[data-desktop-shell] [data-slot="sidebar-content"]::-webkit-scrollbar {
+  display: block;
+}
+
+/* Native scrollports and Radix scroll areas share one thumb colour. */
+@media (forced-colors: none) {
+  [data-desktop-shell] {
+    --scroll-thumb: color-mix(in srgb, var(--foreground) 15%, transparent);
+    --scroll-hover: color-mix(in srgb, var(--foreground) 35%, transparent);
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+  [data-desktop-shell] :where(:not(.no-scrollbar, [data-slot="scroll-area-viewport"])) {
+    scrollbar-width: thin;
+  }
+  [data-desktop-shell] [data-slot="sidebar-content"] {
+    scrollbar-color: color-mix(in srgb, var(--sidebar-foreground) 10%, transparent) transparent;
+  }
+  [data-desktop-shell] [data-slot="sidebar-content"]:hover {
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+  [data-desktop-shell] [data-slot="scroll-area-thumb"] {
+    background: var(--scroll-thumb);
+  }
+  [data-desktop-shell] [data-slot="scroll-area-thumb"]:hover {
+    background: var(--scroll-hover);
+  }
+}

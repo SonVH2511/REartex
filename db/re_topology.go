@@ -183,21 +183,44 @@ func (d *DB) BuildRETaskTopology(
 	}
 
 	var analyzedIDs []int64
-	for _, a := range arts {
-		var cnt int
-		_ = d.QueryRow(`
-SELECT count(*) FROM (
-    SELECT va FROM re_symbols WHERE artifact_id=$1 AND kind='function'
-    UNION
-    SELECT va FROM re_task_symbol_overrides WHERE task_id=$2 AND artifact_id=$1 AND COALESCE(NULLIF(kind,''),'function')='function'
-) t`, a.ID, taskID).Scan(&cnt)
-		if cnt > 0 {
-			analyzedIDs = append(analyzedIDs, a.ID)
+	// Preserve ListTaskArtifacts ordering for the four-binary expansion limit.
+	// Existence is enough, so avoid counting and deduplicating every VA per file.
+	rows, err := d.Query(`
+SELECT ta.artifact_id FROM task_artifacts ta
+WHERE ta.task_id=$1 AND (
+  EXISTS (SELECT 1 FROM re_symbols s WHERE s.artifact_id=ta.artifact_id AND s.kind='function')
+  OR EXISTS (SELECT 1 FROM re_task_symbol_overrides o WHERE o.task_id=ta.task_id
+             AND o.artifact_id=ta.artifact_id AND COALESCE(NULLIF(o.kind,''),'function')='function')
+)
+ORDER BY ta.created_at ASC, ta.artifact_id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
 		}
+		analyzedIDs = append(analyzedIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	totalAnalyzed := len(analyzedIDs)
 	if len(analyzedIDs) <= 1 {
-		res, lErr := loadSingle(d.PickDefaultTopologyArtifactID(taskID))
+		pick := arts[0].ID
+		for _, a := range arts {
+			if a.Role == "primary" {
+				pick = a.ID
+				break
+			}
+		}
+		if len(analyzedIDs) == 1 {
+			pick = analyzedIDs[0]
+		}
+		res, lErr := loadSingle(pick)
 		if res != nil {
 			res.Stats.AnalyzedBinaries = totalAnalyzed
 			if totalAnalyzed > 0 {

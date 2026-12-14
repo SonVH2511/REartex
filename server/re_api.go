@@ -228,9 +228,23 @@ func (s *Server) reGetTaskTopology(w http.ResponseWriter, r *http.Request) {
 	if s.m.REBlobs() != nil {
 		blobReader = s.m.REBlobs().ReadVerified
 	}
-	topo, err := pg.BuildRETaskTopology(taskID, reqArtifactID, focusVA, blobReader)
+	statsOnly := q.Get("view") == "stats"
+	build := func() (*re.BinaryTopology, error) {
+		return pg.BuildRETaskTopology(taskID, reqArtifactID, focusVA, blobReader)
+	}
+	var topo *re.BinaryTopology
+	var err error
+	if reqArtifactID == 0 && focusVA == nil {
+		topo, err = s.topologyStats.load(taskID, statsOnly && q.Get("refresh") != "1", build)
+	} else {
+		topo, err = build()
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if statsOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"stats": topo.Stats})
 		return
 	}
 	writeJSON(w, http.StatusOK, topo)
@@ -696,6 +710,9 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The viewer can paint the listing before launching a cold IDA process.
+	// The default response stays synchronous for API clients and explicit reloads.
+	pending := false
 	if s.m.REBlobs() != nil && sym.VA != nil {
 		if blobPath, bErr := s.m.REBlobs().BlobPath(art.SHA256); bErr == nil {
 			hasActiveOps, _ := pg.HasActiveREIDBOps(taskID, aid)
@@ -703,7 +720,9 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 			useTaskOverride := hasActiveOps || hasTaskOv || sym.ID <= 0
 
 			// 1. Lazy Hex-Rays pseudocode + IDA disasm hydration from task-private (or baseline) .i64
-			if sym.Kind == "function" && sym.Pseudocode == "" && re.HasCachedIDADatabaseForTask(blobPath, taskID) {
+			canHydrate := sym.Kind == "function" && sym.Pseudocode == "" && re.HasCachedIDADatabaseForTask(blobPath, taskID)
+			pending = canHydrate && sym.ID > 0 && r.URL.Query().Get("view") == "preview"
+			if canHydrate && !pending {
 				if bundle, hErr := re.HydrateIDASymbolForTask(r.Context(), blobPath, taskID, am, *sym.VA); hErr == nil && len(bundle.Symbols) > 0 {
 					hyd := bundle.Symbols[0]
 					if hyd.Pseudocode != "" || hyd.Disasm != "" {
@@ -732,21 +751,31 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-			// 2. Instant ~35ms Intel-syntax Disassembly hydration via llvm-objdump whenever Disasm is empty!
+			// Preview short, file-backed functions without starting a second process.
+			// This display-only listing is never used for a database update.
+			if pending && sym.Disasm == "" && art.Size <= 32<<20 && (art.Arch == "x86_64" || art.Arch == "x86") {
+				if raw, err := s.m.REBlobs().ReadVerified(art.SHA256); err == nil {
+					sym.Disasm = previewListing(raw, am, *sym.VA, sym.Size, art.Bits)
+				}
+			}
+			// Fallback for other architectures, incomplete mappings or unsupported instructions.
 			if sym.Disasm == "" && (sym.Kind == "function" || sym.Kind == "export" || sym.Kind == "symbol") {
 				if asmText, dErr := re.DisassembleFunctionSlice(r.Context(), blobPath, *sym.VA, sym.Size); dErr == nil && asmText != "" {
-					if sym.ID > 0 && !useTaskOverride {
-						_ = pg.HydrateRESymbol(aid, sym.ID, "", asmText, "", "")
-					} else {
-						vaCopy := *sym.VA
-						_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: asmText})
-						hasTaskOv = true
+					// A temporary LLVM preview must never replace IDA's listing in storage.
+					if !pending {
+						if sym.ID > 0 && !useTaskOverride {
+							_ = pg.HydrateRESymbol(aid, sym.ID, "", asmText, "", "")
+						} else {
+							vaCopy := *sym.VA
+							_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: asmText})
+							hasTaskOv = true
+						}
 					}
 					sym.Disasm = asmText
 				}
 			}
 			// 3. Backfill exact opcode hex bytes onto legacy byte-less IDA disassembly lines (~50us pure Go)
-			if sym.Disasm != "" && am != nil {
+			if sym.Disasm != "" && am != nil && !pending {
 				if raw, rErr := s.m.REBlobs().ReadVerified(art.SHA256); rErr == nil {
 					if enriched, changed := re.EnsureDisasmHasBytes(raw, am, sym.Disasm, *sym.VA+sym.Size); changed {
 						sym.Disasm = enriched
@@ -769,6 +798,13 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 	pg.EnrichRESymbol(taskID, art, sym)
 	if sym.Disasm != "" {
 		sym.Disasm = re.FormatIDADisasmListing(sym)
+	}
+	if pending {
+		writeJSON(w, http.StatusOK, struct {
+			*re.Symbol
+			Pending bool `json:"decompile_pending"`
+		}{sym, true})
+		return
 	}
 	writeJSON(w, http.StatusOK, sym)
 }

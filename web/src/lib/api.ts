@@ -1583,6 +1583,8 @@ export const api = {
   },
   reTaskArtifacts: (taskId: string) =>
     get<{ artifacts: REArtifact[] }>(`/tasks/${encodeURIComponent(taskId)}/re/artifacts`).then((r) => arr(r.artifacts)),
+  reTopologyStats: (taskId: string) =>
+    get<Pick<REBinaryTopology, "stats">>(`/tasks/${encodeURIComponent(taskId)}/re/topology?view=stats`),
   reTaskTopology: (taskId: string, params?: { artifactId?: number; focusVa?: string }) => {
     const qs = new URLSearchParams();
     if (params?.artifactId) qs.set("artifact_id", String(params.artifactId));
@@ -1649,10 +1651,11 @@ export const api = {
       counts: r.counts ?? { total: 0, analyzed: 0, user: 0, native_lib: 0, dynamic_api: 0, decompiled: 0 },
     }));
   },
-  reGetSymbol: (taskId: string, artifactId: number, symbolId: number) =>
-    get<RESymbol>(`/tasks/${encodeURIComponent(taskId)}/re/artifacts/${artifactId}/symbols/${symbolId}`),
-  reResolveSymbol: (taskId: string, artifactId: number, target: { va?: string; name?: string }) => {
+  reGetSymbol: (taskId: string, artifactId: number, symbolId: number, preview = false) =>
+    get<RESymbol>(`/tasks/${encodeURIComponent(taskId)}/re/artifacts/${artifactId}/symbols/${symbolId}${preview ? "?view=preview" : ""}`),
+  reResolveSymbol: (taskId: string, artifactId: number, target: { va?: string; name?: string }, preview = false) => {
     const qs = new URLSearchParams();
+    if (preview) qs.set("view", "preview");
     if (target.va) qs.set("va", target.va);
     if (target.name) qs.set("name", target.name);
     return get<RESymbol>(`/tasks/${encodeURIComponent(taskId)}/re/artifacts/${artifactId}/symbols/0?${qs.toString()}`);
@@ -1804,9 +1807,13 @@ export const api = {
   ) => post<REC2Command>(`/tasks/${encodeURIComponent(taskId)}/re/c2-commands`, body),
   reDeleteC2Command: (taskId: string, cmdId: number) =>
     del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/c2-commands/${cmdId}`),
-  reGetFlowGraph: (taskId: string) =>
+  reCoverageHandoff: (taskId: string) =>
+    get<import("./re-coverage").CoverageHandoff>(
+      `/tasks/${encodeURIComponent(taskId)}/brain/handoff?view=coverage&goals_limit=1000&intents_limit=1000&facts_limit=1000`,
+    ),
+  reGetFlowGraph: (taskId: string, includeSvg = true) =>
     get<{ flow_graph: REFlowGraph | null; svg: string; provenance?: import("./types").REFlowProvenanceSummary }>(
-      `/tasks/${encodeURIComponent(taskId)}/re/flow`,
+      `/tasks/${encodeURIComponent(taskId)}/re/flow${includeSvg ? "" : "?include_svg=0"}`,
     ),
   reSaveFlowGraph: (taskId: string, fg: REFlowGraph, opts?: { strict?: boolean }) =>
     put<{
