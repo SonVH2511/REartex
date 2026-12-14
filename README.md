@@ -33,12 +33,13 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 ## Latest Release
 
-**v1.0.0** · 14 December 2026 · Draft
+**v1.0.0** · 15 December 2026 · Draft
 
 - [Analysis Coverage](#analysis-coverage) shows which stages have supporting evidence and what still needs review.
 - Removed the standalone **Call Chain** tab. Open it from **Analysis Coverage → Functions** or double-click a function in [Call Map](#binary-topology).
 - [Tool Manager](#tool-manager) lets you organize and filter tools by tag.
-- The [Windows client](#windows-desktop) has a cleaner interface that's easier to navigate.
+- The [Windows desktop app](#windows-desktop) is now a single `REartex.exe` binary (WebView2 window + embedded `--server` backend) with system tray support, **Settings → Preferences** close behavior, Cancel-focused Exit impact checks, unsaved draft warnings, and account-safe route restore.
+- **RE Resume & handoff**: internal planners and workers now receive the saved Execution Flow (`re_get_flow_graph`), artifact inventory, math models, and ruled-out bounds on Resume, with stricter RE/Pentest tool isolation, clean external-brain handoff, and archive disassembler guards.
 
 [![Desktop layout showing the evidence map, linked records and review counts](docs/images/reartex/analysis-coverage.png)](docs/images/reartex/analysis-coverage.png)
 
