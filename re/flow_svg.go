@@ -6,29 +6,45 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
+
+// FlowSVGRenderVersion stamps rendered SVG output so cached DB SVGs from older
+// renderer builds automatically refresh without manual re-save.
+const FlowSVGRenderVersion = "reartex-flow-svg:v2"
+
+// IsCurrentFlowSVG reports whether svg was produced by the current renderer version.
+func IsCurrentFlowSVG(svg string) bool {
+	return strings.Contains(svg, FlowSVGRenderVersion)
+}
 
 // Canonical malware-report-flow style tokens (skills/malware-report-flow/assets/style-tokens.json).
 const (
 	flowColorCanvas    = "#F7F8F8"
 	flowColorCard      = "#FFFFFF"
 	flowColorText      = "#202124"
-	flowColorBody      = "#363B43"
+	flowColorBody      = "#202124"
 	flowColorFrame     = "#76CEA2"
 	flowColorArrow     = "#36C583"
 	flowColorPale      = "#E9F6EF"
 	flowColorAccent    = "#E33325"
 	flowColorBlue      = "#2F96CF"
-	flowColorSecondary = "#858B91"
+	flowColorSecondary = "#5F6670"
 )
 
 type svgRect struct {
 	x, y, w, h float64
+}
+
+func (r svgRect) overlaps(o svgRect, pad float64) bool {
+	return r.x-pad < o.x+o.w && r.x+r.w+pad > o.x && r.y-pad < o.y+o.h && r.y+r.h+pad > o.y
 }
 
 func xmlEsc(s string) string {
@@ -46,6 +62,181 @@ func truncLabel(s string, maxChars int) string {
 		return string(r[:maxChars])
 	}
 	return string(r[:maxChars-1]) + "…"
+}
+
+// estimateTextWidth approximates rendered SVG text width in px for Segoe UI / Inter
+// (proportional) or Consolas (monospace) with a small safety margin to prevent overflow.
+func estimateTextWidth(s string, fontSize float64, bold bool, mono bool) float64 {
+	if s == "" {
+		return 0
+	}
+	if mono {
+		return float64(len([]rune(s))) * fontSize * 0.61
+	}
+	w := 0.0
+	for _, r := range s {
+		switch {
+		case r == ' ':
+			w += 0.28
+		case strings.ContainsRune("ilI1.,:;!|'\"()[]/`tfjr-", r):
+			w += 0.35
+		case strings.ContainsRune("MWmw@%QGDHNU—", r):
+			w += 0.79
+		case unicode.IsUpper(r):
+			w += 0.66
+		default:
+			w += 0.54
+		}
+	}
+	mult := 1.04
+	if bold {
+		mult = 1.09
+	}
+	return w * fontSize * mult
+}
+
+// truncToWidth trims s cleanly to fit inside maxW px, appending "…" if truncated.
+func truncToWidth(s string, maxW, fontSize float64, bold, mono bool) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxW <= 0 {
+		return ""
+	}
+	if estimateTextWidth(s, fontSize, bold, mono) <= maxW {
+		return s
+	}
+	runes := []rune(s)
+	ellW := estimateTextWidth("…", fontSize, bold, mono)
+	if maxW <= ellW {
+		return "…"
+	}
+	lo, hi := 0, len(runes)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		cand := strings.TrimRight(string(runes[:mid]), " -/,:")
+		if estimateTextWidth(cand, fontSize, bold, mono)+ellW <= maxW {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo <= 0 {
+		return "…"
+	}
+	return strings.TrimRight(string(runes[:lo]), " -/,:") + "…"
+}
+
+// wrapTextToLines wraps s into at most maxLines lines so every line fits inside maxW px.
+func wrapTextToLines(s string, maxW, fontSize float64, bold, mono bool, maxLines int) []string {
+	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if s == "" || maxLines <= 0 {
+		return nil
+	}
+	if maxLines == 1 || estimateTextWidth(s, fontSize, bold, mono) <= maxW {
+		return []string{truncToWidth(s, maxW, fontSize, bold, mono)}
+	}
+
+	words := strings.Fields(s)
+	lines := make([]string, 0, maxLines)
+	cur := ""
+	idx := 0
+	for idx < len(words) && len(lines) < maxLines {
+		w := words[idx]
+		if len(lines) == maxLines-1 {
+			// Last line: absorb remaining text and truncate cleanly if needed.
+			rem := strings.Join(words[idx:], " ")
+			if cur != "" {
+				rem = cur + " " + rem
+			}
+			lines = append(lines, truncToWidth(rem, maxW, fontSize, bold, mono))
+			cur = ""
+			idx = len(words)
+			break
+		}
+		cand := w
+		if cur != "" {
+			cand = cur + " " + w
+		}
+		if estimateTextWidth(cand, fontSize, bold, mono) <= maxW {
+			cur = cand
+			idx++
+			continue
+		}
+		if cur != "" {
+			lines = append(lines, cur)
+			cur = ""
+			continue
+		}
+		// Single word exceeds maxW on a non-last line: prefer breaking after _, -, /, . before mid-word split.
+		runes := []rune(w)
+		lo, hi := 1, len(runes)
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if estimateTextWidth(string(runes[:mid]), fontSize, bold, mono) <= maxW {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if lo >= len(runes) {
+			lines = append(lines, w)
+			idx++
+		} else {
+			splitAt := lo
+			for k := lo; k >= max(2, lo/2); k-- {
+				if strings.ContainsRune("_-/.:(>", runes[k-1]) {
+					splitAt = k
+					break
+				}
+			}
+			lines = append(lines, string(runes[:splitAt]))
+			words[idx] = string(runes[splitAt:])
+		}
+	}
+	if cur != "" && len(lines) < maxLines {
+		lines = append(lines, truncToWidth(cur, maxW, fontSize, bold, mono))
+	}
+	return lines
+}
+
+// buildRoundedPolylinePath builds an SVG path with smooth rounded corners along pts.
+func buildRoundedPolylinePath(pts [][2]float64, radius float64) string {
+	if len(pts) < 2 {
+		return ""
+	}
+	// Deduplicate consecutive identical points
+	clean := make([][2]float64, 0, len(pts))
+	for _, p := range pts {
+		if len(clean) == 0 || math.Hypot(p[0]-clean[len(clean)-1][0], p[1]-clean[len(clean)-1][1]) > 0.5 {
+			clean = append(clean, p)
+		}
+	}
+	if len(clean) < 2 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "M %.1f %.1f", clean[0][0], clean[0][1])
+	if len(clean) == 2 {
+		fmt.Fprintf(&b, " L %.1f %.1f", clean[1][0], clean[1][1])
+		return b.String()
+	}
+	for i := 1; i < len(clean)-1; i++ {
+		prev, cur, next := clean[i-1], clean[i], clean[i+1]
+		d1 := math.Hypot(cur[0]-prev[0], cur[1]-prev[1])
+		d2 := math.Hypot(next[0]-cur[0], next[1]-cur[1])
+		r := math.Min(radius, math.Min(d1/2, d2/2))
+		if r < 1.5 {
+			fmt.Fprintf(&b, " L %.1f %.1f", cur[0], cur[1])
+			continue
+		}
+		ux1, uy1 := (prev[0]-cur[0])/d1, (prev[1]-cur[1])/d1
+		ux2, uy2 := (next[0]-cur[0])/d2, (next[1]-cur[1])/d2
+		p1x, p1y := cur[0]+ux1*r, cur[1]+uy1*r
+		p2x, p2y := cur[0]+ux2*r, cur[1]+uy2*r
+		fmt.Fprintf(&b, " L %.1f %.1f Q %.1f %.1f %.1f %.1f", p1x, p1y, cur[0], cur[1], p2x, p2y)
+	}
+	last := clean[len(clean)-1]
+	fmt.Fprintf(&b, " L %.1f %.1f", last[0], last[1])
+	return b.String()
 }
 
 // RenderFlowGraphSVG renders a verified malware FlowGraph into a publication-ready
@@ -104,13 +295,10 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		})
 	}
 
-	// Partition cards into clean horizontal rows (1-4 rows depending on stage count).
+	// Partition cards into clean horizontal rows (1-4 rows, keeping <= 4 cards per row up to 16 cards).
 	var rows [][]int
 	n := len(cards)
-	if n == 0 {
-		rows = nil
-	} else {
-		// Check if explicit row hints were supplied
+	if n > 0 {
 		hasHints := false
 		maxHint := 0
 		for _, c := range cards {
@@ -130,7 +318,6 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 				}
 				rows[r] = append(rows[r], idx)
 			}
-			// Compact empty rows
 			compact := make([][]int, 0, len(rows))
 			for _, rw := range rows {
 				if len(rw) > 0 {
@@ -139,7 +326,6 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			}
 			rows = compact
 		} else {
-			// Automatic balanced rows at report density
 			var rowSizes []int
 			switch {
 			case n <= 3:
@@ -154,12 +340,20 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 				rowSizes = []int{2, 3, 2}
 			case n == 8:
 				rowSizes = []int{2, 2, 2, 2}
-			default:
-				// 3 rows of ~3-4 cards
+			case n <= 12:
 				r1 := (n + 2) / 3
 				r2 := (n - r1 + 1) / 2
 				r3 := n - r1 - r2
 				rowSizes = []int{r1, r2, r3}
+			default:
+				// 4 rows so dense 13-16 stage graphs stay at <= 4 wide readable cards per row.
+				r1 := (n + 3) / 4
+				rem := n - r1
+				r2 := (rem + 2) / 3
+				rem -= r2
+				r3 := (rem + 1) / 2
+				r4 := rem - r3
+				rowSizes = []int{r1, r2, r3, r4}
 			}
 			pos := 0
 			for _, sz := range rowSizes {
@@ -177,68 +371,7 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		}
 	}
 
-	// Geometry inside 1920x1080 safe margin
-	const (
-		canvasW   = 1920.0
-		canvasH   = 1080.0
-		marginX   = 72.0
-		topY      = 128.0
-		gapX      = 56.0
-		gapY      = 50.0
-	)
-	bottomReserve := 56.0
-	if strings.TrimSpace(fg.SummaryBar) != "" || strings.TrimSpace(fg.SourceNote) != "" {
-		bottomReserve = 96.0
-	}
-	availW := canvasW - 2*marginX
-	availH := canvasH - topY - bottomReserve
-	numRows := max(len(rows), 1)
-	cardH := (availH - float64(numRows-1)*gapY) / float64(numRows)
-	if cardH > 260 {
-		cardH = 260
-	}
-	if cardH < 155 {
-		cardH = 155
-	}
-	totalGridH := float64(numRows)*cardH + float64(numRows-1)*gapY
-	startY := topY + (availH-totalGridH)/2
-	if startY < topY {
-		startY = topY
-	}
-
-	// Compute bounding boxes per card ID
-	rects := make(map[string]svgRect, len(cards))
-	rowOf := make(map[string]int, len(cards))
-	colOf := make(map[string]int, len(cards))
-	for rIdx, rw := range rows {
-		cnt := len(rw)
-		y := startY + float64(rIdx)*(cardH+gapY)
-		// Give capability card slightly wider share if paired with 1 sibling
-		weights := make([]float64, cnt)
-		totalWeight := 0.0
-		for cIdx, cardIdx := range rw {
-			w := 1.0
-			if cards[cardIdx].isCapCard && cnt == 2 {
-				w = 1.25
-			} else if len(cards[cardIdx].details) >= 3 && cnt == 2 {
-				w = 1.15
-			}
-			weights[cIdx] = w
-			totalWeight += w
-		}
-		usableRowW := availW - float64(cnt-1)*gapX
-		curX := marginX
-		for cIdx, cardIdx := range rw {
-			w := usableRowW * (weights[cIdx] / totalWeight)
-			cid := cards[cardIdx].id
-			rects[cid] = svgRect{x: curX, y: y, w: w, h: cardH}
-			rowOf[cid] = rIdx
-			colOf[cid] = cIdx
-			curX += w + gapX
-		}
-	}
-
-	// Build edges (auto-chain last stage -> capabilities card if user didn't wire it explicitly)
+	// Build edges (auto-chain last stage -> capabilities card if user didn't wire it explicitly).
 	edges := append([]FlowEdge(nil), fg.Edges...)
 	if hasCapCard && len(fg.Stages) > 0 {
 		alreadyLinked := false
@@ -256,42 +389,191 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			})
 		}
 	}
-	// If no edges supplied at all, link consecutive stages linearly
 	if len(edges) == 0 && len(cards) > 1 {
 		for i := 0; i < len(cards)-1; i++ {
 			edges = append(edges, FlowEdge{From: cards[i].id, To: cards[i+1].id, Status: "confirmed"})
 		}
 	}
 
+	// Precompute row/col membership so we can tailor gaps cleanly for labeled edges & bypass arcs.
+	rowOf := make(map[string]int, len(cards))
+	colOf := make(map[string]int, len(cards))
+	for rIdx, rw := range rows {
+		for cIdx, cardIdx := range rw {
+			cid := cards[cardIdx].id
+			rowOf[cid] = rIdx
+			colOf[cid] = cIdx
+		}
+	}
+
+	numRows := max(len(rows), 1)
+	rowHasLabeledAdj := make([]bool, numRows)
+	rowHasLongAdjLabel := make([]bool, numRows)
+	bottomRowHasBypass := false
+	topRowHasBypass := false
+	hasMultiRowJump := false
+	for _, e := range edges {
+		rFrom, ok1 := rowOf[e.From]
+		rTo, ok2 := rowOf[e.To]
+		if !ok1 || !ok2 {
+			continue
+		}
+		cFrom, cTo := colOf[e.From], colOf[e.To]
+		if rFrom == rTo {
+			dc := cTo - cFrom
+			if dc < 0 {
+				dc = -dc
+			}
+			if dc == 1 && strings.TrimSpace(e.Label) != "" {
+				rowHasLabeledAdj[rFrom] = true
+				if len([]rune(strings.TrimSpace(e.Label))) > 10 {
+					rowHasLongAdjLabel[rFrom] = true
+				}
+			} else if dc > 1 {
+				if rFrom == numRows-1 {
+					bottomRowHasBypass = true
+				} else if rFrom == 0 {
+					topRowHasBypass = true
+				}
+			}
+		} else if rTo-rFrom > 1 || rFrom-rTo > 1 {
+			hasMultiRowJump = true
+		}
+	}
+
+	// Geometry inside 1920x1080 safe margin.
+	const (
+		canvasW = 1920.0
+		canvasH = 1080.0
+	)
+	marginX := 64.0
+	if hasMultiRowJump {
+		marginX = 82.0 // reserve clean outer vertical corridors for multi-row jumps
+	}
+	topY := 116.0
+	if topRowHasBypass {
+		topY = 148.0
+	}
+	gapY := 62.0
+	if numRows >= 4 {
+		gapY = 50.0
+	}
+	bottomReserve := 52.0
+	if strings.TrimSpace(fg.SummaryBar) != "" || strings.TrimSpace(fg.SourceNote) != "" {
+		bottomReserve = 92.0
+	}
+	if bottomRowHasBypass {
+		bottomReserve += 46.0
+	}
+
+	availW := canvasW - 2*marginX
+	availH := canvasH - topY - bottomReserve
+	cardH := (availH - float64(numRows-1)*gapY) / float64(numRows)
+	if cardH > 260 {
+		cardH = 260
+	}
+	if cardH < 152 {
+		cardH = 152
+	}
+	totalGridH := float64(numRows)*cardH + float64(numRows-1)*gapY
+	startY := topY + (availH-totalGridH)/2
+	if startY < topY {
+		startY = topY
+	}
+
+	// Compute bounding boxes per card ID with adaptive per-row horizontal gaps.
+	rects := make(map[string]svgRect, len(cards))
+	rowGapX := make([]float64, numRows)
+	for rIdx, rw := range rows {
+		cnt := len(rw)
+		y := startY + float64(rIdx)*(cardH+gapY)
+
+		gx := 64.0
+		switch {
+		case cnt <= 2:
+			gx = 84.0
+			if rowHasLabeledAdj[rIdx] {
+				gx = 112.0
+			}
+		case cnt == 3:
+			gx = 68.0
+			if rowHasLongAdjLabel[rIdx] {
+				gx = 104.0
+			} else if rowHasLabeledAdj[rIdx] {
+				gx = 82.0
+			}
+		default: // 4+ columns
+			gx = 56.0
+			if rowHasLongAdjLabel[rIdx] {
+				gx = 92.0
+			} else if rowHasLabeledAdj[rIdx] {
+				gx = 76.0
+			}
+		}
+		rowGapX[rIdx] = gx
+
+		weights := make([]float64, cnt)
+		totalWeight := 0.0
+		for cIdx, cardIdx := range rw {
+			w := 1.0
+			if cards[cardIdx].isCapCard && cnt == 2 {
+				w = 1.25
+			} else if len(cards[cardIdx].details) >= 3 && cnt == 2 {
+				w = 1.15
+			}
+			weights[cIdx] = w
+			totalWeight += w
+		}
+		usableRowW := availW - float64(cnt-1)*gx
+		curX := marginX
+		for cIdx, cardIdx := range rw {
+			w := usableRowW * (weights[cIdx] / totalWeight)
+			cid := cards[cardIdx].id
+			rects[cid] = svgRect{x: curX, y: y, w: w, h: cardH}
+			curX += w + gx
+		}
+	}
+
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	fmt.Fprintf(&b, "<!-- %s -->\n", FlowSVGRenderVersion)
 	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">`+"\n")
 	b.WriteString(`<defs>
   <style>
-    .title { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; font-weight: 700; font-size: 46px; fill: #202124; }
-    .card-title { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; font-weight: 700; font-size: 27px; fill: #202124; }
-    .step-num { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 21px; fill: #FFFFFF; }
-    .art-label { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 19px; fill: #202124; }
-    .body-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 400; font-size: 17px; fill: #363B43; }
-    .mono-txt { font-family: "Consolas", "Cascadia Mono", "Courier New", monospace; font-weight: 600; font-size: 16px; fill: #202124; }
-    .edge-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 15px; fill: #363B43; }
-    .cap-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 16px; fill: #202124; }
-    .pill-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 21px; fill: #202124; }
-    .note-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 400; font-size: 14px; fill: #858B91; }
+    .title { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; font-weight: 700; font-size: 42px; fill: #202124; }
+    .card-title { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; font-weight: 700; font-size: 25px; fill: #202124; }
+    .card-title-sm { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; font-weight: 700; font-size: 20.5px; fill: #202124; }
+    .step-num { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 19px; fill: #FFFFFF; }
+    .step-num-sm { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 17px; fill: #FFFFFF; }
+    .art-label { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 18.5px; fill: #202124; }
+    .art-label-sm { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 16.5px; fill: #202124; }
+    .body-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 500; font-size: 18px; fill: #202124; }
+    .body-txt-sm { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 500; font-size: 16px; fill: #202124; }
+    .mono-txt { font-family: "Consolas", "Cascadia Mono", "Courier New", monospace; font-weight: 600; font-size: 15.5px; fill: #202124; }
+    .mono-txt-sm { font-family: "Consolas", "Cascadia Mono", "Courier New", monospace; font-weight: 600; font-size: 14px; fill: #202124; }
+    .edge-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 13.5px; fill: #202124; }
+    .edge-lbl-sm { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 11px; fill: #202124; }
+    .cap-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 15.5px; fill: #202124; }
+    .pill-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 19px; fill: #202124; }
+    .note-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 500; font-size: 14px; fill: #5F6670; }
   </style>
-  <marker id="arrow-mint" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
+  <marker id="arrow-mint" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
     <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#36C583"/>
   </marker>
-</defs>` + "\n")
+`)
+	// Emit strict per-card interior clip paths so no text can ever visually spill outside a card frame.
+	for i, c := range cards {
+		if rc, ok := rects[c.id]; ok {
+			fmt.Fprintf(&b, `  <clipPath id="card-clip-%d"><rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="22"/></clipPath>`+"\n",
+				i, rc.x+2, rc.y+2, rc.w-4, rc.h-4)
+		}
+	}
+	b.WriteString("</defs>\n")
 
 	// 1. Clean white/off-white canvas
 	fmt.Fprintf(&b, `<rect x="0" y="0" width="1920" height="1080" fill="%s"/>`+"\n", flowColorCanvas)
 
 	// 2. Title header with red vertical accent bar
-	fmt.Fprintf(&b, `<rect x="56" y="42" width="10" height="48" rx="3" fill="%s"/>`+"\n", flowColorAccent)
-	fmt.Fprintf(&b, `<text x="82" y="81" class="title">%s</text>`+"\n", xmlEsc(truncLabel(title, 64)))
-
-	// 3. Legend if any inferred dashed edge exists
 	hasInferred := false
 	for _, e := range edges {
 		if strings.EqualFold(strings.TrimSpace(e.Status), "inferred") {
@@ -299,64 +581,135 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			break
 		}
 	}
+	titleMaxW := 1770.0
 	if hasInferred {
-		b.WriteString(`<g transform="translate(1580, 56)">`)
+		titleMaxW = 1480.0
+	}
+	fmt.Fprintf(&b, `<rect x="56" y="38" width="10" height="44" rx="3" fill="%s"/>`+"\n", flowColorAccent)
+	fmt.Fprintf(&b, `<text x="80" y="75" class="title">%s</text>`+"\n", xmlEsc(truncToWidth(title, titleMaxW, 42, true, false)))
+
+	// 3. Legend if any inferred dashed edge exists
+	if hasInferred {
+		b.WriteString(`<g transform="translate(1590, 50)">`)
 		fmt.Fprintf(&b, `<line x1="0" y1="10" x2="42" y2="10" stroke="%s" stroke-width="3" stroke-dasharray="7 5" marker-end="url(#arrow-mint)"/>`, flowColorArrow)
 		b.WriteString(`<text x="54" y="15" class="note-txt">Inferred / Conditional Link</text></g>` + "\n")
 	}
 
-	// 4. Draw cards
-	for _, c := range cards {
+	// 4. Draw cards (use one unified typographic density across the diagram for visual consistency)
+	minCardW := canvasW
+	for _, rc := range rects {
+		if rc.w < minCardW {
+			minCardW = rc.w
+		}
+	}
+	diagramCompact := minCardW < 460 || cardH < 195
+
+	allCardRects := make([]svgRect, 0, len(cards))
+	for i, c := range cards {
 		rc, ok := rects[c.id]
 		if !ok {
 			continue
 		}
+		allCardRects = append(allCardRects, rc)
 		strokeDash := ""
 		if strings.EqualFold(strings.TrimSpace(c.status), "inferred") {
 			strokeDash = ` stroke-dasharray="9 6"`
 		}
-		fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="24" fill="%s" stroke="%s" stroke-width="2.6"%s/>`+"\n",
+		fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="22" fill="%s" stroke="%s" stroke-width="2.6"%s/>`+"\n",
 			rc.x, rc.y, rc.w, rc.h, flowColorCard, flowColorFrame, strokeDash)
 
-		// Header: optional black circle step marker + bold title
-		titleX := rc.x + 28
-		headerY := rc.y + 42
-		if c.step > 0 {
-			cx := rc.x + 38
-			cy := rc.y + 34
-			fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="20" fill="%s"/>`+"\n", cx, cy, flowColorText)
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="step-num">%d</text>`+"\n", cx, cy+7, c.step)
-			titleX = rc.x + 70
+		fmt.Fprintf(&b, `<g clip-path="url(#card-clip-%d)">`+"\n", i)
+
+		compact := diagramCompact
+		titleClass := "card-title"
+		titleFS := 25.0
+		titleLineH := 28.0
+		stepR := 19.0
+		stepClass := "step-num"
+		if compact {
+			titleClass = "card-title-sm"
+			titleFS = 20.5
+			titleLineH = 24.0
+			stepR = 16.0
+			stepClass = "step-num-sm"
 		}
-		fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="card-title">%s</text>`+"\n", titleX, headerY, xmlEsc(truncLabel(c.title, 34)))
+
+		// Header: optional black circle step marker + bold wrapped title (strictly within rc.w)
+		padLeft := 22.0
+		padRight := 16.0
+		titleX := rc.x + padLeft
+		headerTop := rc.y + 16.0
+		if c.step > 0 {
+			cx := rc.x + padLeft + stepR
+			cy := headerTop + stepR
+			fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="%.1f" fill="%s"/>`+"\n", cx, cy, stepR, flowColorText)
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="%s">%d</text>`+"\n", cx, cy+stepR*0.36, stepClass, c.step)
+			titleX = cx + stepR + 12.0
+		}
+		titleMaxW := rc.x + rc.w - padRight - titleX
+		maxTitleLines := 2
+		if rc.h < 175 {
+			maxTitleLines = 1
+		}
+		titleLines := wrapTextToLines(c.title, titleMaxW, titleFS, true, false, maxTitleLines)
+		titleBaseY := headerTop + stepR + titleFS*0.34
+		if len(titleLines) == 2 {
+			titleBaseY = headerTop + titleFS*0.92
+		}
+		for li, tl := range titleLines {
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
+				titleX, titleBaseY+float64(li)*titleLineH, titleClass, xmlEsc(tl))
+		}
+		headerBottom := math.Max(headerTop+2*stepR, titleBaseY+float64(max(len(titleLines)-1, 0))*titleLineH+6)
 
 		if c.isCapCard {
-			renderCapabilitiesStrip(&b, rc, c.capabilities)
+			renderCapabilitiesStrip(&b, rc, headerBottom+10, c.capabilities)
+			b.WriteString("</g>\n")
 			continue
 		}
 
-		// Card body: Left crisp vector icon + Right compact structured rows
-		bodyTop := rc.y + 64
-		bodyH := rc.h - 78
-		iconX := rc.x + 36
-		iconY := bodyTop + (bodyH-74)/2
+		// Card body: Left crisp vector icon + Right structured rows strictly inside rc.w & rc.h
+		bodyTop := headerBottom + 10
+		bodyBottom := rc.y + rc.h - 14
+		bodyH := math.Max(bodyBottom-bodyTop, 40)
+
+		iconScale := 0.94
+		iconX := rc.x + 26
+		contentX := rc.x + 116
+		if compact {
+			iconScale = 0.66
+			iconX = rc.x + 18
+			contentX = rc.x + 78
+		}
+		iconDrawH := 74.0 * iconScale
+		iconY := bodyTop + (bodyH-iconDrawH)/2
 		if iconY < bodyTop {
 			iconY = bodyTop
 		}
-		renderStageIcon(&b, c.icon, iconX, iconY)
+		renderStageIconScaled(&b, c.icon, iconX, iconY, iconScale)
 
-		contentX := rc.x + 136
-		contentMaxW := rc.w - 160
-		maxChars := max(int(contentMaxW/10.5), 20)
-
-		// Action / Technique pill + artifact chips + up to 3 detail rows with tiny red checkmarks
-		curY := bodyTop + 22
-		if len(c.artifacts) > 0 {
-			artLine := strings.Join(c.artifacts, "  ·  ")
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="art-label">%s</text>`+"\n", contentX, curY, xmlEsc(truncLabel(artLine, maxChars)))
-			curY += 28
+		contentMaxW := rc.x + rc.w - 16 - contentX
+		if contentMaxW < 100 {
+			contentMaxW = 100
 		}
-		if strings.TrimSpace(c.action) != "" || strings.TrimSpace(c.technique) != "" {
+
+		artClass, artFS, artStepY := "art-label", 18.5, 26.0
+		monoClass, monoFS, pillH, pillStepY := "mono-txt", 15.5, 28.0, 34.0
+		bodyClass, bodyFS, bodyStepY := "body-txt", 18.0, 26.0
+		if compact {
+			artClass, artFS, artStepY = "art-label-sm", 16.5, 23.0
+			monoClass, monoFS, pillH, pillStepY = "mono-txt-sm", 14.0, 24.0, 29.0
+			bodyClass, bodyFS, bodyStepY = "body-txt-sm", 16.0, 22.5
+		}
+
+		curY := bodyTop + artFS
+		if len(c.artifacts) > 0 && curY <= bodyBottom {
+			artLine := strings.Join(c.artifacts, "  ·  ")
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
+				contentX, curY, artClass, xmlEsc(truncToWidth(artLine, contentMaxW, artFS, true, false)))
+			curY += artStepY
+		}
+		if (strings.TrimSpace(c.action) != "" || strings.TrimSpace(c.technique) != "") && curY <= bodyBottom {
 			line := strings.TrimSpace(c.action)
 			if strings.TrimSpace(c.technique) != "" {
 				if line != "" {
@@ -365,32 +718,125 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 					line = strings.TrimSpace(c.technique)
 				}
 			}
-			// Pale mint micro-tag for technique/action
-			tagText := truncLabel(line, maxChars)
-			tagW := min(float64(len([]rune(tagText)))*9.6+22, contentMaxW)
-			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="28" rx="8" fill="%s"/>`+"\n", contentX-6, curY-20, tagW, flowColorPale)
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="mono-txt">%s</text>`+"\n", contentX+4, curY, xmlEsc(tagText))
-			curY += 32
+			tagText := truncToWidth(line, contentMaxW-16, monoFS, true, true)
+			tagW := math.Min(estimateTextWidth(tagText, monoFS, true, true)+18, contentMaxW)
+			rectY := curY - pillH*0.72
+			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="7" fill="%s"/>`+"\n",
+				contentX-4, rectY, tagW, pillH, flowColorPale)
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
+				contentX+5, curY, monoClass, xmlEsc(tagText))
+			curY += pillStepY
 		}
 		maxDetails := 3
-		if cardH < 180 {
+		if rc.h < 185 {
 			maxDetails = 2
 		}
-		for i, det := range c.details {
-			if i >= maxDetails || curY > rc.y+rc.h-14 {
+		for di, det := range c.details {
+			if di >= maxDetails || curY > bodyBottom {
 				break
 			}
 			// Tiny red checkmark accent for completed steps
 			fmt.Fprintf(&b, `<path d="M %.1f %.1f l 4 4 l 8 -9" fill="none" stroke="%s" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`+"\n",
-				contentX, curY-6, flowColorAccent)
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="body-txt">%s</text>`+"\n",
-				contentX+20, curY, xmlEsc(truncLabel(det, maxChars-2)))
-			curY += 24
+				contentX, curY-5.5, flowColorAccent)
+			detText := truncToWidth(det, contentMaxW-20, bodyFS, false, false)
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
+				contentX+19, curY, bodyClass, xmlEsc(detText))
+			curY += bodyStepY
 		}
+
+		b.WriteString("</g>\n")
 	}
 
-	// 5. Draw directional mint arrows between stages
-	for _, e := range edges {
+	// 5. Draw directional mint arrows between stages with obstacle-aware routing and collision-free labels.
+	type edgeLabelSpec struct {
+		lines      []string
+		fontSize   float64
+		className  string
+		x, y       float64
+		minX, maxX float64
+		pillW      float64
+		pillH      float64
+		strictGap  bool
+	}
+	var pendingLabels []edgeLabelSpec
+
+	// Group downward inter-row edges by channel and by source card to spread anchors & lane heights cleanly.
+	interRowChannelEdges := map[int][]int{}
+	downFromSrc := map[string][]int{}
+	downToDst := map[string][]int{}
+	sameRowBypassByRow := map[int][]int{}
+	for idx, e := range edges {
+		rFrom, ok1 := rowOf[e.From]
+		rTo, ok2 := rowOf[e.To]
+		if !ok1 || !ok2 {
+			continue
+		}
+		cFrom, cTo := colOf[e.From], colOf[e.To]
+		if rFrom == rTo {
+			dc := cTo - cFrom
+			if dc < 0 {
+				dc = -dc
+			}
+			if dc > 1 {
+				sameRowBypassByRow[rFrom] = append(sameRowBypassByRow[rFrom], idx)
+			}
+		} else if rTo > rFrom {
+			interRowChannelEdges[rFrom] = append(interRowChannelEdges[rFrom], idx)
+			downFromSrc[e.From] = append(downFromSrc[e.From], idx)
+			downToDst[e.To] = append(downToDst[e.To], idx)
+		}
+	}
+	// Sort fan-out edges per source left-to-right by destination X so lines never needlessly cross.
+	for k, list := range downFromSrc {
+		sort.SliceStable(list, func(a, b int) bool {
+			da := rects[edges[list[a]].To]
+			db := rects[edges[list[b]].To]
+			return (da.x + da.w/2) < (db.x + db.w/2)
+		})
+		downFromSrc[k] = list
+	}
+	for k, list := range downToDst {
+		sort.SliceStable(list, func(a, b int) bool {
+			sa := rects[edges[list[a]].From]
+			sb := rects[edges[list[b]].From]
+			return (sa.x + sa.w/2) < (sb.x + sb.w/2)
+		})
+		downToDst[k] = list
+	}
+
+	indexIn := func(list []int, target int) int {
+		for i, v := range list {
+			if v == target {
+				return i
+			}
+		}
+		return 0
+	}
+	anchorOffset := func(idx, total int, span float64) float64 {
+		if total <= 1 {
+			return 0
+		}
+		frac := float64(idx)/float64(total-1) - 0.5
+		return frac * span
+	}
+
+	// Helper to check if a vertical line at x between yTop..yBot pierces any card.
+	verticalPiercesAnyCard := func(x, yTop, yBot float64, ignoreA, ignoreB string) bool {
+		if yTop > yBot {
+			yTop, yBot = yBot, yTop
+		}
+		for cid, rc := range rects {
+			if cid == ignoreA || cid == ignoreB {
+				continue
+			}
+			if x > rc.x-6 && x < rc.x+rc.w+6 && yBot > rc.y+4 && yTop < rc.y+rc.h-4 {
+				return true
+			}
+		}
+		return false
+	}
+
+	for idx, e := range edges {
 		src, ok1 := rects[e.From]
 		dst, ok2 := rects[e.To]
 		if !ok1 || !ok2 {
@@ -402,73 +848,276 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		}
 		rFrom, rTo := rowOf[e.From], rowOf[e.To]
 		cFrom, cTo := colOf[e.From], colOf[e.To]
+		lbl := strings.TrimSpace(e.Label)
 
-		var pathD string
-		var lblX, lblY float64
-		if rFrom == rTo && cTo > cFrom {
-			// Same row left -> right
-			x1 := src.x + src.w + 2
-			y1 := src.y + src.h/2
-			x2 := dst.x - 4
-			y2 := dst.y + dst.h/2
-			pathD = fmt.Sprintf("M %.1f %.1f L %.1f %.1f", x1, y1, x2, y2)
-			lblX, lblY = (x1+x2)/2, y1-10
-		} else if rFrom == rTo && cTo < cFrom {
-			// Same row right -> left
-			x1 := src.x - 2
-			y1 := src.y + src.h/2
-			x2 := dst.x + dst.w + 4
-			y2 := dst.y + dst.h/2
-			pathD = fmt.Sprintf("M %.1f %.1f L %.1f %.1f", x1, y1, x2, y2)
-			lblX, lblY = (x1+x2)/2, y1-10
-		} else if rTo > rFrom {
-			// Orthogonal elbow from bottom of src to top of dst
-			x1 := src.x + src.w/2
-			y1 := src.y + src.h + 2
-			x2 := dst.x + dst.w/2
-			y2 := dst.y - 4
-			midY := y1 + (y2-y1)/2
-			if rTo-rFrom > 1 {
-				// Route cleanly via nearest gap below src
-				midY = src.y + src.h + gapY/2
+		var pts [][2]float64
+		var lblSpec *edgeLabelSpec
+
+		if rFrom == rTo && (cTo == cFrom+1 || cFrom == cTo+1) {
+			// Adjacent same-row card-to-card horizontal arrow.
+			var x1, x2 float64
+			if cTo > cFrom {
+				x1 = src.x + src.w + 2
+				x2 = dst.x - 4
+			} else {
+				x1 = src.x - 2
+				x2 = dst.x + dst.w + 4
 			}
-			pathD = fmt.Sprintf("M %.1f %.1f L %.1f %.1f L %.1f %.1f L %.1f %.1f", x1, y1, x1, midY, x2, midY, x2, y2)
-			lblX, lblY = (x1+x2)/2, midY-8
+			y := src.y + src.h/2
+			pts = [][2]float64{{x1, y}, {x2, y}}
+
+			if lbl != "" {
+				gapSpan := math.Abs(x2 - x1)
+				availW := math.Max(gapSpan-6, 40)
+				fs, cls := 13.5, "edge-lbl"
+				var lines []string
+				if estimateTextWidth(lbl, fs, true, false)+10 <= availW {
+					lines = []string{lbl}
+				} else {
+					fs, cls = 11.0, "edge-lbl-sm"
+					lines = wrapTextToLines(lbl, availW-6, fs, true, false, 2)
+				}
+				maxLW := 0.0
+				for _, ln := range lines {
+					if lw := estimateTextWidth(ln, fs, true, false); lw > maxLW {
+						maxLW = lw
+					}
+				}
+				pillW := math.Min(maxLW+10, availW)
+				pillH := float64(len(lines))*(fs+3) + 6
+				midX := (x1 + x2) / 2
+				lblSpec = &edgeLabelSpec{
+					lines:     lines,
+					fontSize:  fs,
+					className: cls,
+					x:         midX,
+					y:         y - pillH/2 - 7,
+					minX:      math.Min(x1, x2) + pillW/2 + 2,
+					maxX:      math.Max(x1, x2) - pillW/2 - 2,
+					pillW:     pillW,
+					pillH:     pillH,
+					strictGap: true,
+				}
+			}
+		} else if rFrom == rTo && math.Abs(float64(cTo-cFrom)) > 1 {
+			// Non-adjacent same-row bypass edge: route cleanly AROUND intermediate cards via U-channel.
+			bList := sameRowBypassByRow[rFrom]
+			bIdx := indexIn(bList, idx)
+			routeBelow := rFrom == numRows-1 || rFrom > 0
+			x1 := src.x + src.w/2
+			x2 := dst.x + dst.w/2
+			if cTo > cFrom {
+				x1 = src.x + src.w*0.68
+				x2 = dst.x + dst.w*0.32
+			} else {
+				x1 = src.x + src.w*0.32
+				x2 = dst.x + dst.w*0.68
+			}
+			var y1, y2, busY float64
+			if routeBelow {
+				y1 = src.y + src.h + 2
+				y2 = dst.y + dst.h + 4
+				busY = src.y + src.h + 24 + float64(bIdx)*22
+			} else {
+				y1 = src.y - 2
+				y2 = dst.y - 4
+				busY = src.y - 24 - float64(bIdx)*22
+			}
+			pts = [][2]float64{{x1, y1}, {x1, busY}, {x2, busY}, {x2, y2}}
+			if lbl != "" {
+				span := math.Max(math.Abs(x2-x1)-32, 140)
+				fs, cls := 13.5, "edge-lbl"
+				txt := truncToWidth(lbl, span-14, fs, true, false)
+				pillW := estimateTextWidth(txt, fs, true, false) + 16
+				pillH := fs + 10
+				lblSpec = &edgeLabelSpec{
+					lines:     []string{txt},
+					fontSize:  fs,
+					className: cls,
+					x:         (x1 + x2) / 2,
+					y:         busY,
+					minX:      math.Min(x1, x2) + pillW/2 + 12,
+					maxX:      math.Max(x1, x2) - pillW/2 - 12,
+					pillW:     pillW,
+					pillH:     pillH,
+				}
+			}
+		} else if rTo > rFrom {
+			// Downward inter-row edge.
+			srcList := downFromSrc[e.From]
+			dstList := downToDst[e.To]
+			x1 := src.x + src.w/2 + anchorOffset(indexIn(srcList, idx), len(srcList), math.Min(src.w*0.36, 120))
+			x2 := dst.x + dst.w/2 + anchorOffset(indexIn(dstList, idx), len(dstList), math.Min(dst.w*0.36, 120))
+			y1 := src.y + src.h + 2
+			y2 := dst.y - 4
+
+			chList := interRowChannelEdges[rFrom]
+			chPos := indexIn(chList, idx)
+			chLaneShift := 0.0
+			if len(chList) > 1 {
+				chLaneShift = (float64(chPos)/float64(len(chList)-1) - 0.5) * math.Min(gapY*0.38, 22)
+			}
+			midY := src.y + src.h + gapY/2 + chLaneShift
+
+			if rTo-rFrom > 1 && verticalPiercesAnyCard(x2, midY, y2, e.From, e.To) {
+				// Multi-row jump avoiding intermediate row cards via nearest outer vertical margin.
+				sideX := marginX * 0.48
+				if (x1+x2)/2 > canvasW/2 {
+					sideX = canvasW - marginX*0.48
+				}
+				dstGapY := dst.y - gapY/2
+				pts = [][2]float64{{x1, y1}, {x1, midY}, {sideX, midY}, {sideX, dstGapY}, {x2, dstGapY}, {x2, y2}}
+			} else {
+				pts = [][2]float64{{x1, y1}, {x1, midY}, {x2, midY}, {x2, y2}}
+			}
+
+			if lbl != "" {
+				segMinX, segMaxX := math.Min(x1, x2), math.Max(x1, x2)
+				segSpan := segMaxX - segMinX
+				fs, cls := 13.5, "edge-lbl"
+				maxLblW := math.Max(math.Min(segSpan-24, 340), 180)
+				txt := truncToWidth(lbl, maxLblW-14, fs, true, false)
+				pillW := estimateTextWidth(txt, fs, true, false) + 16
+				pillH := fs + 10
+				prefX := (x1 + x2) / 2
+				// Bias slightly toward destination when multiple edges share the same source.
+				if len(srcList) > 1 {
+					prefX = x1*0.35 + x2*0.65
+				}
+				loX := math.Max(marginX+pillW/2, segMinX+pillW/2+8)
+				hiX := math.Min(canvasW-marginX-pillW/2, segMaxX-pillW/2-8)
+				if loX > hiX {
+					loX, hiX = prefX, prefX
+				}
+				lblSpec = &edgeLabelSpec{
+					lines:     []string{txt},
+					fontSize:  fs,
+					className: cls,
+					x:         math.Max(loX, math.Min(hiX, prefX)),
+					y:         midY,
+					minX:      loX,
+					maxX:      hiX,
+					pillW:     pillW,
+					pillH:     pillH,
+				}
+			}
 		} else {
-			// Upward/backtrack edge along right margin
+			// Upward / backtrack edge routed via clean outer margin corridor so it never pierces cards.
 			x1 := src.x + src.w/2
 			y1 := src.y - 2
 			x2 := dst.x + dst.w/2
 			y2 := dst.y + dst.h + 4
-			midY := (y1 + y2) / 2
-			pathD = fmt.Sprintf("M %.1f %.1f L %.1f %.1f L %.1f %.1f L %.1f %.1f", x1, y1, x1, midY, x2, midY, x2, y2)
-			lblX, lblY = (x1+x2)/2, midY-8
+			if rFrom-rTo == 1 && !verticalPiercesAnyCard(x2, y1-gapY/2, y2, e.From, e.To) {
+				midY := (y1 + y2) / 2
+				pts = [][2]float64{{x1, y1}, {x1, midY}, {x2, midY}, {x2, y2}}
+			} else {
+				sideX := canvasW - marginX*0.48
+				if (x1+x2)/2 < canvasW/2 {
+					sideX = marginX * 0.48
+				}
+				srcGapY := src.y - gapY/2
+				dstGapY := dst.y + dst.h + gapY/2
+				pts = [][2]float64{{x1, y1}, {x1, srcGapY}, {sideX, srcGapY}, {sideX, dstGapY}, {x2, dstGapY}, {x2, y2}}
+			}
+			if lbl != "" {
+				fs, cls := 13.5, "edge-lbl"
+				txt := truncToWidth(lbl, 220, fs, true, false)
+				pillW := estimateTextWidth(txt, fs, true, false) + 16
+				pillH := fs + 10
+				midY := pts[1][1]
+				lblSpec = &edgeLabelSpec{
+					lines:     []string{txt},
+					fontSize:  fs,
+					className: cls,
+					x:         (x1 + x2) / 2,
+					y:         midY,
+					minX:      marginX + pillW/2,
+					maxX:      canvasW - marginX - pillW/2,
+					pillW:     pillW,
+					pillH:     pillH,
+				}
+			}
 		}
-		fmt.Fprintf(&b, `<path d="%s" fill="none" stroke="%s" stroke-width="3.2" stroke-linejoin="round" marker-end="url(#arrow-mint)"%s/>`+"\n",
+
+		pathD := buildRoundedPolylinePath(pts, 10)
+		fmt.Fprintf(&b, `<path d="%s" fill="none" stroke="%s" stroke-width="3.0" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-mint)"%s/>`+"\n",
 			pathD, flowColorArrow, dash)
-		if lbl := strings.TrimSpace(e.Label); lbl != "" {
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="edge-lbl">%s</text>`+"\n",
-				lblX, lblY, xmlEsc(truncLabel(lbl, 26)))
+		if lblSpec != nil {
+			pendingLabels = append(pendingLabels, *lblSpec)
+		}
+	}
+
+	// Render all edge labels on top of paths with crisp opaque pills and anti-collision placement.
+	placedLabels := make([]svgRect, 0, len(pendingLabels))
+	for _, sp := range pendingLabels {
+		bestX, bestY := sp.x, sp.y
+		rectFor := func(cx, cy float64) svgRect {
+			return svgRect{x: cx - sp.pillW/2, y: cy - sp.pillH/2, w: sp.pillW, h: sp.pillH}
+		}
+		collides := func(r svgRect) bool {
+			for _, p := range placedLabels {
+				if r.overlaps(p, 4) {
+					return true
+				}
+			}
+			if !sp.strictGap {
+				for _, cr := range allCardRects {
+					if r.overlaps(cr, 2) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if collides(rectFor(bestX, bestY)) && !sp.strictGap {
+			// Probe shifted X along segment and slight Y offsets to avoid collisions.
+			found := false
+			for _, dy := range []float64{0, -14, 14, -22, 22} {
+				for _, dx := range []float64{0, -60, 60, -120, 120, -180, 180} {
+					cx := math.Max(sp.minX, math.Min(sp.maxX, sp.x+dx))
+					cy := sp.y + dy
+					if !collides(rectFor(cx, cy)) {
+						bestX, bestY = cx, cy
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+		}
+		rc := rectFor(bestX, bestY)
+		placedLabels = append(placedLabels, rc)
+
+		fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="7" fill="%s" stroke="#D5EAE0" stroke-width="1.2"/>`+"\n",
+			rc.x, rc.y, rc.w, rc.h, flowColorCanvas)
+		lineStep := sp.fontSize + 3
+		firstY := rc.y + (rc.h-float64(len(sp.lines))*lineStep)/2 + sp.fontSize*0.85
+		for li, ln := range sp.lines {
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="%s">%s</text>`+"\n",
+				bestX, firstY+float64(li)*lineStep, sp.className, xmlEsc(ln))
 		}
 	}
 
 	// 6. Optional bottom summary pill & source note
 	if sb := strings.TrimSpace(fg.SummaryBar); sb != "" {
-		pillText := truncLabel(sb, 96)
-		pillW := min(float64(len([]rune(pillText)))*12.2+76, 1520)
+		pillText := truncToWidth(sb, 1480, 19, true, false)
+		pillW := math.Min(estimateTextWidth(pillText, 19, true, false)+68, 1560)
 		pillX := (canvasW - pillW) / 2
-		fmt.Fprintf(&b, `<rect x="%.1f" y="1002" width="%.1f" height="46" rx="23" fill="%s"/>`+"\n", pillX, pillW, flowColorPale)
+		fmt.Fprintf(&b, `<rect x="%.1f" y="1004" width="%.1f" height="44" rx="22" fill="%s"/>`+"\n", pillX, pillW, flowColorPale)
 		fmt.Fprintf(&b, `<text x="960" y="1032" text-anchor="middle" class="pill-txt">%s</text>`+"\n", xmlEsc(pillText))
 	}
 	if sn := strings.TrimSpace(fg.SourceNote); sn != "" {
-		fmt.Fprintf(&b, `<text x="1848" y="1068" text-anchor="end" class="note-txt">%s</text>`+"\n", xmlEsc(truncLabel(sn, 110)))
+		fmt.Fprintf(&b, `<text x="1848" y="1069" text-anchor="end" class="note-txt">%s</text>`+"\n",
+			xmlEsc(truncToWidth(sn, 1760, 14, false, false)))
 	}
 
 	b.WriteString("</svg>\n")
 	return b.String()
 }
 
-func renderCapabilitiesStrip(b *strings.Builder, rc svgRect, caps []FlowCapability) {
+func renderCapabilitiesStrip(b *strings.Builder, rc svgRect, bodyTop float64, caps []FlowCapability) {
 	if len(caps) == 0 {
 		return
 	}
@@ -476,40 +1125,47 @@ func renderCapabilitiesStrip(b *strings.Builder, rc svgRect, caps []FlowCapabili
 	if len(show) > 6 {
 		show = show[:6]
 	}
-	padX := 18.0
+	padX := 16.0
 	innerW := rc.w - 2*padX
 	slotW := innerW / float64(len(show))
-	iconY := rc.y + 72
-	lblY := rc.y + 150
-	if lblY > rc.y+rc.h-18 {
-		iconY = rc.y + 56
-		lblY = rc.y + rc.h - 20
+	availH := rc.y + rc.h - 14 - bodyTop
+	iconY := bodyTop + math.Max((availH-86)/2, 4)
+	lblY := iconY + 66
+	if lblY > rc.y+rc.h-24 {
+		iconY = bodyTop + 2
+		lblY = rc.y + rc.h - 26
 	}
-	fontSize := 14.0
-	maxChars := 16
-	if len(show) == 5 {
-		fontSize = 12.5
-		maxChars = max(10, int(slotW/7.4))
-	} else if len(show) >= 6 {
-		fontSize = 11.5
-		maxChars = max(9, int(slotW/6.8))
+	fontSize := 15.0
+	if len(show) >= 5 {
+		fontSize = 14.0
 	}
 	for i, capItem := range show {
 		cx := rc.x + padX + float64(i)*slotW + slotW/2
 		if i > 0 {
 			sepX := rc.x + padX + float64(i)*slotW
 			fmt.Fprintf(b, `<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="#E2E6E9" stroke-width="1.5"/>`+"\n",
-				sepX, iconY+4, sepX, lblY+4)
+				sepX, iconY+4, sepX, rc.y+rc.h-18)
 		}
 		renderCapabilityIcon(b, capItem.Icon, cx-24, iconY)
-		fmt.Fprintf(b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="cap-lbl" style="font-size:%.1fpx">%s</text>`+"\n",
-			cx, lblY, fontSize, xmlEsc(truncLabel(capItem.Label, maxChars)))
+		lines := wrapTextToLines(capItem.Label, slotW-10, fontSize, true, false, 2)
+		for li, ln := range lines {
+			fmt.Fprintf(b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="cap-lbl" style="font-size:%.1fpx">%s</text>`+"\n",
+				cx, lblY+float64(li)*(fontSize+2.5), fontSize, xmlEsc(ln))
+		}
 	}
 }
 
 // renderStageIcon draws crisp flat monochrome line pictograms (74x74) with tiny red/blue/mint accents.
 func renderStageIcon(b *strings.Builder, kind string, x, y float64) {
-	fmt.Fprintf(b, `<g transform="translate(%.1f,%.1f)">`, x, y)
+	renderStageIconScaled(b, kind, x, y, 1.0)
+}
+
+func renderStageIconScaled(b *strings.Builder, kind string, x, y, scale float64) {
+	if math.Abs(scale-1.0) < 0.01 {
+		fmt.Fprintf(b, `<g transform="translate(%.1f,%.1f)">`, x, y)
+	} else {
+		fmt.Fprintf(b, `<g transform="translate(%.1f,%.1f) scale(%.2f)">`, x, y, scale)
+	}
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "js", "script":
 		b.WriteString(`<path d="M12 4 H46 L62 20 V68 H12 Z" fill="#FFFFFF" stroke="#202124" stroke-width="2.6" stroke-linejoin="round"/>`)

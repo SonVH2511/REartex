@@ -23,9 +23,26 @@ var crtLibRE = regexp.MustCompile(`(?i)^(?:msvcrt|msvcp\d*|msvcr\d*|ucrtbase|vcr
 var stdcallSuffixRE = regexp.MustCompile(`@\d+$`)
 var impPrefixRE = regexp.MustCompile(`^(?:j_)?(?:__imp_|_imp_|imp_)+`)
 
-// MaxPoCCaptureLines bounds a single contiguous PoC code capture to keep evidence crisp
-// and readable inside Word/PDF reports while fitting typical manifests (e.g. AndroidManifest.xml).
-const MaxPoCCaptureLines = 150
+// MaxPoCCaptureLines bounds a single contiguous PoC code capture to prevent sprawling
+// multi-method dumps that overflow Word pages, while still accommodating a single focused
+// function or manifest section when every line is needed to prove the claim.
+const MaxPoCCaptureLines = 90
+
+// EvaluatePoCLayout estimates how tall a captured PoC PNG will render at full Word report
+// width (6.4") and returns a non-blocking layout hint if the image is unusually tall.
+func EvaluatePoCLayout(widthPx, heightPx, lineCount int) (float64, string) {
+	if widthPx <= 0 || heightPx <= 0 {
+		return 0, ""
+	}
+	estWordH := 6.4 * (float64(heightPx) / float64(widthPx))
+	if estWordH > 5.4 || lineCount > 55 {
+		return estWordH, fmt.Sprintf(
+			"Tall PoC framing (%dx%d px, %d lines, ~%.1f\" tall at full Word width). Verify every captured line directly supports the claim — split unrelated or multiple methods into separate focused PoCs so Word layout stays balanced and code stays readable.",
+			widthPx, heightPx, lineCount, estWordH,
+		)
+	}
+	return estWordH, ""
+}
 
 // ErrPoCRendererUnavailable signals that no headless Playwright/Chromium runtime is available
 // on this host so interactive UI clients may fall back to the same-palette local canvas renderer.

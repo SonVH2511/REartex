@@ -314,6 +314,12 @@ export function REPoCCaptureDialog({
   }, [showHeader, symbolName, artifactName]);
 
   const hasLines = allLines.length > 0 && clampedEnd >= clampedStart;
+  const selectedLineCount = hasLines ? clampedEnd - clampedStart + 1 : 0;
+  // Estimate rendered Word height at full 6.4" printable width (matches REPoCFrame lineHeight @ 1160px).
+  const estLineHeightPx = selectedLineCount >= 80 ? 16.5 : selectedLineCount >= 56 ? 17.5 : 18.5;
+  const estFrameHeightPx = (showHeader ? 28 : 0) + (includeStickyScope && clampedStart > 1 ? 26 : 0) + 14 + selectedLineCount * estLineHeightPx;
+  const estWordHeightIn = Math.round(((6.4 * estFrameHeightPx) / 1160) * 10) / 10;
+  const isTallForWord = estWordHeightIn > 5.4;
 
   async function savePoC() {
     if (!hasLines) {
@@ -404,7 +410,7 @@ export function REPoCCaptureDialog({
             <CameraIcon className="size-4" /> {t("Capture PoC Evidence Screenshot")}
           </DialogTitle>
           <DialogDescription>
-            {t("Crop a contiguous verified code slice (max 150 lines) rendered with the exact same palette as Functions & Annotations.")}
+            {t("Crop the exact contiguous lines proving the claim (up to 90 lines) rendered with the exact same palette as Functions & Annotations.")}
           </DialogDescription>
         </DialogHeader>
 
@@ -521,7 +527,18 @@ export function REPoCCaptureDialog({
             </div>
           </div>
 
-          <div className="max-h-[44vh] overflow-auto rounded-md border bg-muted/20 p-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span>
+                {selectedLineCount} {t("lines selected")} · ~{estWordHeightIn.toFixed(1)}&quot; {t("tall in Word")}
+              </span>
+              {isTallForWord && (
+                <span className="font-medium text-amber-600 dark:text-amber-400">
+                  {t("Tall aspect ratio — trim unrelated methods or split into 2 focused PoCs for cleaner Word pagination")}
+                </span>
+              )}
+            </div>
+
+            <div className="max-h-[44vh] overflow-auto rounded-md border bg-muted/20 p-2">
             {hasLines ? (
               <REPoCFrame
                 id="poc-dialog-preview"

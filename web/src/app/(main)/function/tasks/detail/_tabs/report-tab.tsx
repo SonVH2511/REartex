@@ -4,13 +4,17 @@ import * as React from "react";
 import {
   CheckIcon,
   ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
+  EyeIcon,
   FileArchiveIcon,
   FileTextIcon,
   GitBranchIcon,
   ImagePlusIcon,
   Loader2Icon,
+  Maximize2Icon,
   MoreHorizontalIcon,
   PlusIcon,
   SaveIcon,
@@ -18,6 +22,8 @@ import {
   SparklesIcon,
   TerminalIcon,
   Trash2Icon,
+  ZoomInIcon,
+  ZoomOutIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -25,6 +31,13 @@ import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -189,7 +202,12 @@ export function ReportTab({
 
   // Authenticated blob URLs for previewing flow & PoC images inside Markdown & Gallery
   const [pocUrls, setPocUrls] = React.useState<Record<string, string>>({});
+  const [pocDims, setPocDims] = React.useState<Record<string, { w: number; h: number }>>({});
   const [flowSvgBlobUrl, setFlowSvgBlobUrl] = React.useState<string>("");
+
+  // Full-size Lightbox state for inspecting PoCs and Flow diagram cleanly
+  const [lightbox, setLightbox] = React.useState<{ kind: "poc"; index: number } | { kind: "flow" } | null>(null);
+  const [lightboxZoom, setLightboxZoom] = React.useState<"fit" | "fit-w" | number>("fit-w");
 
   // Quick-add form states for IOC, C2 Command, External PoC Upload
   const [iocKind, setIocKind] = React.useState("c2");
@@ -297,6 +315,60 @@ export function ReportTab({
     setFlowSvgBlobUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [flowSvg]);
+
+  // Keyboard navigation (Left/Right arrows) inside PoC lightbox
+  React.useEffect(() => {
+    if (!lightbox || lightbox.kind !== "poc") return;
+    const total = dossier.pocs.length;
+    if (total <= 1) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setLightbox((prev) =>
+          prev && prev.kind === "poc" ? { kind: "poc", index: (prev.index - 1 + total) % total } : prev,
+        );
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setLightbox((prev) =>
+          prev && prev.kind === "poc" ? { kind: "poc", index: (prev.index + 1) % total } : prev,
+        );
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightbox, dossier.pocs.length]);
+
+  const openPoCLightbox = React.useCallback((index: number) => {
+    setLightboxZoom("fit-w");
+    setLightbox({ kind: "poc", index });
+  }, []);
+
+  const openFlowLightbox = React.useCallback(() => {
+    setLightboxZoom("fit");
+    setLightbox({ kind: "flow" });
+  }, []);
+
+  const activeLightboxPoC =
+    lightbox?.kind === "poc" && dossier.pocs[lightbox.index] ? dossier.pocs[lightbox.index] : null;
+  const activeLightboxPoCDims = activeLightboxPoC
+    ? pocDims[activeLightboxPoC.filename] ||
+      (activeLightboxPoC.width && activeLightboxPoC.height
+        ? { w: activeLightboxPoC.width, h: activeLightboxPoC.height }
+        : null)
+    : null;
+  const activeLightboxUrl =
+    lightbox?.kind === "flow"
+      ? flowSvgBlobUrl
+      : activeLightboxPoC
+        ? pocUrls[activeLightboxPoC.filename] || ""
+        : "";
+
+  const stepLightboxZoom = React.useCallback((delta: number) => {
+    setLightboxZoom((cur) => {
+      const base = typeof cur === "number" ? cur : 100;
+      return Math.max(50, Math.min(250, base + delta));
+    });
+  }, []);
 
   const previewClientMd = React.useMemo(() => {
     if (!clientMd) return "";
@@ -839,9 +911,16 @@ export function ReportTab({
             </div>
 
             {flowSvgBlobUrl && (
-              <div className="overflow-auto rounded-md border bg-[#F7F8F8] p-2">
-                <img src={flowSvgBlobUrl} alt="Infection Flow Diagram" className="mx-auto max-h-[48vh] w-auto rounded" />
-              </div>
+              <button
+                type="button"
+                onClick={openFlowLightbox}
+                className="group relative block w-full cursor-zoom-in overflow-auto rounded-md border bg-[#F7F8F8] p-2 text-left transition hover:border-foreground/30 focus:outline-none focus:ring-2 focus:ring-ring"
+              >
+                <img src={flowSvgBlobUrl} alt="Infection Flow Diagram" className="mx-auto max-h-[54vh] w-auto rounded" />
+                <span className="pointer-events-none absolute right-3 bottom-3 inline-flex items-center gap-1 rounded-md border bg-background/90 px-2 py-1 text-[11px] font-medium text-foreground shadow-sm opacity-0 transition group-hover:opacity-100">
+                  <Maximize2Icon className="size-3" /> {t("Click to inspect full size")}
+                </span>
+              </button>
             )}
 
             <div className="grid gap-1">
@@ -921,56 +1000,118 @@ export function ReportTab({
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {dossier.pocs.map((p) => (
-                  <div key={p.id} className="flex flex-col gap-2 rounded-md border p-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold">{p.title || p.filename}</div>
-                        <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                          <Badge variant="secondary" className="text-[10px]">
-                            {p.behavior_group || "other"}
-                          </Badge>
-                          <span>{p.source_tool}</span>
-                          {p.va ? <span className="font-mono">0x{p.va.toString(16)}</span> : null}
-                          {p.deobfuscated && <Badge variant="outline" className="text-[10px]">deobfuscated</Badge>}
+                {dossier.pocs.map((p, idx) => {
+                  const dims =
+                    pocDims[p.filename] ||
+                    (p.width && p.height ? { w: p.width, h: p.height } : null);
+                  const isTall = dims ? dims.h > dims.w * 0.55 : false;
+                  const estWordH = dims ? (6.4 * dims.h) / dims.w : 0;
+                  const isWordOversized = estWordH > 5.8;
+                  return (
+                    <div key={p.id} className="flex flex-col gap-2 rounded-md border p-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold" title={p.title || p.filename}>
+                            {p.title || p.filename}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                            <Badge variant="secondary" className="text-[10px]">
+                              {p.behavior_group || "other"}
+                            </Badge>
+                            <span>{p.source_tool}</span>
+                            {p.va ? <span className="font-mono">0x{p.va.toString(16)}</span> : null}
+                            {p.deobfuscated && <Badge variant="outline" className="text-[10px]">deobfuscated</Badge>}
+                            {dims && (
+                              <span className="font-mono text-[10px] text-muted-foreground">
+                                {dims.w}×{dims.h}
+                              </span>
+                            )}
+                            {isWordOversized && (
+                              <Badge
+                                variant="outline"
+                                className="border-amber-500/40 text-[10px] text-amber-700 dark:text-amber-300"
+                                title={t("Tall image (~{h}\" at full width); Word export scales height to fit cleanly.", {
+                                  h: estWordH.toFixed(1),
+                                })}
+                              >
+                                {t("Tall (~{h}\")", { h: estWordH.toFixed(1) })}
+                              </Badge>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {pocUrls[p.filename] && (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              title={t("View full size")}
+                              onClick={() => openPoCLightbox(idx)}
+                            >
+                              <EyeIcon className="size-3.5" />
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() => insertPoCIntoClientReport(p.filename, p.title, p.description)}
+                          >
+                            {t("Insert")}
+                          </Button>
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={() =>
+                              void api
+                                .reDeletePoC(taskId, p.id)
+                                .then(() => {
+                                  toast.success(t("PoC deleted"));
+                                  void loadDossier();
+                                })
+                                .catch((e) => toast.error((e as Error).message))
+                            }
+                          >
+                            <Trash2Icon className="size-3.5 text-destructive" />
+                          </Button>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-7 px-2 text-[11px]"
-                          onClick={() => insertPoCIntoClientReport(p.filename, p.title, p.description)}
+                      {p.description && <p className="text-xs text-muted-foreground">{p.description}</p>}
+                      {pocUrls[p.filename] && (
+                        <button
+                          type="button"
+                          onClick={() => openPoCLightbox(idx)}
+                          className="group relative block w-full cursor-zoom-in overflow-hidden rounded border bg-white text-left transition hover:border-foreground/30 focus:outline-none focus:ring-2 focus:ring-ring"
                         >
-                          {t("Insert")}
-                        </Button>
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          onClick={() =>
-                            void api
-                              .reDeletePoC(taskId, p.id)
-                              .then(() => {
-                                toast.success(t("PoC deleted"));
-                                void loadDossier();
-                              })
-                              .catch((e) => toast.error((e as Error).message))
-                          }
-                        >
-                          <Trash2Icon className="size-3.5 text-destructive" />
-                        </Button>
-                      </div>
+                          <img
+                            src={pocUrls[p.filename]}
+                            alt={p.title}
+                            onLoad={(e) => {
+                              const el = e.currentTarget;
+                              if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                                setPocDims((prev) => {
+                                  const cur = prev[p.filename];
+                                  if (cur && cur.w === el.naturalWidth && cur.h === el.naturalHeight) return prev;
+                                  return { ...prev, [p.filename]: { w: el.naturalWidth, h: el.naturalHeight } };
+                                });
+                              }
+                            }}
+                            className={
+                              isTall
+                                ? "h-56 w-full object-cover object-top"
+                                : "max-h-56 w-full object-contain bg-white"
+                            }
+                          />
+                          {isTall && (
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/20 to-transparent" />
+                          )}
+                          <span className="pointer-events-none absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-md border bg-background/90 px-2 py-0.5 text-[11px] font-medium text-foreground shadow-sm opacity-90 transition group-hover:opacity-100">
+                            <Maximize2Icon className="size-3" /> {t("Inspect")}
+                          </span>
+                        </button>
+                      )}
                     </div>
-                    {p.description && <p className="text-xs text-muted-foreground">{p.description}</p>}
-                    {pocUrls[p.filename] && (
-                      <img
-                        src={pocUrls[p.filename]}
-                        alt={p.title}
-                        className="max-h-52 w-full rounded border object-contain bg-muted/20"
-                      />
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </TabsContent>
@@ -1190,6 +1331,195 @@ export function ReportTab({
             )}
           </TabsContent>
         </Tabs>
+
+        <Dialog open={lightbox !== null} onOpenChange={(open) => !open && setLightbox(null)}>
+          <DialogContent className="flex h-[92vh] max-h-[92vh] w-[94vw] max-w-[94vw] flex-col gap-3 overflow-hidden p-4 sm:max-w-[94vw]">
+            <DialogHeader className="shrink-0 pr-8">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <DialogTitle className="truncate text-sm font-semibold">
+                    {lightbox?.kind === "flow"
+                      ? dossier.flow_graph?.title || t("Execution / Infection Flow")
+                      : activeLightboxPoC?.title || activeLightboxPoC?.filename || t("PoC Preview")}
+                  </DialogTitle>
+                  <DialogDescription className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs">
+                    {lightbox?.kind === "flow" ? (
+                      <span>{t("1920×1080 SVG vector preview")}</span>
+                    ) : activeLightboxPoC ? (
+                      <>
+                        <Badge variant="secondary" className="text-[10px]">
+                          {activeLightboxPoC.behavior_group || "other"}
+                        </Badge>
+                        <span>{activeLightboxPoC.source_tool}</span>
+                        {activeLightboxPoC.va ? (
+                          <span className="font-mono">0x{activeLightboxPoC.va.toString(16)}</span>
+                        ) : null}
+                        {activeLightboxPoCDims && (
+                          <span className="font-mono">
+                            {activeLightboxPoCDims.w}×{activeLightboxPoCDims.h} px (~
+                            {((6.4 * activeLightboxPoCDims.h) / activeLightboxPoCDims.w).toFixed(1)}&quot; Word)
+                          </span>
+                        )}
+                        {dossier.pocs.length > 1 && lightbox?.kind === "poc" && (
+                          <span>
+                            · {lightbox.index + 1} / {dossier.pocs.length}
+                          </span>
+                        )}
+                      </>
+                    ) : null}
+                  </DialogDescription>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {lightbox?.kind === "poc" && dossier.pocs.length > 1 && (
+                    <div className="inline-flex items-center rounded-md border">
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        className="h-7 w-7 rounded-none"
+                        title={t("Previous PoC")}
+                        onClick={() =>
+                          setLightbox((prev) =>
+                            prev && prev.kind === "poc"
+                              ? { kind: "poc", index: (prev.index - 1 + dossier.pocs.length) % dossier.pocs.length }
+                              : prev,
+                          )
+                        }
+                      >
+                        <ChevronLeftIcon className="size-4" />
+                      </Button>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        className="h-7 w-7 rounded-none border-l"
+                        title={t("Next PoC")}
+                        onClick={() =>
+                          setLightbox((prev) =>
+                            prev && prev.kind === "poc"
+                              ? { kind: "poc", index: (prev.index + 1) % dossier.pocs.length }
+                              : prev,
+                          )
+                        }
+                      >
+                        <ChevronRightIcon className="size-4" />
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="inline-flex items-center rounded-md border bg-background p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setLightboxZoom("fit")}
+                      className={
+                        lightboxZoom === "fit"
+                          ? "rounded bg-muted px-2 py-1 font-medium text-foreground"
+                          : "rounded px-2 py-1 text-muted-foreground hover:text-foreground"
+                      }
+                    >
+                      {t("Fit")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setLightboxZoom("fit-w")}
+                      className={
+                        lightboxZoom === "fit-w"
+                          ? "rounded bg-muted px-2 py-1 font-medium text-foreground"
+                          : "rounded px-2 py-1 text-muted-foreground hover:text-foreground"
+                      }
+                    >
+                      {t("Fit width")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stepLightboxZoom(-25)}
+                      className="rounded px-1.5 py-1 text-muted-foreground hover:text-foreground"
+                      title={t("Zoom out")}
+                    >
+                      <ZoomOutIcon className="size-3.5" />
+                    </button>
+                    <span className="min-w-[3.2rem] text-center font-mono text-[11px]">
+                      {typeof lightboxZoom === "number" ? `${lightboxZoom}%` : lightboxZoom === "fit" ? "Fit" : "Width"}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => stepLightboxZoom(25)}
+                      className="rounded px-1.5 py-1 text-muted-foreground hover:text-foreground"
+                      title={t("Zoom in")}
+                    >
+                      <ZoomInIcon className="size-3.5" />
+                    </button>
+                  </div>
+
+                  {activeLightboxPoC && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() => {
+                          insertPoCIntoClientReport(
+                            activeLightboxPoC.filename,
+                            activeLightboxPoC.title,
+                            activeLightboxPoC.description,
+                          );
+                          setLightbox(null);
+                        }}
+                      >
+                        {t("Insert")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2.5 text-xs"
+                        onClick={() =>
+                          void api
+                            .reDownloadFile(
+                              `/api/tasks/${encodeURIComponent(taskId)}/re/pocs/${activeLightboxPoC.id}/image`,
+                              activeLightboxPoC.filename || `poc_${activeLightboxPoC.id}.png`,
+                            )
+                            .then((fn) => toast.success(t("Downloaded {name}", { name: fn })))
+                            .catch((e) => toast.error((e as Error).message))
+                        }
+                      >
+                        <DownloadIcon className="size-3.5" /> PNG
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </div>
+              {activeLightboxPoC?.description && (
+                <p className="text-xs text-muted-foreground">{activeLightboxPoC.description}</p>
+              )}
+            </DialogHeader>
+
+            <div className="min-h-0 flex-1 overflow-auto rounded-md border bg-[#F7F8F8] p-3">
+              {activeLightboxUrl ? (
+                <div className="flex min-h-full items-start justify-center">
+                  <img
+                    src={activeLightboxUrl}
+                    alt={activeLightboxPoC?.title || "Preview"}
+                    style={
+                      typeof lightboxZoom === "number"
+                        ? { width: `${lightboxZoom}%`, maxWidth: "none", height: "auto" }
+                        : undefined
+                    }
+                    className={
+                      lightboxZoom === "fit"
+                        ? "max-h-[calc(92vh-11rem)] max-w-full rounded border bg-white object-contain shadow-sm"
+                        : lightboxZoom === "fit-w"
+                          ? "w-full max-w-[1280px] rounded border bg-white shadow-sm"
+                          : "rounded border bg-white shadow-sm"
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+                  {t("Image unavailable")}
+                </div>
+              )}
+            </div>
+          </DialogContent>
+        </Dialog>
       </CardContent>
     </Card>
   );

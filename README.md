@@ -27,6 +27,7 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 - **Exploration Graph** connects goals, work in progress, observations and findings.
 - **Analysis Coverage** shows which stages have supporting evidence and which records need review.
 - **Binary topology** lets you follow a call across modules and open the corresponding code.
+- **Report workbench** turns verified findings into client-ready Markdown, Word (`.docx`), and `.zip` deliverables with a `1920×1080` infection flow diagram, deobfuscated code PoCs, C2 command tables, and auto-defanged IOCs.
 - **Agent handoff** lets a new reviewer pick up the same task through the web UI, CLI or MCP.
 
 ---
@@ -112,7 +113,7 @@ The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` 
 
 ## Screenshots
 
-Click an image to inspect it at full resolution. The screenshots show a recorded demo task with sample names. Answers and local installation paths are hidden. The smaller examples use the DLL from the quick start.
+Click an image to inspect it at full resolution. The screenshots show recorded demo tasks with sanitized sample identifiers; answers, live tokens, and local installation paths are hidden.
 
 ### Analysis Coverage
 
@@ -138,26 +139,15 @@ Follow all 11 stages across three phases. The lower branch shows where the check
 | :---: | :---: |
 | <img src="docs/images/reartex/functions-and-annotations.png" width="460" alt="A function graph alongside IDA pseudocode"> | <img src="docs/images/reartex/report.png" width="460" alt="Markdown draft with its rendered report"> |
 
-<details>
-<summary>More screenshots (sections, strings, bytes, annotations and evidence)</summary>
+### Malware Report Workbench
 
-| Sections | Strings |
+Publish verified analysis as structured client reports with a deterministic `1920×1080` flow diagram, deobfuscated code PoCs, C2 command inventory, and auto-defanged IOCs.
+
+[![Deterministic 1920x1080 Infection Flow SVG/PNG rendered from the verified fact graph](docs/images/reartex/report-flow.png)](docs/images/reartex/report-flow.png)
+
+| PoC evidence gallery | C2 command inventory & auto-defanged IOCs |
 | :---: | :---: |
-| <img src="docs/images/reartex/sections.png" width="460" alt="Section names, virtual addresses and file offsets"> | <img src="docs/images/reartex/strings.png" width="460" alt="The export name at file offset 0x650"> |
-
-| Byte viewer | Disassembly & pseudocode |
-| :---: | :---: |
-| <img src="docs/images/reartex/bytes.png" width="460" alt="A byte slice at offset 0x400"> | <img src="docs/images/reartex/code-viewer.png" width="460" alt="Assembly and annotated pseudocode for fixture_add"> |
-
-| Execution Flow · fixture.dll | Exploration Graph · fixture.dll |
-| :---: | :---: |
-| <img src="docs/images/reartex/execution-flow.png" width="460" alt="The three stages of the addition example"> | <img src="docs/images/reartex/exploration.png" width="460" alt="The offset check leads to an observation and a finding"> |
-
-**Finding & evidence**
-
-<img src="docs/images/reartex/finding.png" width="720" alt="A finding bound to four bytes of the sample">
-
-</details>
+| [<img src="docs/images/reartex/report-pocs.png" width="460" alt="Deobfuscated code PoC gallery with dimensions, Word height hints, and full-size inspect viewer">](docs/images/reartex/report-pocs.png) | [<img src="docs/images/reartex/report-ioc-c2.png" width="460" alt="Structured C2 command inventory and auto-defanged IOC table with stage, role and conditions">](docs/images/reartex/report-ioc-c2.png) |
 
 ## How it works
 
@@ -210,7 +200,16 @@ Open **Analysis Coverage** beside **Exploration graph** in an RE task. The tab c
 
 - **Static inspection** recognizes PE, ELF, Mach-O, WebAssembly, archives and several firmware containers. Available fields vary by format. Import existing analysis as JSON or use a configured analyzer for additional symbols and cross-references.
 - **Findings** can include the file hash, address, byte range and tool output. Open **Details** to check those references.
-- **Client Report** shows the Markdown source and the rendered report side by side.
+
+### Report workbench
+
+Open **Report** in any RE task to assemble evidence and export client deliverables across five sub-tabs:
+
+- **Client Report**: side-by-side Markdown editor and live rendered preview, with one-click **Draft from Dossier** (Vietnamese or English) and export to **Word (`.docx`, Times New Roman 16pt, repeating table headers, proportional image height clamping to prevent page overflow)** or a self-contained **Markdown + assets `.zip` bundle**. Final exports validate that every referenced diagram and PoC image is present on disk (with an explicit draft-placeholder mode when work is still in progress).
+- **Flow (`1920×1080` SVG / PNG)**: renders the task's verified fact graph into a light-background publication diagram (white/mint/black/red palette, flat vector stage pictograms, obstacle-aware orthogonal routing, and capabilities strip) with full-size lightbox inspection and direct SVG/PNG download.
+- **PoCs**: capture 2×-DPI code screenshots directly from **Functions & Annotations** (or through `re_capture_poc` / `POST /api/tasks/{id}/re/pocs/capture`) sharing the exact syntax palette, symbol group colors, Sticky Scroll enclosing signature, and inline `decoded:` string annotations — or upload external screenshots (IDA Pro, dnSpyEx, JADX, Wireshark, Procmon). Inspect any capture in a zoomable lightbox (`Fit`, `Fit width`, `+/-`, keyboard navigation) and insert references directly into the report.
+- **IOC & C2**: structured **C2 Command Inventory** distinguishing `c2_to_client`, `client_to_c2`, `sdk`, `stub`, and `unimplemented` handlers alongside trigger conditions, plus **Indicators of Compromise** with automatic endpoint defanging (`hxxp`, `[.]`), stage/role attribution, and guards against recording analyst temporary paths.
+- **Tech Dump**: template-based technical Markdown dumps (`Program Documentation`, `Firmware Overview`, `Protocol & Format Specification`, `Binary Security Audit`, `Patch Comparison`, `Defensive Malware & IOC Report`, and `Analysis Notes`).
 
 ### Solver results
 
@@ -280,7 +279,7 @@ Once the service is ready, double-click **REartex.exe**. The first visit uses th
 
 **Strings** finds the name `fixture_add` at offset `0x650` in `.rdata`. The export table points to RVA `0x1000`. In **Sections**, choose **Hex** on the `.text` row to open the code at offset `0x400`.
 
-The first three bytes encode `lea eax, [rcx + rdx]`. The last byte is `ret`. The caller receives the low 32 bits of the sum. Compare the result with the [screenshots](#screenshots), which include imported disassembly, hand-written pseudocode and an analyst-authored flow.
+The first three bytes encode `lea eax, [rcx + rdx]`. The last byte is `ret`. The caller receives the low 32 bits of the sum. You can walk through the step-by-step screenshots for `fixture.dll` in [docs/start.html](docs/start.html).
 
 </details>
 

@@ -43,7 +43,7 @@ export interface REPoCFrameProps {
   fluid?: boolean;
 }
 
-export const MAX_POC_CAPTURE_LINES = 150;
+export const MAX_POC_CAPTURE_LINES = 90;
 
 export function normalizeSymbolKindsMap(
   input?: ReadonlyMap<string, DisasmCodeKind> | Record<string, DisasmCodeKind>,
