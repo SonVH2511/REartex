@@ -122,6 +122,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		if pauseCause == nil {
 			pauseCause = agent.AbortPausedByUser
 		}
+		t.clearExternalBrainActive()
 		s.engine.Pause(t.ID, pauseCause)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			if !wasEnginePaused && !wasQueued {

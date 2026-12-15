@@ -382,6 +382,7 @@ func RenderPoCToPNG(ctx context.Context, payload PoCCapturePayload, renderBaseUR
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, pyBin, scriptPath, inJSON, outPNG, base+"/poc-render")
+	HideCmdWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

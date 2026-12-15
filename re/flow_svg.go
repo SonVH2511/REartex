@@ -707,6 +707,7 @@ func RenderFlowSVGToPNG(ctx context.Context, svgText string, scriptDir string) (
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, pyBin, scriptPath, inSVG, outPNG)
+	HideCmdWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

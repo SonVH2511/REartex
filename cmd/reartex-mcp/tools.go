@@ -942,6 +942,34 @@ func (s *MCPServer) registerTools() {
 
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
+			Name:        "reartex_extract_archive",
+			Description: "Unpack a compressed archive artifact (.rar/.zip/.7z/.tar/.gz, optionally password-protected) into read-only child artifacts attached to the task and earn a backend_executed activity_id.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":     intProp("REartex task ID"),
+				"artifact_id": intProp("Archive artifact ID to extract"),
+				"password":    strProp("Optional archive password"),
+				"role":        strProp("Optional role for extracted child artifacts (default: extracted)"),
+				"intent_id":   intProp("Optional intent node ID"),
+				"worker":      strProp("Worker label (default: external-brain)"),
+			}, "task_id", "artifact_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid, aid := argInt64(args, "task_id"), argInt64(args, "artifact_id")
+			if tid <= 0 || aid <= 0 {
+				return "task_id and artifact_id are required", true
+			}
+			payload := map[string]any{
+				"password":  argStr(args, "password"),
+				"role":      argStr(args, "role"),
+				"intent_id": argInt64(args, "intent_id"),
+				"worker":    argStr(args, "worker"),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/extract", tid, aid), payload, 120*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
 			Name:        "reartex_annotate",
 			Description: "Create a task-scoped RE annotation at a coordinate (va/rva/file_offset accept hex strings '0x...' or uint64 integers). Returns id for evidence_ref 'annotation:<id>'.",
 			InputSchema: objSchema(map[string]any{

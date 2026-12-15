@@ -39,6 +39,7 @@ func (s *Server) registerRERoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/re/artifacts/{aid}/export/{kind}", s.reExportArtifact)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/import", s.reImportArtifactAnalysis)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/analyze", s.reRunStaticProvider)
+	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/extract", s.reExtractArtifactArchive)
 	mux.HandleFunc("GET /api/tasks/{id}/re/annotations", s.reListTaskAnnotations)
 	mux.HandleFunc("POST /api/tasks/{id}/re/annotations", s.reCreateTaskAnnotation)
 	mux.HandleFunc("DELETE /api/tasks/{id}/re/annotations/{annID}", s.reDeleteTaskAnnotation)
@@ -1042,6 +1043,124 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 		"xrefs_imported":      len(bundle.Xrefs),
 		"extracted_artifacts": extracted,
 		"sharing_notice":      bundle.SharingNotice,
+	})
+}
+
+// reExtractArtifactArchive unpacks an authorized compressed archive artifact
+// (.rar/.zip/.7z/.tar/.gz, optionally password-protected) into the task's
+// read-only artifact store without executing anything, recording a
+// backend_executed activity for External Brain / MCP provenance.
+// POST /api/tasks/{id}/re/artifacts/{aid}/extract
+func (s *Server) reExtractArtifactArchive(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, t, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	aid, err := strconv.ParseInt(r.PathValue("aid"), 10, 64)
+	if err != nil || aid <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid artifact_id")
+		return
+	}
+	blobs := s.m.REBlobs()
+	if blobs == nil {
+		writeErr(w, http.StatusServiceUnavailable, "artifact blob store unavailable")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+		Role     string `json:"role"`
+		IntentID int64  `json:"intent_id"`
+		Worker   string `json:"worker"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+			return
+		}
+	}
+	art, _, err := pg.GetTaskArtifact(taskID, aid)
+	if err != nil {
+		if errors.Is(err, db.ErrREArtifactNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	blobPath, err := blobs.BlobPath(art.SHA256)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	items, err := re.ExtractArchiveOrFile(r.Context(), blobPath, req.Password)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role == "" {
+		role = "extracted"
+	}
+	extracted := make([]*re.Artifact, 0, len(items))
+	names := make([]string, 0, len(items))
+	for _, ex := range items {
+		if len(ex.Data) == 0 {
+			continue
+		}
+		if _, _, pErr := blobs.Put(bytes.NewReader(ex.Data)); pErr != nil {
+			continue
+		}
+		insp, iErr := re.InspectBytes(ex.Data, ex.Filename)
+		if iErr != nil {
+			continue
+		}
+		saved, sErr := pg.UpsertREArtifact(insp, taskID, role, "archive_extract", nil)
+		if sErr != nil || saved == nil {
+			continue
+		}
+		if saved.ID != aid {
+			_ = pg.SetTaskArtifactParent(taskID, saved.ID, aid)
+		}
+		extracted = append(extracted, saved)
+		names = append(names, fmt.Sprintf("#%d:%s(%dB)", saved.ID, saved.Filename, saved.Size))
+	}
+	worker := strings.TrimSpace(req.Worker)
+	if worker == "" {
+		worker = "external-brain"
+	}
+	var nodeRef *int64
+	if req.IntentID > 0 {
+		v := req.IntentID
+		nodeRef = &v
+		if t != nil && t.Store != nil {
+			_ = t.Store.TouchIntentHeartbeat(req.IntentID)
+		}
+	}
+	actSummary := fmt.Sprintf("re_extract_archive(artifact=%d): %d extracted", aid, len(extracted))
+	actDetail := actSummary
+	if len(names) > 0 {
+		actDetail = actSummary + " -> " + strings.Join(names, ", ")
+	}
+	act := s.emitTaskActivity(t, db.Activity{
+		NodeID:    nodeRef,
+		Worker:    worker,
+		Kind:      "tool_result",
+		Tool:      "re_extract_archive",
+		ToolUseID: newServerToolUseID("re_extract"),
+		Summary:   actSummary,
+		Detail:    actDetail,
+		Metadata:  stampExecutionOrigin(nil, re.ExecOriginBackend),
+	})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"activity_id":         act.ID,
+		"parent_artifact_id":  aid,
+		"extracted_count":     len(extracted),
+		"extracted_artifacts": extracted,
 	})
 }
 

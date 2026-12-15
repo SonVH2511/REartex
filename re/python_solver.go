@@ -452,7 +452,9 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 	if runtime.GOOS == "windows" {
 		if wslBin, err := exec.LookPath("wsl.exe"); err == nil {
 			listCtx, listCancel := context.WithTimeout(ctx, 4*time.Second)
-			out, lErr := exec.CommandContext(listCtx, wslBin, "-l", "-q").Output()
+			listCmd := exec.CommandContext(listCtx, wslBin, "-l", "-q")
+			HideCmdWindow(listCmd)
+			out, lErr := listCmd.Output()
 			listCancel()
 			if lErr == nil {
 				distros := decodeWSLListOutput(out)
@@ -467,7 +469,9 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 						}
 					}
 					pCtx, pCancel := context.WithTimeout(ctx, 8*time.Second)
-					pOut, pErr := exec.CommandContext(pCtx, wslBin, "-d", distro, "--", "sh", "-c", wslProbeCmd).Output()
+					probeCmd := exec.CommandContext(pCtx, wslBin, "-d", distro, "--", "sh", "-c", wslProbeCmd)
+					HideCmdWindow(probeCmd)
+					pOut, pErr := probeCmd.Output()
 					pCancel()
 					if pErr != nil {
 						continue
@@ -669,6 +673,7 @@ print(json.dumps({
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, pyBin, "-B", "-P", "-c", probeScript)
+	HideCmdWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -677,6 +682,7 @@ print(json.dumps({
 		stdout.Reset()
 		stderr.Reset()
 		cmd = exec.CommandContext(ctx, pyBin, "-B", "-c", probeScript)
+		HideCmdWindow(cmd)
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if err2 := cmd.Run(); err2 != nil {
@@ -967,6 +973,7 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 			wslArgs = append(wslArgs, altRT.command(), "-B", wslScript)
 		}
 		cmd = exec.CommandContext(runCtx, "wsl.exe", wslArgs...)
+		HideCmdWindow(cmd)
 		cmd.Dir = tmpDir
 	} else {
 		if runtimeName == "sage" {
@@ -979,6 +986,7 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 			cmd = exec.CommandContext(runCtx, pyBin, "-B", "-P", scriptPath)
 			cmd.Dir = tmpDir
 		}
+		HideCmdWindow(cmd)
 
 		env := []string{
 			"PYTHONIOENCODING=utf-8",

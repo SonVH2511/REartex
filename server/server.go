@@ -1284,8 +1284,12 @@ func (s *Server) resolvedTaskStatus(t *Task) string {
 		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
+	case t.hasActiveExternalBrain() && lifecycle.Status == "running":
+		return "running"
 	case lifecycle.Paused || (s.engine != nil && s.engine.IsPaused(t.ID)):
 		return "paused"
+	case lifecycle.Status == "running":
+		return "running"
 	case s.engine != nil && t.llmStateSnapshot().FailoverState == "chain_exhausted" && s.engine.Started(t.ID):
 		// LLM readiness is an execution dependency, not lifecycle state. Keeping
 		// an exhausted task running lets the user edit/reset its chain directly.
@@ -1310,9 +1314,12 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// resume the engine for the opened task (idempotent — no-op if already running).
-	// Queued tasks: only set active for viewing; the engine is not started (the concurrency cap holds, reconcile fills freed slots).
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// Queued or paused tasks: only set active for viewing; do not auto-start the internal engine.
+	if t, ok := s.m.Task(req.ID); ok {
+		lc := t.lifecycleSnapshot()
+		if !lc.Queued && !lc.Paused && !s.engine.IsPaused(t.ID) {
+			s.engine.Run(s.ctx, t)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -1785,6 +1792,7 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int        `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool      `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
 	TargetGate           *bool      `json:"target_gate,omitempty"`       // approval gate for asset targets, opt-in; omitted/null = off
+	Paused               bool       `json:"paused,omitempty"`            // start in paused state without launching internal planner/workers (e.g. external-brain / MCP driven tasks)
 	SeedFirstIntent      *bool      `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
 	CoverageEnabled      *bool      `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
@@ -1894,9 +1902,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
-	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
-	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	if req.Paused {
+		// External-brain / manual start: keep internal planner/workers paused without
+		// launching auto goal decomposition or claiming intents.
+		s.engine.Pause(t.ID, agent.AbortPausedByUser)
+		_ = s.m.ApplyTaskPause(t.ID)
+	} else {
+		// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
+		// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
+		s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	}
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 

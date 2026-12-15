@@ -514,8 +514,14 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 	switch {
 	case isTerminalStatus(lifecycle.Status):
 		return lifecycle.Status
+	case lifecycle.Queued:
+		return "queued"
+	case t.hasActiveExternalBrain() && lifecycle.Status == "running":
+		return "running"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):
 		return "paused"
+	case lifecycle.Status == "running":
+		return "running"
 	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
 		return "running"
 	}

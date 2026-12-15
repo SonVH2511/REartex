@@ -1118,6 +1118,7 @@ func runBoundedCmd(ctx context.Context, bin string, args ...string) (stdout, std
 
 func runBoundedCmdEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
+	HideCmdWindow(cmd)
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
@@ -1127,7 +1128,9 @@ func runBoundedCmdEnv(ctx context.Context, extraEnv []string, bin string, args .
 			if cmd.Process == nil {
 				return nil
 			}
-			return exec.Command("taskkill.exe", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run()
+			tk := exec.Command("taskkill.exe", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+			HideCmdWindow(tk)
+			return tk.Run()
 		}
 	}
 	cmd.WaitDelay = 3 * time.Second

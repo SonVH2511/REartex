@@ -792,6 +792,26 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 		{
 			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
 			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/artifacts/{aid}/extract",
+			Summary: "Unpack a compressed archive artifact (.rar/.zip/.7z/.tar/.gz, optionally password-protected) into child task artifacts and earn a backend_executed activity_id",
+			RequestSchema: oaObj(map[string]any{
+				"password":  oaStr("Optional archive password (also tries common CTF/malware defaults if omitted)", "infected"),
+				"role":      oaStr("Optional role for extracted artifacts (default: extracted)", "extracted"),
+				"intent_id": oaInt("Optional linked intent ID", 271),
+				"worker":    oaStr("Worker label", "external-brain"),
+			}),
+			RequestExample: map[string]any{"password": "infected", "intent_id": 271},
+			ResponseStatus: "201",
+			ResponseSchema: oaObj(map[string]any{
+				"activity_id":         oaInt("Recorded backend_executed activity ID", 2106),
+				"parent_artifact_id":  oaInt("Source archive artifact ID", 59),
+				"extracted_count":     oaInt("Number of extracted artifacts ingested", 1),
+				"extracted_artifacts": oaArr(map[string]any{"type": "object"}, "Extracted child artifacts"),
+			}, "activity_id", "extracted_count", "extracted_artifacts"),
+		},
+		{
+			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:  "POST",
 			Path:    "/api/tasks/{id}/re/annotations",
 			Summary: "Create a task-scoped RE annotation (returns id for evidence_ref 'annotation:<id>')",
 			RequestSchema: oaObj(map[string]any{

@@ -44,6 +44,9 @@ func (s *Server) emitTaskActivity(t *Task, act db.Activity) db.Activity {
 	if t == nil || t.Store == nil {
 		return act
 	}
+	if t.hasActiveExternalBrain() {
+		t.markExternalBrainActive(db.IntentClaimTTL)
+	}
 	if s.engine != nil {
 		return s.engine.emitActivity(t, act)
 	}
@@ -250,8 +253,12 @@ func (s *Server) syncExternalBrainTaskStatus(t *Task, intentState string) {
 		if curStatus != "running" {
 			_ = s.m.SetTaskStatus(t.ID, "running")
 		}
-	case "done", "blocked", "exhausted":
+		if intentState == "running" {
+			t.markExternalBrainActive(db.IntentClaimTTL)
+		}
+	case "done", "blocked", "exhausted", "stopped":
 		if curStatus != "running" {
+			t.clearExternalBrainActive()
 			return
 		}
 		// Never override a live internal engine loop; only settle external-brain tasks.
@@ -282,8 +289,13 @@ func (s *Server) syncExternalBrainTaskStatus(t *Task, intentState string) {
 				}
 			}
 		}
-		if activeIntents == 0 && totalGoals > 0 && allGoalsMet {
-			_ = s.m.SetTaskStatus(t.ID, "done")
+		if activeIntents == 0 {
+			t.clearExternalBrainActive()
+			if totalGoals > 0 && allGoalsMet {
+				_ = s.m.SetTaskStatus(t.ID, "done")
+			}
+		} else {
+			t.markExternalBrainActive(db.IntentClaimTTL)
 		}
 	}
 }
@@ -1123,6 +1135,7 @@ func (s *Server) brainProveGoal(w http.ResponseWriter, r *http.Request) {
 
 	taskDone := false
 	if allMet && totalGoals > 0 {
+		t.clearExternalBrainActive()
 		if err := s.m.SetTaskStatus(t.ID, "done"); err == nil {
 			taskDone = true
 		}

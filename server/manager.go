@@ -85,6 +85,10 @@ type Task struct {
 	targetGate  atomic.Bool
 	interceptor *intercept.Interceptor // owner of the target gate, handed to the scope
 
+	// externalBrainUntil stores the unix-second lease expiry while an external
+	// brain / subagent / MCP client has an active running intent on this task.
+	externalBrainUntil atomic.Int64
+
 	assessmentIdentity config.AssessmentIdentity // assigned by the manager before publishing the task
 
 	// pendingTriggers accumulates the concrete changes (worker done / finding) that
@@ -113,6 +117,30 @@ type taskLifecycleState struct {
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+}
+
+func (t *Task) markExternalBrainActive(ttl time.Duration) {
+	if t == nil {
+		return
+	}
+	if ttl <= 0 {
+		ttl = pgdb.IntentClaimTTL
+	}
+	t.externalBrainUntil.Store(time.Now().Add(ttl).Unix())
+}
+
+func (t *Task) clearExternalBrainActive() {
+	if t == nil {
+		return
+	}
+	t.externalBrainUntil.Store(0)
+}
+
+func (t *Task) hasActiveExternalBrain() bool {
+	if t == nil {
+		return false
+	}
+	return t.externalBrainUntil.Load() > time.Now().Unix()
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
