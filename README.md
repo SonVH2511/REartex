@@ -33,13 +33,12 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 ## Latest Release
 
-**v1.0.0** · 15 December 2026
+**v1.1.0** · 15 December 2026
 
-- [Analysis Coverage](#analysis-coverage) shows which stages have supporting evidence and what still needs review.
-- Removed the standalone **Call Chain** tab. Open it from **Analysis Coverage → Functions** or double-click a function in [Call Map](#binary-topology).
-- [Tool Manager](#tool-manager) lets you organize and filter tools by tag.
-- The [Windows desktop app](#windows-desktop) is now a single `REartex.exe` binary (WebView2 window + embedded `--server` backend) with system tray support, **Settings → Preferences** close behavior, Cancel-focused Exit impact checks, unsaved draft warnings, and account-safe route restore.
-- **RE Resume & handoff**: internal planners and workers now receive the saved Execution Flow (`re_get_flow_graph`), artifact inventory, math models, and ruled-out bounds on Resume, with stricter RE/Pentest tool isolation, clean external-brain handoff, and archive disassembler guards.
+- **Call Map & symbol colors**: separated **Native / Lib** (`Violet`) and **API / Import** (`Pink`) from **User Fn** (`Blue`) consistently across Call Map, minimap, legend, and Code Viewer; fixed `size=0` and annotated small-helper (`<= 36 B`) attribution; stopped multi-function facts/findings from smearing summaries across unrelated function cards; and deduplicated overlapping parent-packed vs. child-unpacked functions in **All Stages** while preserving outer packer stubs and finding badges.
+- **Byte viewer & monospace typography**: fixed root CSS custom-property scoping (`--font-mono` / `.font-fira-ida`) so hexdumps and code coordinates render in crisp monospace Fira Code without column jitter, disabled ligatures in Byte viewer, and preserved fixed hex-column padding on short trailing rows.
+- **Windows silent subprocesses & live task status**: hid child console windows (`CREATE_NO_WINDOW`) across static analyzers, Python/WSL solvers, archive extraction, and report exporters on Windows; kept task status `running` while external-brain workflows or background solver jobs execute; and added `paused: true` support on task creation.
+- **Archive extraction, unpacked child lineage & import diagnostics**: exposed `POST /api/tasks/{id}/re/artifacts/{aid}/extract` + MCP tool `reartex_extract_archive` (30 MCP tools), added `parent_artifact_id`/`provenance` support on `POST /api/re/artifacts/upload`, added completeness `warnings[]` on `POST /api/tasks/{id}/re/artifacts/{aid}/import` (missing `xrefs`, `size=0`, or missing `disasm`/`pseudocode`), and updated RE API docs/skills for unpacked child workflows.
 
 [![Desktop layout showing the evidence map, linked records and review counts](docs/images/reartex/analysis-coverage.png)](docs/images/reartex/analysis-coverage.png)
 

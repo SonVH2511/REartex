@@ -15,7 +15,7 @@ import (
 
 const (
 	mcpServerName    = "reartex-mcp"
-	mcpServerVersion = "1.0.0"
+	mcpServerVersion = "1.1.0"
 	mcpInstructions  = "REartex Reverse Engineering & External-Brain MCP Server. Always start on a task by calling reartex_handoff (SVG-free 1-call snapshot). Use reartex_get_activity / reartex_list_activities (read-only) to cross-check original tool outputs from prior turns. Read reartex://docs/api or reartex_get_skill (re-artex-api, re-methodology, re-solvers-and-crypto) before complex workflows. Run critical solver/verification scripts through reartex_run_solve (or reartex_job_start for >60s sweeps) to earn backend_executed provenance. Persist math_model (with structured JSON + model_ref) and dead_end (with scope JSON) incrementally, and publish detailed canonical Execution Flows via reartex_set_flow."
 )
 
