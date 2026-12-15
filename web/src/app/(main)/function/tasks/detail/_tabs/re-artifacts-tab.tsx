@@ -194,11 +194,11 @@ function renderColoredHexdump(hexdump: string): React.ReactNode {
       );
     }
     const [, offset, hexPart, asciiPart] = m;
-    const hexTokens = hexPart.trimEnd().split(/(\s+)/);
+    const hexTokens = hexPart.split(/(\s+)/);
     return (
       <div key={i} className="flex whitespace-pre hover:bg-[#f0f4f9] dark:hover:bg-[#232730]">
         <span className="mr-4 text-[#6e7781] select-none dark:text-[#7d8590]">{offset}</span>
-        <span className="mr-4">
+        <span className="mr-2">
           {hexTokens.map((tok, idx) =>
             tok === "00" ? (
               <span key={idx} className="text-[#94a3b8] dark:text-[#4b5563]">
@@ -1199,7 +1199,7 @@ export function REArtifactsTab({
                       {copiedHex ? <CheckIcon className="text-emerald-500" /> : <CopyIcon />}
                     </Button>
                   </div>
-                  <div className="font-fira-ida max-h-[54vh] overflow-auto p-3.5 text-[13px] leading-[1.72]">
+                  <div className="font-fira-ida font-fira-hex max-h-[54vh] overflow-auto p-3.5 text-[13px] leading-[1.72]">
                     {renderColoredHexdump(byteView.hexdump)}
                   </div>
                 </div>

@@ -516,6 +516,8 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 		return lifecycle.Status
 	case lifecycle.Queued:
 		return "queued"
+	case s.taskHasRunningSolverJob(t.ID):
+		return "running"
 	case t.hasActiveExternalBrain() && lifecycle.Status == "running":
 		return "running"
 	case lifecycle.Paused || s.engine.IsPaused(t.ID):

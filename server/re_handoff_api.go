@@ -846,6 +846,8 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 			"Before expensive crypto sweeps, record a fact_type='math_model' with raw-byte domain, observe/update order, >=2 independent static test vectors (0x00/0xFF, P-1/P), and an explicit equation linking unknown input to target.",
 			"Record every negative result with fact_type='dead_end' and exact numeric bounds/variants in scope JSON and summary; stream updates every ~10-15 turns.",
 			"Distinguish execution_origin: run critical verification through POST /api/tasks/{id}/re/solve to earn backend_executed provenance instead of external_reported.",
+			"When statically unpacking or decrypting an executable, reconstruct a loadable unpacked binary when feasible and register it as a child artifact (via ARTEX_EXTRACT_DIR or POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}) so Byte viewer, static analyzers, Functions & annotations, and Call Map operate on the unpacked image.",
+			"When importing symbols via POST /api/tasks/{id}/re/artifacts/{aid}/import, include caller->callee xrefs[], function size, and disasm/pseudocode when available (or run an integrated analyzer on the unpacked child artifact), and resolve any returned warnings.",
 			"Publish Execution Flow via reartex_cli.py set-flow --strict (or PUT /api/tasks/{id}/re/flow?strict=1) using canonical FlowStage fields (id, step, phase, title, kind=entry|stage|decision|hook|transform|data|real|decoy|sink, action, technique, details[], va, symbol_name, evidence_refs) and FlowEdge kinds (flow|branch_real|decoy|hook|data_mutate|unpack|ipc) plus summary_bar; check any response warnings.",
 		},
 		Goals:           goals,

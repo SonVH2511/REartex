@@ -44,7 +44,11 @@ func (s *Server) emitTaskActivity(t *Task, act db.Activity) db.Activity {
 	if t == nil || t.Store == nil {
 		return act
 	}
-	if t.hasActiveExternalBrain() {
+	lifecycle := t.lifecycleSnapshot()
+	if !isTerminalStatus(lifecycle.Status) && (t.hasActiveExternalBrain() || strings.EqualFold(strings.TrimSpace(act.Worker), "external-brain")) {
+		if lifecycle.Status == "created" && (s.engine == nil || !s.engine.Started(t.ID)) {
+			_ = s.m.SetTaskStatus(t.ID, "running")
+		}
 		t.markExternalBrainActive(db.IntentClaimTTL)
 	}
 	if s.engine != nil {

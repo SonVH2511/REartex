@@ -233,6 +233,16 @@ ORDER BY ta.created_at ASC, ta.artifact_id ASC`, taskID)
 		analyzedIDs = analyzedIDs[:4]
 	}
 
+	subMap := make(map[int64]*re.BinaryTopology, len(analyzedIDs))
+	for _, aid := range analyzedIDs {
+		sub, sErr := loadSingle(aid)
+		if sErr != nil || sub == nil {
+			continue
+		}
+		subMap[aid] = sub
+	}
+	dedupRemap, supersededParents := buildParentChildTopoDedup(arts, analyzedIDs, subMap)
+
 	merged := &re.BinaryTopology{
 		ArtifactID: 0, // 0 signals unified multi-binary view
 		Nodes:      []re.TopologyNode{},
@@ -244,16 +254,36 @@ ORDER BY ta.created_at ASC, ta.artifact_id ASC`, taskID)
 	nodeMap := make(map[string]*re.TopologyNode)
 	edgeSet := make(map[string]bool)
 
+	// Process non-superseded (e.g. unpacked child) artifacts first so their authoritative
+	// nodes populate nodeMap before superseded packed parents merge findings/unique stubs.
+	orderedAIDs := make([]int64, 0, len(analyzedIDs))
 	for _, aid := range analyzedIDs {
-		sub, sErr := loadSingle(aid)
-		if sErr != nil || sub == nil {
+		if !supersededParents[aid] {
+			orderedAIDs = append(orderedAIDs, aid)
+		}
+	}
+	for _, aid := range analyzedIDs {
+		if supersededParents[aid] {
+			orderedAIDs = append(orderedAIDs, aid)
+		}
+	}
+
+	for _, aid := range orderedAIDs {
+		sub := subMap[aid]
+		if sub == nil {
 			continue
 		}
-		merged.Stats.TotalFunctions += sub.Stats.TotalFunctions
-		merged.Stats.DecompiledFunctions += sub.Stats.DecompiledFunctions
-		merged.Stats.TotalXrefs += sub.Stats.TotalXrefs
+		if !supersededParents[aid] {
+			merged.Stats.TotalFunctions += sub.Stats.TotalFunctions
+			merged.Stats.DecompiledFunctions += sub.Stats.DecompiledFunctions
+			merged.Stats.TotalXrefs += sub.Stats.TotalXrefs
+		}
 
+		parentRemap := dedupRemap[aid]
 		remapKey := func(k string) string {
+			if target, ok := parentRemap[k]; ok {
+				return target
+			}
 			if strings.HasPrefix(k, "api:") || strings.HasPrefix(k, "str:") || strings.HasPrefix(k, "strlit:") {
 				return fmt.Sprintf("a%d:%s", aid, k)
 			}
@@ -261,6 +291,14 @@ ORDER BY ta.created_at ASC, ta.artifact_id ASC`, taskID)
 		}
 
 		for _, n := range sub.Nodes {
+			if targetKey, isDup := parentRemap[n.Key]; isDup {
+				// Carry over finding badges & verified state from superseded packed parent node
+				// onto the authoritative unpacked child node without emitting a duplicate card.
+				if dst, ok := nodeMap[targetKey]; ok {
+					mergeDuplicateNodeIntel(dst, n)
+				}
+				continue
+			}
 			nk := remapKey(n.Key)
 			n.Key = nk
 			if n.Kind == "artifact" {
@@ -327,6 +365,112 @@ ORDER BY ta.created_at ASC, ta.artifact_id ASC`, taskID)
 	merged.Stats.VisibleNodes = len(merged.Nodes)
 	merged.Stats.VisibleEdges = len(merged.Edges)
 	return merged, nil
+}
+
+// buildParentChildTopoDedup detects direct parent->child unpacked artifact pairs where
+// both binaries were analyzed and share >=25% (and >=3) function VAs (e.g. a packed PE
+// and its reconstructed unpacked PE at the same ImageBase). Overlapping parent function
+// keys remap to the authoritative unpacked child function keys so All Stages Call Map
+// renders one clean tree instead of duplicating every function twice while preserving
+// unique outer packer stubs on the parent.
+func buildParentChildTopoDedup(
+	arts []re.Artifact,
+	analyzedIDs []int64,
+	subMap map[int64]*re.BinaryTopology,
+) (map[int64]map[string]string, map[int64]bool) {
+	parentOf := make(map[int64]int64, len(arts))
+	for _, a := range arts {
+		if a.ParentArtifact != nil && *a.ParentArtifact > 0 && *a.ParentArtifact != a.ID {
+			parentOf[a.ID] = *a.ParentArtifact
+		}
+	}
+	dedupRemap := make(map[int64]map[string]string)
+	supersededParents := make(map[int64]bool)
+
+	for _, childID := range analyzedIDs {
+		childSub := subMap[childID]
+		if childSub == nil {
+			continue
+		}
+		parentID := parentOf[childID]
+		parentSub := subMap[parentID]
+		if parentID <= 0 || parentSub == nil {
+			continue
+		}
+		childKeyByVA := make(map[uint64]string)
+		for _, n := range childSub.Nodes {
+			if (n.Kind == "function" || n.Kind == "entry") && n.VA != nil {
+				if _, exists := childKeyByVA[*n.VA]; !exists {
+					childKeyByVA[*n.VA] = n.Key
+				}
+			}
+		}
+		if len(childKeyByVA) == 0 {
+			continue
+		}
+		var parentFnTotal, overlapCount int
+		overlap := make(map[string]string)
+		for _, n := range parentSub.Nodes {
+			if (n.Kind == "function" || n.Kind == "entry") && n.VA != nil {
+				parentFnTotal++
+				if childKey, ok := childKeyByVA[*n.VA]; ok {
+					overlapCount++
+					overlap[n.Key] = childKey
+				}
+			}
+		}
+		if overlapCount < 3 || parentFnTotal == 0 || overlapCount*4 < parentFnTotal {
+			continue
+		}
+		if dedupRemap[parentID] == nil {
+			dedupRemap[parentID] = make(map[string]string, len(overlap))
+		}
+		for pk, ck := range overlap {
+			dedupRemap[parentID][pk] = ck
+		}
+		if overlapCount*2 >= parentFnTotal {
+			supersededParents[parentID] = true
+		}
+	}
+	return dedupRemap, supersededParents
+}
+
+func mergeDuplicateNodeIntel(dst *re.TopologyNode, src re.TopologyNode) {
+	if dst == nil {
+		return
+	}
+	if src.AnalysisState == "verified" {
+		dst.AnalysisState = "verified"
+	}
+	if src.Annotated {
+		dst.Annotated = true
+	}
+	if len(src.Refs) > 0 {
+		seen := make(map[string]bool, len(dst.Refs))
+		for _, r := range dst.Refs {
+			seen[fmt.Sprintf("%s:%d", r.Kind, r.ID)] = true
+		}
+		for _, r := range src.Refs {
+			rk := fmt.Sprintf("%s:%d", r.Kind, r.ID)
+			if !seen[rk] && len(dst.Refs) < 12 {
+				seen[rk] = true
+				dst.Refs = append(dst.Refs, r)
+			}
+		}
+	}
+	if src.FindingCount > 0 {
+		seenF := 0
+		for _, r := range dst.Refs {
+			if r.Kind == "finding" {
+				seenF++
+			}
+		}
+		if seenF > dst.FindingCount {
+			dst.FindingCount = seenF
+		} else if src.FindingCount > dst.FindingCount {
+			dst.FindingCount = src.FindingCount
+		}
+	}
 }
 
 // BuildREBinaryTopology synthesizes an interactive structural call-and-asset graph
@@ -561,7 +705,8 @@ WHERE kind = 'function'`, primary.ID, taskID).
 	funcCustomSummary := make(map[int64]string)
 	fnAnnTexts := make(map[int64][]string)
 	fnIDBComments := make(map[int64][]string)
-	factMatchFns := make(map[int64]map[int64]string) // factID -> funcID -> summary text
+	factMatchFns := make(map[int64]map[int64]string)    // factID -> funcID -> summary text
+	findingMatchFns := make(map[int64]map[int64]string) // findingID -> funcID -> summary text
 	dataCoordsFromIntel := make(map[uint64][]re.TopologyRefItem)
 	intelAPIMentions := make(map[string]string) // lower api name -> "verified" | "active"
 
@@ -588,8 +733,11 @@ WHERE kind = 'function'`, primary.ID, taskID).
 		switch it.Kind {
 		case "finding":
 			funcState[fn.ID] = "verified"
-			if funcCustomSummary[fn.ID] == "" {
-				funcCustomSummary[fn.ID] = it.Summary
+			if it.Summary != "" {
+				if findingMatchFns[it.ID] == nil {
+					findingMatchFns[it.ID] = make(map[int64]string)
+				}
+				findingMatchFns[it.ID][fn.ID] = it.Summary
 			}
 		case "annotation":
 			funcAnnotated[fn.ID] = true
@@ -615,9 +763,6 @@ WHERE kind = 'function'`, primary.ID, taskID).
 					factMatchFns[it.ID] = make(map[int64]string)
 				}
 				factMatchFns[it.ID][fn.ID] = it.Summary
-			}
-			if funcCustomSummary[fn.ID] == "" {
-				funcCustomSummary[fn.ID] = it.Summary
 			}
 		case "intent":
 			if funcState[fn.ID] != "verified" {
@@ -1054,14 +1199,33 @@ LIMIT $3`, primary.ID, int64(fn.VA), rowLimit, taskID)
 		m[id] = append(m[id], val)
 	}
 
-	// Build single-function fact text map (only facts bound uniquely to 1 function contribute to resolved_apis
-	// so multi-function summaries never smear resolved APIs across unrelated functions).
+	// Build single-function fact & finding text maps: only facts/findings bound uniquely to
+	// 1 function contribute to resolved_apis or fallback card summaries so multi-function
+	// task summaries never smear across unrelated function cards (full refs stay in node.Refs).
 	fnSingleFactTexts := make(map[int64][]string)
 	for _, fnMap := range factMatchFns {
 		if len(fnMap) == 1 {
 			for fid, txt := range fnMap {
 				fnSingleFactTexts[fid] = append(fnSingleFactTexts[fid], txt)
 			}
+		}
+	}
+	fnSingleFindingTexts := make(map[int64][]string)
+	for _, fnMap := range findingMatchFns {
+		if len(fnMap) == 1 {
+			for fid, txt := range fnMap {
+				fnSingleFindingTexts[fid] = append(fnSingleFindingTexts[fid], txt)
+			}
+		}
+	}
+	for fid, txts := range fnSingleFindingTexts {
+		if funcCustomSummary[fid] == "" && len(txts) > 0 {
+			funcCustomSummary[fid] = txts[0]
+		}
+	}
+	for fid, txts := range fnSingleFactTexts {
+		if funcCustomSummary[fid] == "" && len(txts) > 0 {
+			funcCustomSummary[fid] = txts[0]
 		}
 	}
 
@@ -1317,6 +1481,7 @@ LIMIT $3`, primary.ID, int64(fn.VA), rowLimit, taskID)
 				libOwner = "crt"
 			}
 		}
+		originClass = promoteAnnotatedSmallUserFunc(originClass, libOwner, origReason, fn.Name, fn.DemangledName, funcAnnotated[fn.ID] || funcRename[fn.ID] != "")
 
 		summary := funcCustomSummary[fn.ID]
 		if summary == "" {
@@ -1938,7 +2103,6 @@ func isCRTBoilerplateFunc(name, demangled string) bool {
 func classifyFunctionOrigin(name, demangled, section string, size uint64, isEntry bool, role string, apis, strs []string, pseudocode string) string {
 	secLower := strings.ToLower(strings.TrimSpace(section))
 	nl := strings.ToLower(strings.TrimSpace(name))
-	dl := strings.ToLower(strings.TrimSpace(demangled))
 
 	if strings.HasPrefix(secLower, ".plt") || secLower == "extern" || secLower == ".idata" ||
 		strings.HasPrefix(nl, "__imp_") || strings.HasPrefix(nl, "_imp_") || strings.HasPrefix(nl, "j_") {
@@ -1952,21 +2116,13 @@ func classifyFunctionOrigin(name, demangled, section string, size uint64, isEntr
 	}
 
 	// Check demangled / symbol namespaces for C++/Rust/Go/CRT libraries
-	combinedSym := nl + " " + dl
-	for _, libPrefix := range []string{
-		"std::", "core::", "alloc::", "tokio::", "serde", "tauri::", "wry::", "tao::",
-		"glib::", "gio::", "gtk::", "webkit", "v8::", "hyper::", "reqwest::", " futures",
-		"rust_begin_unwind", "__rust_", "_zn3std", "_zn4core", "_zn5alloc",
-		"__libc_", "_dl_", "__pthread_", "__gi_", "_unwind_", "__cxa_",
-		"runtime.", "reflect.", "syscall.", "sync.", "fmt.", "__scrt_", "__security_",
-	} {
-		if strings.Contains(combinedSym, libPrefix) {
-			return "native_lib"
-		}
+	if isKnownLibNamespace(name, demangled) {
+		return "native_lib"
 	}
 
-	// Structural & semantic classification for stripped binaries
-	if role == "Refcount / Cleanup" || size <= 36 {
+	// Structural & semantic classification for stripped binaries.
+	// Note: size == 0 means unknown/unspecified size (e.g. manual symbol imports), NOT a tiny thunk.
+	if role == "Refcount / Cleanup" || (size > 0 && size <= 36) {
 		return "native_lib"
 	}
 	joinedStrs := strings.ToLower(strings.Join(strs, " "))
@@ -2040,9 +2196,45 @@ func inferFunctionRole(name string, size uint64, isEntry bool, outDegree int, ap
 	}
 }
 
+func isKnownLibNamespace(name, demangled string) bool {
+	combinedSym := strings.ToLower(strings.TrimSpace(name)) + " " + strings.ToLower(strings.TrimSpace(demangled))
+	for _, libPrefix := range []string{
+		"std::", "core::", "alloc::", "tokio::", "serde", "tauri::", "wry::", "tao::",
+		"glib::", "gio::", "gtk::", "webkit", "v8::", "hyper::", "reqwest::", " futures",
+		"rust_begin_unwind", "__rust_", "_zn3std", "_zn4core", "_zn5alloc",
+		"__libc_", "_dl_", "__pthread_", "__gi_", "_unwind_", "__cxa_",
+		"runtime.", "reflect.", "syscall.", "sync.", "fmt.", "__scrt_", "__security_",
+	} {
+		if strings.Contains(combinedSym, libPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// promoteAnnotatedSmallUserFunc restores "user" origin when a small (<= 36 B) custom helper
+// was heuristically bucketed into "native_lib" without any observed library/CRT ownership
+// and an analyst explicitly annotated or renamed it.
+func promoteAnnotatedSmallUserFunc(originClass, libOwner, origReason, name, demangled string, annotated bool) string {
+	if originClass != "native_lib" || !annotated {
+		return originClass
+	}
+	if libOwner != "" || origReason != "" {
+		return originClass
+	}
+	if isCRTBoilerplateFunc(name, demangled) || isKnownLibNamespace(name, demangled) {
+		return originClass
+	}
+	return "user"
+}
+
 func synthesizeFunctionSummary(name string, va, size uint64, role string, apis, strs []string, outDeg, inDeg int) string {
 	var parts []string
-	parts = append(parts, fmt.Sprintf("%s @ VA 0x%x (%d B)", role, va, size))
+	if size > 0 {
+		parts = append(parts, fmt.Sprintf("%s @ VA 0x%x (%d B)", role, va, size))
+	} else {
+		parts = append(parts, fmt.Sprintf("%s @ VA 0x%x", role, va))
+	}
 	if len(apis) > 0 {
 		limit := min(len(apis), 4)
 		parts = append(parts, "calls API: "+strings.Join(apis[:limit], ", "))
@@ -2342,6 +2534,7 @@ func (d *DB) EnrichRESymbol(taskID int64, art *re.Artifact, s *re.Symbol) {
 					}
 				}
 			}
+			s.OriginClass = promoteAnnotatedSmallUserFunc(s.OriginClass, s.LibraryOwner, s.OriginReason, s.Name, s.DemangledName, s.Annotated || s.RenamedTo != "")
 		}
 	}
 
@@ -2421,6 +2614,7 @@ func (d *DB) EnrichRESymbol(taskID int64, art *re.Artifact, s *re.Symbol) {
 			}
 		}
 	}
+	s.OriginClass = promoteAnnotatedSmallUserFunc(s.OriginClass, s.LibraryOwner, s.OriginReason, s.Name, s.DemangledName, s.Annotated || s.RenamedTo != "")
 }
 
 // ListRESymbolsCatalog returns classified, AI-state-enriched functions & symbols for an

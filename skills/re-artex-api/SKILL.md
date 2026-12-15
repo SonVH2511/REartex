@@ -10,7 +10,7 @@ Read this manual instead of browsing Go source files when driving a REartex task
 ## 1. Fastest Ways to Drive REartex
 
 ### Option A — REartex MCP Server (`reartex-mcp`, Recommended)
-Connect `reartex-mcp` (compiled from `cmd/reartex-mcp`) over stdio in your MCP client config so all 29 REartex tools appear with typed JSON Schemas and zero URL/field guessing:
+Connect `reartex-mcp` (compiled from `cmd/reartex-mcp`) over stdio in your MCP client config so all 30 REartex tools appear with typed JSON Schemas and zero URL/field guessing:
 
 ```json
 {
@@ -61,10 +61,11 @@ Set `ARTEX_URL` (default `http://127.0.0.1:8787`) and `ARTEX_TOKEN` (or `ARTEX_U
 5. **Run verification on the REartex backend**:
    - Synchronous: `POST /api/tasks/{id}/re/solve` -> returns `activity_id` with `backend_executed` provenance.
    - Long-running (>60s): `POST /api/tasks/{id}/re/solve/jobs` (600–3600s, checkpointed via `ARTEX_CHECKPOINT_DIR` / `ARTEX_CHECKPOINT_FILE`; exclusive lock per `(task_id, checkpoint_key)` shared with sync `/re/solve`, which returns HTTP `409` on collision).
-6. **Persist coordinates & structured knowledge incrementally (~every 10–15 turns)**:
-   - Import symbols/xrefs (`POST /api/tasks/{id}/re/artifacts/{aid}/import`) — isolated to the current task by default; `va`/`rva`/`file_offset`/`from_va`/`to_va` accept **either** `"0x..."` hex strings or `uint64` integers everywhere.
+6. **Persist unpacked child artifacts, complete call-graph imports & structured knowledge incrementally (after every major milestone / ~10–15 turns)**:
+   - **Unpacked child binaries**: After statically unpacking or decrypting a packed executable, reconstruct a loadable unpacked binary (PE/ELF/DEX) when feasible and register it as a child artifact (either by writing it into `ARTEX_EXTRACT_DIR` inside `/re/solve`, or via `POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack`), then run an integrated analyzer (`ida`/`ghidra`/`rizin`/`jadx`/`llvm-objdump`) on that unpacked child artifact so Byte viewer, Strings, Functions & annotations, and Call Map operate on the real unpacked image instead of packed bytes.
+   - **Complete symbol + xref imports**: When calling `POST /api/tasks/{id}/re/artifacts/{aid}/import` (isolated to the current task by default; `va`/`rva`/`file_offset`/`from_va`/`to_va` accept **either** `"0x..."` hex strings or `uint64` integers), always include caller→callee `xrefs[]`, function `size`, and `disasm`/`pseudocode` when available, and resolve any returned `warnings` — importing function names with 0 `xrefs` leaves Call Map as disconnected cards.
    - Annotate key addresses (`POST /api/tasks/{id}/re/annotations`).
-   - Record facts (`POST /api/tasks/{id}/brain/facts`, append-only):
+   - Record facts (`POST /api/tasks/{id}/brain/facts`, append-only) at each major milestone (after unpacking, after solving/verifying each stage) rather than holding all progress only in local scripts until the very end:
      - Always pass `activity_id` from `/re/solve` or `/analyze` for `backend_executed` tier.
      - Always pass `structured` JSON + `model_ref` on `fact_type="math_model"`.
      - Always pass `scope` JSON with exact tested bounds/variants on `fact_type="dead_end"`.

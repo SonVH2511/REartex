@@ -3646,7 +3646,7 @@ function BinaryTopologyInner({
                 className="flex items-center justify-between rounded-md border px-2.5 py-1.5 hover:bg-accent"
               >
                 <span className="flex items-center gap-1.5">
-                  <PlugZap className="size-3.5 text-fuchsia-500" />
+                  <PlugZap className="size-3.5 text-pink-500" />
                   {t("External APIs & strings")}
                 </span>
                 <Badge variant={showExternalSurface ? "default" : "outline"} className="text-[10px]">
@@ -3661,7 +3661,7 @@ function BinaryTopologyInner({
                 title={arch.focusAnalyzedActive ? t("Turn on Unanalyzed helpers to browse linked libraries") : undefined}
               >
                 <span className="flex items-center gap-1.5">
-                  <Layers className="size-3.5 text-cyan-500" />
+                  <Layers className="size-3.5 text-violet-500" />
                   {t("Linked libraries")}
                 </span>
                 <Badge variant={includeNativeLibs ? "default" : "outline"} className="text-[10px]">

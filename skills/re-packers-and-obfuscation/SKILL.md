@@ -101,6 +101,10 @@ dumped = bytes(mu.mem_read(sec0_lo, sec0_hi - sec0_lo))
 open(os.path.join(out_dir, "unpacked_sec0.bin"), "wb").write(dumped)
 ```
 
+> **Reconstruct & Register the Unpacked Executable (Do Not Stop at Raw Section Dumps):**
+> Whenever static unpacking recovers the original PE/ELF/DEX sections (and optionally OEP/IAT), **rebuild a loadable unpacked image** (e.g., rewrite the PE headers with each unpacked section's `PointerToRawData = VirtualAddress`, `SizeOfRawData = len(sec)`, updated `AddressOfEntryPoint`, and stripped/preserved extra sections) and register it as a child artifact of the packed binary — either by writing the rebuilt `.exe`/`.dll`/`.elf` into `ARTEX_EXTRACT_DIR` inside `/re/solve` or uploading via `POST /api/re/artifacts/upload?task_id=<id>&role=extracted&parent_artifact_id=<packed_aid>&provenance=static_unpack`.
+> Then run an integrated static analyzer (`ida` / `ghidra` / `rizin` / `llvm-objdump`) — or import symbols **with caller->callee `xrefs[]`, `size`, and `disasm`** — on that unpacked child artifact. Stopping at loose `.bin` files on local disk leaves REartex's Byte viewer unmapped, `Functions & annotations` empty, and `Call Map` disconnected.
+
 ### Step 2D: Remote Stagers & Droppers — Safe Passive Stage-N Re-Implementation (NEVER Execute the Dropper!)
 When static analysis of a dropper/stager (`.apk`, `.exe`, `.dll`, `.js`, `.ps1`, `.vbs`, `.hta`, Office macro, or shellcode) reveals that **Stage-N is fetched from a remote staging server** (HTTP/HTTPS, WebSocket, raw TCP, DNS, Telegram, cloud storage) and then decrypted, unzipped, or reflectively loaded into memory:
 

@@ -23,6 +23,17 @@ func (s *Server) reSolverJobs() *re.SolverJobManager {
 	return re.SolverJobManagerForDataDir("")
 }
 
+func (s *Server) taskHasRunningSolverJob(taskID string) bool {
+	if s == nil || s.m == nil {
+		return false
+	}
+	tid, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || tid <= 0 {
+		return false
+	}
+	return s.reSolverJobs().HasRunning(tid)
+}
+
 func (s *Server) collectTaskBlobMap(pg *db.DB, blobs *re.BlobStore, taskID, requestedArtID int64) (map[string]string, []int64, string, int64, error) {
 	arts, err := pg.ListTaskArtifacts(taskID)
 	if err != nil {

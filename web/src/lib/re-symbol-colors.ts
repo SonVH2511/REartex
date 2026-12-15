@@ -2,8 +2,8 @@
 // Strictly separates real disassembler function & symbol origins:
 //   - Entry / Export    → Emerald (main, _start, DllMain, JNI_OnLoad, Android lifecycle hooks)
 //   - User Function     → Blue / Sky (regular application functions: sub_*, app methods)
-//   - Native / Lib      → Cyan / Teal (FLIRT static libs, linked libraries, JNI native, stdlib)
-//   - API / Import      → Fuchsia / Pink (IAT / PLT imports, OS APIs, dynamically resolved APIs)
+//   - Native / Lib      → Violet (FLIRT static libs, linked libraries, JNI native, stdlib)
+//   - API / Import      → Pink (IAT / PLT imports, OS APIs, dynamically resolved APIs)
 //   - Data / String     → Amber (strings, manifest XML, data tables)
 
 import {
@@ -72,24 +72,24 @@ export const DISASM_COLOR_META: Record<DisasmSymbolKind, DisasmColorMeta> = {
     label: t("Native / Linked Lib"),
     shortLabel: t("Native / Lib"),
     icon: Layers,
-    iconBg: "bg-cyan-500/15 border border-cyan-500/30",
-    iconText: "text-cyan-600 dark:text-cyan-400",
-    dot: "bg-cyan-500",
-    text: "text-cyan-700 dark:text-cyan-300",
-    chip: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
-    hex: "#06b6d4",
+    iconBg: "bg-violet-500/15 border border-violet-500/30",
+    iconText: "text-violet-600 dark:text-violet-400",
+    dot: "bg-violet-500 dark:bg-violet-400",
+    text: "text-violet-700 dark:text-violet-300",
+    chip: "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+    hex: "#8b5cf6",
   },
   dynamic_api: {
     kind: "dynamic_api",
     label: t("API / Import"),
     shortLabel: t("API / Import"),
     icon: PlugZap,
-    iconBg: "bg-fuchsia-500/15 border border-fuchsia-500/30",
-    iconText: "text-fuchsia-600 dark:text-fuchsia-400",
-    dot: "bg-fuchsia-500",
-    text: "text-fuchsia-700 dark:text-fuchsia-400",
-    chip: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-400",
-    hex: "#d946ef",
+    iconBg: "bg-pink-500/15 border border-pink-500/30",
+    iconText: "text-pink-600 dark:text-pink-400",
+    dot: "bg-pink-500 dark:bg-pink-400",
+    text: "text-pink-700 dark:text-pink-300",
+    chip: "border-pink-500/30 bg-pink-500/10 text-pink-700 dark:text-pink-300",
+    hex: "#ec4899",
   },
   string: {
     kind: "string",

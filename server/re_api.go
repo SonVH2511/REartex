@@ -144,6 +144,19 @@ func (s *Server) reUploadArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 		taskID = tid
 	}
+	var parentArtifactID int64
+	rawParent := strings.TrimSpace(r.URL.Query().Get("parent_artifact_id"))
+	if rawParent == "" && r.MultipartForm != nil {
+		rawParent = strings.TrimSpace(r.FormValue("parent_artifact_id"))
+	}
+	if rawParent != "" {
+		pid, err := strconv.ParseInt(rawParent, 10, 64)
+		if err != nil || pid <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid parent_artifact_id")
+			return
+		}
+		parentArtifactID = pid
+	}
 	var companyID *int64
 	if rawCID := strings.TrimSpace(r.URL.Query().Get("company_id")); rawCID != "" {
 		if cid, err := strconv.ParseInt(rawCID, 10, 64); err == nil && cid > 0 {
@@ -151,10 +164,26 @@ func (s *Server) reUploadArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	role := strings.TrimSpace(r.URL.Query().Get("role"))
-	saved, err := pg.UpsertREArtifact(inspected, taskID, role, "operator_upload", companyID)
+	if role == "" && r.MultipartForm != nil {
+		role = strings.TrimSpace(r.FormValue("role"))
+	}
+	provenance := strings.TrimSpace(r.URL.Query().Get("provenance"))
+	if provenance == "" && r.MultipartForm != nil {
+		provenance = strings.TrimSpace(r.FormValue("provenance"))
+	}
+	if provenance == "" {
+		provenance = "operator_upload"
+	}
+	saved, err := pg.UpsertREArtifact(inspected, taskID, role, provenance, companyID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if taskID > 0 && parentArtifactID > 0 && saved != nil && saved.ID != parentArtifactID {
+		if err := pg.SetTaskArtifactParent(taskID, saved.ID, parentArtifactID); err == nil {
+			pCopy := parentArtifactID
+			saved.ParentArtifact = &pCopy
+		}
 	}
 	writeJSON(w, http.StatusCreated, saved)
 }
@@ -919,7 +948,53 @@ func (s *Server) reImportArtifactAnalysis(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if rec != nil {
+		rec.Warnings = buildAnalysisImportWarnings(bundle)
+	}
 	writeJSON(w, http.StatusCreated, rec)
+}
+
+func buildAnalysisImportWarnings(bundle *re.ImportedAnalysisBundle) []string {
+	if bundle == nil {
+		return nil
+	}
+	var fnCount, zeroSizeCount, noCodeCount int
+	for _, sym := range bundle.Symbols {
+		kind := strings.ToLower(strings.TrimSpace(sym.Kind))
+		if kind != "" && kind != "function" {
+			continue
+		}
+		fnCount++
+		if sym.Size == 0 {
+			zeroSizeCount++
+		}
+		if strings.TrimSpace(sym.Disasm) == "" && strings.TrimSpace(sym.Pseudocode) == "" {
+			noCodeCount++
+		}
+	}
+	if fnCount == 0 {
+		return nil
+	}
+	var warnings []string
+	if len(bundle.Xrefs) == 0 {
+		warnings = append(warnings, fmt.Sprintf(
+			"imported %d function symbol(s) with 0 xrefs: Call Map will render disconnected function cards until caller->callee xrefs[] are included or an integrated static analyzer (ida/ghidra/rizin/jadx/llvm-objdump) is run on the unpacked artifact",
+			fnCount,
+		))
+	}
+	if zeroSizeCount == fnCount {
+		warnings = append(warnings, fmt.Sprintf(
+			"all %d imported function symbol(s) have size=0: include function byte sizes when available for accurate function bounds and attribution",
+			fnCount,
+		))
+	}
+	if noCodeCount == fnCount {
+		warnings = append(warnings, fmt.Sprintf(
+			"imported %d function symbol(s) without disasm or pseudocode: Functions & annotations code view will stay empty unless disasm/pseudocode is supplied or an analyzer pass is run on an unpacked child artifact",
+			fnCount,
+		))
+	}
+	return warnings
 }
 
 func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {

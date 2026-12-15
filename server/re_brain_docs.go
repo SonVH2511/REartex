@@ -723,8 +723,30 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 		{
 			Group:       "RE Artifacts, Symbols, Xrefs & Annotations",
 			Method:      "POST",
+			Path:        "/api/re/artifacts/upload",
+			Summary:     "Upload a binary/unpacked artifact (raw bytes or multipart 'file') into the quarantine vault and attach it to a task (optionally linked via parent_artifact_id)",
+			QueryParams: []string{"task_id=<id>", "filename=<name>", "role=primary|extracted|companion", "parent_artifact_id=<aid>", "provenance=<tag>"},
+			RequestSchema: oaObj(map[string]any{
+				"file":               oaStr("Multipart file upload field (or send raw binary body with ?filename=...)"),
+				"parent_artifact_id": oaInt("Optional parent artifact ID (query or form field) to link unpacked child lineage", 60),
+				"role":               oaStr("Optional role: primary | extracted | companion", "extracted"),
+				"provenance":         oaStr("Optional provenance tag (e.g. static_unpack)", "static_unpack"),
+			}),
+			ResponseStatus: "201",
+			ResponseSchema: oaObj(map[string]any{
+				"id":                 oaInt("Created/attached artifact ID", 61),
+				"filename":           oaStr("Artifact filename", "sample_unpacked.exe"),
+				"format":             oaStr("Detected binary format (pe|elf|macho|dex|apk|raw-binary)", "pe"),
+				"size":               oaInt("Byte size", 409600),
+				"sha256":             oaStr("SHA-256 hex digest"),
+				"parent_artifact_id": oaInt("Linked parent artifact ID when provided", 60),
+			}, "id", "filename", "format", "sha256"),
+		},
+		{
+			Group:       "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:      "POST",
 			Path:        "/api/tasks/{id}/re/artifacts/{aid}/import",
-			Summary:     "Import task-scoped symbols/functions/xrefs JSON (default isolated to this task; pass ?shared=1 for shared baseline)",
+			Summary:     "Import task-scoped symbols/functions/xrefs JSON (default isolated to this task; pass ?shared=1 for shared baseline; inspect warnings for missing xrefs/size/disasm)",
 			QueryParams: []string{"provider=external-static|rizin|ida|ghidra", "shared=0|1"},
 			RequestSchema: oaObj(map[string]any{
 				"provider": oaStr("Provider tag", "external-static"),
@@ -764,6 +786,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"artifact_id": oaInt("Artifact ID", 43),
 				"provider":    oaStr("Provider", "external-static"),
 				"summary":     map[string]any{"type": "object"},
+				"warnings":    oaArr(oaStr("Import completeness warning"), "Warnings if function symbols were imported without xrefs, sizes, or disasm/pseudocode"),
 			}, "id", "artifact_id", "provider"),
 		},
 		{
@@ -889,7 +912,7 @@ func renderBrainDocsMarkdown() string {
 ## 1. Choose Your Interface
 1. **MCP Server (Recommended — native typed tool schemas, zero guessing)**:
    Run ` + "`reartex-mcp.exe`" + ` (built from ` + "`./cmd/reartex-mcp`" + `) over stdio with env vars ` + "`ARTEX_URL`" + ` (` + "`http://127.0.0.1:8787`" + `) and ` + "`ARTEX_TOKEN`" + ` (or ` + "`ARTEX_USER`" + ` + ` + "`ARTEX_PASS`" + `).
-   All 29 REartex tools (` + "`reartex_handoff`" + `, ` + "`reartex_list_activities`" + `, ` + "`reartex_get_activity`" + `, ` + "`reartex_record_fact`" + `, ` + "`reartex_set_flow`" + `, ` + "`reartex_run_solve`" + `, ` + "`reartex_job_start`" + `, ` + "`reartex_annotate`" + `, ` + "`reartex_import_analysis`" + `, ` + "`reartex_record_finding`" + `, ` + "`reartex_prove_goal`" + `, ...) expose full JSON Schemas and resources (` + "`reartex://docs/api`" + `, ` + "`reartex://docs/openapi`" + `, ` + "`reartex://skills/<name>`" + `).
+   All 30 REartex tools (` + "`reartex_handoff`" + `, ` + "`reartex_list_activities`" + `, ` + "`reartex_get_activity`" + `, ` + "`reartex_extract_archive`" + `, ` + "`reartex_record_fact`" + `, ` + "`reartex_set_flow`" + `, ` + "`reartex_run_solve`" + `, ` + "`reartex_job_start`" + `, ` + "`reartex_annotate`" + `, ` + "`reartex_import_analysis`" + `, ` + "`reartex_record_finding`" + `, ` + "`reartex_prove_goal`" + `, ...) expose full JSON Schemas and resources (` + "`reartex://docs/api`" + `, ` + "`reartex://docs/openapi`" + `, ` + "`reartex://skills/<name>`" + `).
 2. **1-Line Stdlib CLI (` + "`scripts/reartex_cli.py`" + `)**:
    Commands: ` + "`docs`" + `, ` + "`tasks`" + `, ` + "`handoff`" + `, ` + "`solver-env`" + `, ` + "`skill`" + `, ` + "`list-activities`" + `, ` + "`get-activity`" + `, ` + "`log-activity`" + `, ` + "`log-fact`" + `, ` + "`log-finding`" + `, ` + "`run-solve`" + `, ` + "`job-start`" + `, ` + "`job-status`" + `, ` + "`job-cancel`" + `, ` + "`job-resume`" + `, ` + "`get-flow`" + `, ` + "`set-flow`" + `, ` + "`annotate`" + `, ` + "`import-analysis`" + `, ` + "`update-intent`" + `.
 3. **Raw HTTP API**:
@@ -900,10 +923,12 @@ func renderBrainDocsMarkdown() string {
    - To inspect the exact original output (` + "`detail`" + `, ` + "`metadata`" + `, ` + "`execution_origin`" + `) of any prior ` + "`provenance_activity_id`" + `, call ` + "`reartex_get_activity`" + ` (or ` + "`GET /api/tasks/{id}/brain/activity/{aid}`" + `) — strictly read-only, creates no new activity.
 2. **Load Matching Skills**: ` + "`GET /api/skills/re-methodology/files/SKILL.md`" + ` (and ` + "`re-solvers-and-crypto`" + `, ` + "`re-vm-and-bytecode`" + `, ` + "`re-packers-and-obfuscation`" + ` as needed).
 3. **Open an Intent**: ` + "`POST /api/tasks/{id}/brain/intents`" + ` (` + "`state: \"running\"`" + `). When finished or blocked, ` + "`PATCH /api/tasks/{id}/brain/intents/{iid}`" + ` with ` + "`done`" + ` or ` + "`blocked`" + ` + ` + "`blocked_reason`" + `.
-4. **Analyze & Verify on Backend**:
+4. **Analyze, Unpack & Verify on Backend**:
    - Inspect artifacts/bytes/strings/symbols/xrefs via ` + "`GET /api/tasks/{id}/re/artifacts/...`" + ` or run static providers via ` + "`POST .../analyze`" + `.
-   - Import external static symbols/xrefs via ` + "`POST .../import`" + ` (isolated to this task by default; ` + "`va`" + `/` + "`from_va`" + `/` + "`to_va`" + ` accept hex strings or ` + "`uint64`" + `).
+   - After statically unpacking/decrypting a packed executable, reconstruct a loadable unpacked binary (PE/ELF/DEX) when feasible and register it as a child artifact (either via ` + "`ARTEX_EXTRACT_DIR`" + ` inside ` + "`/re/solve`" + ` or ` + "`POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}`" + `), then run an integrated analyzer (` + "`ida`" + `/` + "`ghidra`" + `/` + "`rizin`" + `/` + "`jadx`" + `/` + "`llvm-objdump`" + `) on that unpacked child artifact so Byte viewer, Functions & annotations, and Call Map work on real unpacked code/data.
+   - When importing external static analysis via ` + "`POST .../import`" + ` (isolated to this task by default; ` + "`va`" + `/` + "`from_va`" + `/` + "`to_va`" + ` accept hex strings or ` + "`uint64`" + `), always include caller->callee ` + "`xrefs[]`" + `, function byte ` + "`size`" + `, and ` + "`disasm`" + `/` + "`pseudocode`" + ` when available, and check the returned ` + "`warnings`" + ` array.
    - Run critical verification / solver scripts on backend via ` + "`POST /api/tasks/{id}/re/solve`" + ` (sync) or ` + "`POST /api/tasks/{id}/re/solve/jobs`" + ` (async checkpointed) to earn ` + "`backend_executed`" + ` provenance + ` + "`activity_id`" + `.
+   - Checkpoint verified milestones incrementally onto REartex (after unpacking, after each solved/verified stage) rather than holding all state locally until the end.
 5. **Annotate Coordinates**: ` + "`POST /api/tasks/{id}/re/annotations`" + ` (` + "`va`" + ` accepts hex string or ` + "`uint64`" + `; returns ` + "`id`" + ` for ` + "`annotation:<id>`" + `).
 6. **Record Structured Facts** (append-only): ` + "`POST /api/tasks/{id}/brain/facts`" + `
    - Always pass ` + "`activity_id`" + ` from ` + "`/re/solve`" + ` or ` + "`/analyze`" + ` for ` + "`backend_executed`" + ` tier.

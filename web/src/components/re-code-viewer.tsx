@@ -1273,7 +1273,7 @@ export function tokenClassName(kind: TokenKind): string {
     case "func":
       return "text-[#0969da] dark:text-[#58a6ff]";
     case "lib_func":
-      return "text-[#0e7490] dark:text-[#22d3ee]";
+      return "text-[#7c3aed] dark:text-[#a78bfa]";
     case "import_sym":
       return "text-[#d63384] underline decoration-[#d63384]/30 underline-offset-3 hover:decoration-[#d63384] dark:text-[#f472b6] dark:decoration-[#f472b6]/35 dark:hover:decoration-[#f472b6]";
     case "sub_ref":

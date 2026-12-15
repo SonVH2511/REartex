@@ -348,6 +348,7 @@ type AnalysisRecord struct {
 	Analyst         string         `json:"analyst,omitempty"`
 	SharingNotice   string         `json:"sharing_notice,omitempty"`
 	Summary         map[string]any `json:"summary,omitempty"`
+	Warnings        []string       `json:"warnings,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
 }
 

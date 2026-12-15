@@ -828,6 +828,21 @@ func (m *SolverJobManager) RunningCount() int {
 	return count
 }
 
+// HasRunning reports whether taskID currently has at least one running async solver job.
+func (m *SolverJobManager) HasRunning(taskID int64) bool {
+	if m == nil || taskID <= 0 {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, r := range m.jobs {
+		if r != nil && r.job != nil && r.job.TaskID == taskID && r.job.Status == SolverJobStatusRunning {
+			return true
+		}
+	}
+	return false
+}
+
 // Cancel terminates a running solver job while keeping all saved checkpoint files intact.
 func (m *SolverJobManager) Cancel(taskID int64, jobID string) (*SolverJob, error) {
 	m.mu.RLock()
