@@ -40,8 +40,6 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 - **Windows silent subprocesses & live task status**: hid child console windows (`CREATE_NO_WINDOW`) across static analyzers, Python/WSL solvers, archive extraction, and report exporters on Windows; kept task status `running` while external-brain workflows or background solver jobs execute; and added `paused: true` support on task creation.
 - **Archive extraction, unpacked child lineage & import diagnostics**: exposed `POST /api/tasks/{id}/re/artifacts/{aid}/extract` + MCP tool `reartex_extract_archive` (30 MCP tools), added `parent_artifact_id`/`provenance` support on `POST /api/re/artifacts/upload`, added completeness `warnings[]` on `POST /api/tasks/{id}/re/artifacts/{aid}/import` (missing `xrefs`, `size=0`, or missing `disasm`/`pseudocode`), and updated RE API docs/skills for unpacked child workflows.
 
-[![Desktop layout showing the evidence map, linked records and review counts](docs/images/reartex/analysis-coverage.png)](docs/images/reartex/analysis-coverage.png)
-
 ## Quick start
 
 **Want the Windows app?** Go to [Windows desktop](#windows-desktop). **Already running REartex?** [Create your first task](#first-task).
@@ -114,7 +112,13 @@ The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` 
 
 ## Screenshots
 
-Click an image to inspect it at full resolution. The [desktop layout above](#latest-release) is a browser preview of the Windows interface. The screenshots show a recorded demo task with sample names. Answers and local installation paths are hidden. The smaller examples use the DLL from the quick start.
+Click an image to inspect it at full resolution. The screenshots show a recorded demo task with sample names. Answers and local installation paths are hidden. The smaller examples use the DLL from the quick start.
+
+### Analysis Coverage
+
+Desktop layout preview showing the evidence map, linked records, and review counts.
+
+[![Desktop layout showing the evidence map, linked records and review counts](docs/images/reartex/analysis-coverage.png)](docs/images/reartex/analysis-coverage.png)
 
 ### Execution Flow
 
