@@ -380,7 +380,7 @@ func RenderPoCToPNG(ctx context.Context, payload PoCCapturePayload, renderBaseUR
 		return nil, 0, 0, fmt.Errorf("%w: python interpreter not found", ErrPoCRendererUnavailable)
 	}
 
-	tmpDir, err := os.MkdirTemp("", "artex-poc-png-*")
+	tmpDir, err := MkdirScratch("artex-poc-png-*")
 	if err != nil {
 		return nil, 0, 0, err
 	}

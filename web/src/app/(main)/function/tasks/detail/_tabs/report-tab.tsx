@@ -63,6 +63,7 @@ import {
 import type {
   REClientReport,
   REFlowGraph,
+  REFlowTopologyDiagnostics,
   REIOC,
   REMalwareDossier,
   REReportSourceStatus,
@@ -198,6 +199,12 @@ export function ReportTab({
   const [flowSvg, setFlowSvg] = React.useState<string>("");
   const [flowJsonText, setFlowJsonText] = React.useState<string>("");
   const [savingFlow, setSavingFlow] = React.useState(false);
+  const [seedingFlow, setSeedingFlow] = React.useState(false);
+  const [hasReportFlow, setHasReportFlow] = React.useState(false);
+  const [hasExecutionFlow, setHasExecutionFlow] = React.useState(false);
+  const [reportFlowSourceChanged, setReportFlowSourceChanged] = React.useState(false);
+  const [reportFlowTopology, setReportFlowTopology] = React.useState<REFlowTopologyDiagnostics | null>(null);
+  const [confirmOverwriteSeed, setConfirmOverwriteSeed] = React.useState(false);
 
   // Client report composer state — separated cleanly into saved snapshot vs live editor.
   // Live unsaved edits are mirrored in the volatile per-(account, taskId) session store so
@@ -248,6 +255,11 @@ export function ReportTab({
       line?: number;
       reason: string;
     }>;
+  } | null>(null);
+  const [citationAlert, setCitationAlert] = React.useState<{
+    kind: "docx" | "zip";
+    message: string;
+    issues: Array<{ kind: string; line?: number; ref?: string; message: string }>;
   } | null>(null);
   const [draftPreview, setDraftPreview] = React.useState<{
     taskId: string;
@@ -454,6 +466,7 @@ export function ReportTab({
     setConflictState(null);
     setAssetChangedAlert(null);
     setUnapprovedMediaAlert(null);
+    setCitationAlert(null);
   }, []);
 
   // Authenticated blob URLs for previewing flow & PoC images inside Markdown & Gallery
@@ -516,9 +529,14 @@ export function ReportTab({
       const reqSeq = ++dossierReqSeqRef.current;
       const startMutationSeq = savedMutationSeqRef.current;
       try {
-        const [d, fgResp] = await Promise.all([
+        const [d, rfResp, fallbackFgResp] = await Promise.all([
           api.reGetMalwareDossier(reqTaskId),
-          api.reGetFlowGraph(reqTaskId).catch(() => ({ flow_graph: null, svg: "" })),
+          typeof api.reGetReportFlow === "function"
+            ? api.reGetReportFlow(reqTaskId).catch(() => null)
+            : Promise.resolve(null),
+          typeof api.reGetFlowGraph === "function"
+            ? api.reGetFlowGraph(reqTaskId).catch(() => ({ flow_graph: null, svg: "" }))
+            : Promise.resolve(null),
         ]);
         // Drop responses belonging to a previous task or superseded by a newer dossier fetch.
         if (reqTaskId !== activeTaskIdRef.current || reqSeq < latestDossierSeqRef.current) {
@@ -527,10 +545,17 @@ export function ReportTab({
         latestDossierSeqRef.current = reqSeq;
         setSourceLoadError(null);
         setDossier(d);
-        setFlowSvg(fgResp.svg || "");
+        const activeRF = rfResp?.report_flow ?? null;
+        setHasReportFlow(Boolean(activeRF));
+        setHasExecutionFlow(Boolean(rfResp?.has_execution_flow || fallbackFgResp?.flow_graph));
+        setReportFlowSourceChanged(Boolean(rfResp?.source_changed || activeRF?.source_changed));
+        setReportFlowTopology(rfResp?.topology ?? activeRF?.topology ?? null);
+        setFlowSvg((activeRF ? rfResp?.svg : fallbackFgResp?.svg) || "");
         if (!flowUserEditedRef.current) {
-          if (fgResp.flow_graph) {
-            setFlowJsonText(JSON.stringify(fgResp.flow_graph, null, 2));
+          if (activeRF?.graph) {
+            setFlowJsonText(JSON.stringify(activeRF.graph, null, 2));
+          } else if (fallbackFgResp?.flow_graph) {
+            setFlowJsonText(JSON.stringify(fallbackFgResp.flow_graph, null, 2));
           } else {
             setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
           }
@@ -662,10 +687,16 @@ export function ReportTab({
       });
       setFlowSvg("");
       setFlowJsonText("");
+      setHasReportFlow(false);
+      setHasExecutionFlow(false);
+      setReportFlowSourceChanged(false);
+      setReportFlowTopology(null);
+      setConfirmOverwriteSeed(false);
       setEmptyExportAlert(null);
       setConflictState(null);
       setAssetChangedAlert(null);
       setUnapprovedMediaAlert(null);
+      setCitationAlert(null);
       setDraftPreview(null);
       setMissingMediaAlert(null);
       setSourceLoadError(null);
@@ -782,7 +813,10 @@ export function ReportTab({
     return clientMd.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (full, alt, target) => {
       const clean = String(target).trim();
       const base = clean.split("/").pop() || clean;
-      if ((base === "flow.png" || base === "flow.svg") && flowSvgBlobUrl) {
+      if (
+        (base === "flow.png" || base === "flow.svg" || base === "report_flow.png" || base === "report_flow.svg") &&
+        flowSvgBlobUrl
+      ) {
         return `![${alt}](${flowSvgBlobUrl})`;
       }
       if (pocUrls[base]) {
@@ -824,6 +858,15 @@ export function ReportTab({
       missing_images?: Array<{ alt: string; target: string; line: number; reason: string }>;
       asset_warnings?: string[];
       embedded_count?: number;
+      citation_audit?: {
+        ok?: boolean;
+        unresolved_numbers?: number[];
+        raw_internal_tokens?: string[];
+        broken_internal_refs?: string[];
+        missing_in_export?: number[];
+        export_discrepancies?: string[];
+        issues?: Array<{ kind: string; line?: number; ref?: string; message: string }>;
+      };
     };
   };
 
@@ -922,6 +965,7 @@ export function ReportTab({
     setConflictState(null);
     setAssetChangedAlert(null);
     setUnapprovedMediaAlert(null);
+    setCitationAlert(null);
     setDraftPreview(null);
     toast.success(t("Draft applied to editor (review and click Save to persist)"));
   }
@@ -1119,6 +1163,7 @@ export function ReportTab({
       setConflictState(null);
       setAssetChangedAlert(null);
       setUnapprovedMediaAlert(null);
+      setCitationAlert(null);
       toast.success(
         mode === "draft"
           ? kind === "docx"
@@ -1145,6 +1190,36 @@ export function ReportTab({
           currentReport: err.payload.current_client_report ?? null,
         });
         toast.error(t("Export blocked: another session modified the saved report."));
+      } else if (
+        err.status === 422 &&
+        (err.payload?.code === "invalid_report_citations" || err.payload?.code === "missing_export_citations")
+      ) {
+        const audit = err.payload.citation_audit;
+        const issues: Array<{ kind: string; line?: number; ref?: string; message: string }> =
+          audit?.issues && audit.issues.length > 0
+            ? audit.issues
+            : [
+                ...(audit?.unresolved_numbers ?? []).map((n) => ({
+                  kind: "unresolved_number",
+                  ref: `[${n}]`,
+                  message: `Citation [${n}] has no matching entry in the reference table`,
+                })),
+                ...(audit?.raw_internal_tokens ?? []).map((tok) => ({
+                  kind: "raw_internal_token",
+                  ref: tok,
+                  message: `Unrendered internal reference ${tok} remains in body prose`,
+                })),
+                ...(audit?.export_discrepancies ?? []).map((msg) => ({
+                  kind: "export_discrepancy",
+                  message: msg,
+                })),
+              ];
+        setCitationAlert({
+          kind,
+          message: err.payload.error || err.message,
+          issues,
+        });
+        toast.error(t("Export blocked: broken or missing citations — fix the highlighted lines or export a draft."));
       } else if (err.status === 422 && err.payload?.code === "unapproved_evidence_media") {
         setUnapprovedMediaAlert({
           kind,
@@ -1354,19 +1429,61 @@ export function ReportTab({
     }
   }
 
-  async function handleSaveFlow() {
+  async function handleSaveFlow(opts?: { acknowledgeSourceChange?: boolean }) {
     setSavingFlow(true);
     try {
       const parsed = JSON.parse(flowJsonText) as REFlowGraph;
-      const res = await api.reSaveFlowGraph(taskId, parsed);
+      const res = await api.reSaveReportFlow(taskId, parsed, {
+        acknowledgeSourceChange: opts?.acknowledgeSourceChange,
+      });
       setFlowSvg(res.svg);
+      setHasReportFlow(true);
+      setReportFlowSourceChanged(Boolean(res.source_changed));
+      setReportFlowTopology(res.topology ?? res.report_flow?.topology ?? null);
+      setConfirmOverwriteSeed(false);
       flowUserEditedRef.current = false;
-      toast.success(t("Infection Flow saved & rendered"));
+      toast.success(
+        opts?.acknowledgeSourceChange
+          ? t("Report Flow edits kept; Execution Flow drift notice dismissed")
+          : t("Report Flow saved & rendered (independent from Execution Flow)"),
+      );
       void loadDossier({ metadataOnly: true });
     } catch (e) {
       toast.error(t("Invalid flow JSON: {error}", { error: (e as Error).message }));
     } finally {
       setSavingFlow(false);
+    }
+  }
+
+  async function handleSeedReportFlow(overwrite = false) {
+    if (hasReportFlow && !overwrite) {
+      setConfirmOverwriteSeed(true);
+      return;
+    }
+    setSeedingFlow(true);
+    try {
+      const res = await api.reSeedReportFlow(taskId, overwrite);
+      setFlowSvg(res.svg);
+      setHasReportFlow(true);
+      setReportFlowSourceChanged(Boolean(res.source_changed));
+      setReportFlowTopology(res.topology ?? res.report_flow?.topology ?? null);
+      setConfirmOverwriteSeed(false);
+      if (res.report_flow?.graph) {
+        setFlowJsonText(JSON.stringify(res.report_flow.graph, null, 2));
+      }
+      flowUserEditedRef.current = false;
+      toast.success(t("Report Flow seeded from Execution Flow (one-way copy)"));
+      void loadDossier({ metadataOnly: true });
+    } catch (e) {
+      const err = e as ClientReportApiError;
+      if (err.status === 409 && err.payload?.code === "report_flow_exists") {
+        setConfirmOverwriteSeed(true);
+        toast.info(t("Report Flow already exists — confirm overwrite to replace current edits."));
+      } else {
+        toast.error(err.message);
+      }
+    } finally {
+      setSeedingFlow(false);
     }
   }
 
@@ -1774,6 +1891,55 @@ export function ReportTab({
               </div>
             )}
 
+            {citationAlert && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Client export blocked: {count} citation issue(s) found", {
+                        count: Math.max(citationAlert.issues.length, 1),
+                      })}
+                    </div>
+                    <p className="text-muted-foreground">{citationAlert.message}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={() => void handleExportClientReport(citationAlert.kind, "draft")}
+                    >
+                      {t("Export draft anyway")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setCitationAlert(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                </div>
+                {citationAlert.issues.length > 0 && (
+                  <ul className="mt-2 space-y-1 font-mono text-[11px] text-foreground">
+                    {citationAlert.issues.map((iss, idx) => (
+                      <li key={`${iss.kind}-${iss.line ?? 0}-${idx}`} className="flex flex-wrap items-center gap-1.5">
+                        {iss.line ? (
+                          <Badge variant="outline" className="border-destructive/40 px-1 py-0 text-[10px]">
+                            L{iss.line}
+                          </Badge>
+                        ) : null}
+                        {iss.ref && <span className="font-semibold">{iss.ref}</span>}
+                        <span>{iss.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
             {unapprovedMediaAlert && (
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -1926,13 +2092,37 @@ export function ReportTab({
             </div>
           </TabsContent>
 
-          {/* 2. Deterministic Infection Flow Diagram (malware-report-flow) */}
+          {/* 2. Decoupled Report Flow Diagram (independent from Binary Topology Execution Flow) */}
           <TabsContent value="flow" className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs text-muted-foreground">
-                {t("Deterministic 1920x1080 SVG/PNG renderer matching malware-report-flow (white/mint/black/red, English labels).")}
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                <span>
+                  {t("Report Flow (independent from Binary Topology Execution Flow — supports swimlanes, branches, substeps & evidence links).")}
+                </span>
+                {reportFlowTopology && (
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {reportFlowTopology.classification}
+                    {reportFlowTopology.fork_stage_ids?.length
+                      ? ` · ${reportFlowTopology.fork_stage_ids.length} fork(s)`
+                      : ""}
+                    {reportFlowTopology.zones?.length
+                      ? ` · ${reportFlowTopology.zones.length} zone(s)`
+                      : ""}
+                  </Badge>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {hasExecutionFlow && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={seedingFlow}
+                    onClick={() => void handleSeedReportFlow(false)}
+                  >
+                    {seedingFlow ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
+                    {t("Seed from Execution Flow")}
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
@@ -1952,30 +2142,28 @@ export function ReportTab({
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() =>
+                      onClick={() => {
+                        const baseEp = hasReportFlow ? "report-flow" : "flow";
+                        const fname = hasReportFlow ? `task_${taskId}_report_flow.svg` : `task_${taskId}_flow.svg`;
                         void api
-                          .reDownloadFile(
-                            `/api/tasks/${encodeURIComponent(taskId)}/re/flow/render.svg?download=1`,
-                            `task_${taskId}_flow.svg`,
-                          )
+                          .reDownloadFile(`/api/tasks/${encodeURIComponent(taskId)}/re/${baseEp}/render.svg?download=1`, fname)
                           .then((fn) => toast.success(t("Downloaded {name}", { name: fn })))
-                          .catch((e) => toast.error((e as Error).message))
-                      }
+                          .catch((e) => toast.error((e as Error).message));
+                      }}
                     >
                       <DownloadIcon /> SVG
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() =>
+                      onClick={() => {
+                        const baseEp = hasReportFlow ? "report-flow" : "flow";
+                        const fname = hasReportFlow ? `task_${taskId}_report_flow.png` : `task_${taskId}_flow.png`;
                         void api
-                          .reDownloadFile(
-                            `/api/tasks/${encodeURIComponent(taskId)}/re/flow/render.png?download=1`,
-                            `task_${taskId}_flow.png`,
-                          )
+                          .reDownloadFile(`/api/tasks/${encodeURIComponent(taskId)}/re/${baseEp}/render.png?download=1`, fname)
                           .then((fn) => toast.success(t("Downloaded {name}", { name: fn })))
-                          .catch((e) => toast.error((e as Error).message))
-                      }
+                          .catch((e) => toast.error((e as Error).message));
+                      }}
                     >
                       <DownloadIcon /> PNG (1920×1080)
                     </Button>
@@ -1983,6 +2171,76 @@ export function ReportTab({
                 )}
               </div>
             </div>
+
+            {reportFlowSourceChanged && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Execution Flow changed in Binary Topology")}
+                    </div>
+                    <p className="text-muted-foreground">
+                      {t("Your Report Flow edits are preserved. Acknowledge to dismiss this notice, or explicitly re-seed to overwrite with the latest Execution Flow.")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      disabled={savingFlow}
+                      onClick={() => void handleSaveFlow({ acknowledgeSourceChange: true })}
+                    >
+                      {t("Keep edits & dismiss")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 text-xs"
+                      disabled={seedingFlow}
+                      onClick={() => setConfirmOverwriteSeed(true)}
+                    >
+                      {t("Re-seed from Execution Flow")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {confirmOverwriteSeed && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-destructive">
+                      {t("Replace current Report Flow edits with Execution Flow?")}
+                    </div>
+                    <p className="text-muted-foreground">
+                      {t("This one-way copy overwrites the current Report Flow JSON while keeping Binary Topology unchanged.")}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      className="h-7 text-xs"
+                      disabled={seedingFlow}
+                      onClick={() => void handleSeedReportFlow(true)}
+                    >
+                      {t("Confirm overwrite from Execution Flow")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setConfirmOverwriteSeed(false)}
+                    >
+                      {t("Cancel")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {flowSvgBlobUrl && (
               <button

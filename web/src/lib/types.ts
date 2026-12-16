@@ -2318,6 +2318,7 @@ export interface REFlowStage {
   title: string;
   kind?: REFlowStageKind | string;
   phase?: string;
+  zone?: string;
   icon: string;
   artifacts?: string[];
   artifact_id?: number;
@@ -2326,9 +2327,36 @@ export interface REFlowStage {
   action?: string;
   technique?: string;
   details?: string[];
+  substeps?: string[];
   status?: string;
   evidence_refs?: string[];
   row?: number;
+}
+
+export interface REFlowTopologyDiagnostics {
+  stage_count: number;
+  edge_count: number;
+  has_explicit_edges: boolean;
+  fork_stage_ids?: string[];
+  join_stage_ids?: string[];
+  zones?: string[];
+  has_branching: boolean;
+  max_depth: number;
+  external_or_inferred_edges: number;
+  evidence_backed_stages: number;
+  evidence_backed_edges: number;
+  classification: "empty" | "linear" | "branched" | "swimlane_branched" | string;
+}
+
+export interface REReportFlowRecord {
+  graph: REFlowGraph;
+  source_execution_hash?: string;
+  current_execution_hash?: string;
+  source_changed: boolean;
+  seeded_at?: string | null;
+  updated_by?: string;
+  updated_at?: string;
+  topology: REFlowTopologyDiagnostics;
 }
 
 export interface REFlowEdge {
@@ -2432,6 +2460,7 @@ export interface REMalwareDossier {
   iocs: REIOC[];
   c2_commands: REC2Command[];
   flow_graph?: REFlowGraph | null;
+  report_flow?: REReportFlowRecord | null;
   pocs: REPoCMedia[];
   client_report?: REClientReport | null;
   source_status?: REReportSourceStatus | null;

@@ -901,6 +901,159 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			},
 			Notes: "Break distinct verified mechanisms into separate stages rather than collapsing the whole binary into 4-6 coarse cards. Every edge from/to must reference a declared stage ID. Check response warnings for any normalized aliases or non-canonical kinds.",
 		},
+
+		// 7. Malware Intelligence Sources, Claims & Client Report Citations
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/sources",
+			Summary:        "List structured external intelligence sources (title, publisher, url, publication/update/access dates, origin_type, cited_source_id, access_status)",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"sources": oaArr(map[string]any{"type": "object"}, "Recorded IntelSource rows"),
+			}, "sources"),
+		},
+		{
+			Group:   "Malware Intelligence & Client Report",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/sources",
+			Summary: "Create or update an external intelligence source (returns evidence_ref 'src:<id>'; intentionally carries no blanket verified boolean)",
+			RequestSchema: oaObj(map[string]any{
+				"title":            oaStr("Document or post title"),
+				"publisher":        oaStr("Publishing organization or researcher"),
+				"url":              oaStr("Canonical http(s) URL"),
+				"published_at":     oaStr("Publication date"),
+				"updated_at_src":   oaStr("Revision or erratum date"),
+				"accessed_at":      oaStr("Analyst access date"),
+				"origin_type":      oaEnum("Origin provenance", []string{"original_observation", "cited_secondary", "mixed", "unknown"}, "original_observation"),
+				"cited_source_id":  oaInt("Optional upstream source ID on same task"),
+				"cited_source_ref": oaStr("Fallback description if upstream original was unreachable"),
+				"access_status":    oaEnum("Read depth", []string{"full_text_read", "excerpt_only", "secondary_only", "unreachable"}, "full_text_read"),
+				"scope_note":       oaStr("Observation window, unit/denominator notes, or erratum details"),
+			}, "title", "publisher"),
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"source":       map[string]any{"type": "object"},
+				"evidence_ref": oaStr("Canonical source ref", "src:1"),
+			}, "source", "evidence_ref"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/claims",
+			Summary:        "List scoped analytical claims with passage-level evidence links and independent_observation_count",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"claims": oaArr(map[string]any{"type": "object"}, "Recorded IntelClaim rows with independent_observation_count"),
+			}, "claims"),
+		},
+		{
+			Group:   "Malware Intelligence & Client Report",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/claims",
+			Summary: "Create or update a scoped analytical claim with passage-level supports/contradicts/limits evidence links (returns evidence_ref 'claim:<id>')",
+			RequestSchema: oaObj(map[string]any{
+				"statement":        oaStr("Concrete claim statement"),
+				"subject":          oaStr("Measured entity, metric, or component"),
+				"timeframe":        oaStr("Observation timeframe"),
+				"scope":            oaStr("Applicability bounds and denominator"),
+				"confidence":       oaEnum("Analytic confidence", []string{"high", "moderate", "low", "insufficient"}, "moderate"),
+				"rationale":        oaStr("Justification for confidence and unit/denominator check"),
+				"revision_trigger": oaStr("Concrete new data that would revise the claim"),
+				"category":         oaEnum("Evidence tier", []string{"sample_direct", "external_context", "synthesis"}, "synthesis"),
+				"evidence_links":   oaArr(map[string]any{"type": "object"}, "Passage-level links with source_id or internal_ref, locator, origin_kind, relation, excerpt"),
+			}, "statement", "subject", "scope", "rationale", "evidence_links"),
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"claim":                         map[string]any{"type": "object"},
+				"evidence_ref":                  oaStr("Canonical claim ref", "claim:1"),
+				"independent_observation_count": oaInt("Deduplicated independent supporting observation count", 1),
+			}, "claim", "evidence_ref"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "POST",
+			Path:           "/api/tasks/{id}/re/client-report/draft",
+			Summary:        "Build traceable client report scaffold (artex_draft) plus summary_diagnostics explaining why each finding/fact was accepted or excluded",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"client_report":       map[string]any{"type": "object"},
+				"summary_diagnostics": map[string]any{"type": "object"},
+			}, "client_report"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "POST",
+			Path:           "/api/tasks/{id}/re/client-report/citations/render",
+			Summary:        "Convert internal refs (fact:N, finding:N, src:N, claim:N) into readable [1], [2] footnotes plus a backward-traceable reference table",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"markdown": oaStr("Rendered Markdown with readable citations"),
+				"mapping":  oaArr(map[string]any{"type": "object"}, "Ordered CitationMapEntry list"),
+				"audit":    map[string]any{"type": "object"},
+			}, "markdown", "audit"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "POST",
+			Path:           "/api/tasks/{id}/re/client-report/citations/validate",
+			Summary:        "Validate post-edit citation links (raw internal tokens, dangling refs, unresolved [N] footnotes, broken claim/source chains)",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"audit": map[string]any{"type": "object"},
+			}, "audit"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/report-flow",
+			Summary:        "Get decoupled Report Flow diagram (independent from Execution Flow) with topology diagnostics and source_changed drift flag",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"report_flow":        map[string]any{"type": "object"},
+				"svg":                oaStr("Rendered 1920x1080 SVG"),
+				"topology":           map[string]any{"type": "object"},
+				"has_execution_flow": oaBool("Whether Binary Topology has an Execution Flow to seed from"),
+				"source_changed":     oaBool("True when Execution Flow changed after Report Flow was seeded"),
+			}, "has_execution_flow", "source_changed"),
+		},
+		{
+			Group:   "Malware Intelligence & Client Report",
+			Method:  "PUT",
+			Path:    "/api/tasks/{id}/re/report-flow",
+			Summary: "Save decoupled Report Flow diagram (supports stage.zone swimlanes, auto_branched fork/join DAG layout, stage.substeps, dashed inferred edges, and evidence_refs)",
+			RequestSchema: oaObj(map[string]any{
+				"title":                     oaStr("Diagram title (English)"),
+				"layout":                    oaStr("auto_branched | swimlanes | two_row_zigzag"),
+				"summary_bar":               oaStr("Concise bottom summary strip"),
+				"stages":                    oaArr(map[string]any{"type": "object"}, "Array of FlowStage objects"),
+				"edges":                     oaArr(map[string]any{"type": "object"}, "Array of FlowEdge objects"),
+				"capabilities":              oaArr(map[string]any{"type": "object"}, "Optional capabilities strip"),
+				"acknowledge_source_change": oaBool("Acknowledge Execution Flow drift without overwriting edits"),
+			}, "title", "stages"),
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"report_flow":    map[string]any{"type": "object"},
+				"svg":            oaStr("Rendered SVG"),
+				"topology":       map[string]any{"type": "object"},
+				"source_changed": oaBool("Drift status after save"),
+			}, "report_flow", "topology"),
+		},
+		{
+			Group:   "Malware Intelligence & Client Report",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/report-flow/seed",
+			Summary: "One-way seed Report Flow from current Execution Flow (records source_execution_hash; returns 409 if Report Flow exists unless overwrite=true)",
+			RequestSchema: oaObj(map[string]any{
+				"overwrite": oaBool("Explicitly replace existing Report Flow edits (default false)"),
+			}),
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"seeded":      oaBool("True when seeded"),
+				"report_flow": map[string]any{"type": "object"},
+				"topology":    map[string]any{"type": "object"},
+			}, "seeded", "report_flow"),
+		},
 	}
 }
 
@@ -912,7 +1065,7 @@ func renderBrainDocsMarkdown() string {
 ## 1. Choose Your Interface
 1. **MCP Server (Recommended — native typed tool schemas, zero guessing)**:
    Run ` + "`reartex-mcp.exe`" + ` (built from ` + "`./cmd/reartex-mcp`" + `) over stdio with env vars ` + "`ARTEX_URL`" + ` (` + "`http://127.0.0.1:8787`" + `) and ` + "`ARTEX_TOKEN`" + ` (or ` + "`ARTEX_USER`" + ` + ` + "`ARTEX_PASS`" + `).
-   All 30 REartex tools (` + "`reartex_handoff`" + `, ` + "`reartex_list_activities`" + `, ` + "`reartex_get_activity`" + `, ` + "`reartex_extract_archive`" + `, ` + "`reartex_record_fact`" + `, ` + "`reartex_set_flow`" + `, ` + "`reartex_run_solve`" + `, ` + "`reartex_job_start`" + `, ` + "`reartex_annotate`" + `, ` + "`reartex_import_analysis`" + `, ` + "`reartex_record_finding`" + `, ` + "`reartex_prove_goal`" + `, ...) expose full JSON Schemas and resources (` + "`reartex://docs/api`" + `, ` + "`reartex://docs/openapi`" + `, ` + "`reartex://skills/<name>`" + `).
+   All 37 REartex tools (` + "`reartex_handoff`" + `, ` + "`reartex_list_activities`" + `, ` + "`reartex_get_activity`" + `, ` + "`reartex_extract_archive`" + `, ` + "`reartex_record_fact`" + `, ` + "`reartex_set_flow`" + `, ` + "`reartex_get_report_flow`" + `, ` + "`reartex_set_report_flow`" + `, ` + "`reartex_seed_report_flow`" + `, ` + "`reartex_run_solve`" + `, ` + "`reartex_job_start`" + `, ` + "`reartex_annotate`" + `, ` + "`reartex_import_analysis`" + `, ` + "`reartex_record_finding`" + `, ` + "`reartex_prove_goal`" + `, ...) expose full JSON Schemas and resources (` + "`reartex://docs/api`" + `, ` + "`reartex://docs/openapi`" + `, ` + "`reartex://skills/<name>`" + `).
 2. **1-Line Stdlib CLI (` + "`scripts/reartex_cli.py`" + `)**:
    Commands: ` + "`docs`" + `, ` + "`tasks`" + `, ` + "`handoff`" + `, ` + "`solver-env`" + `, ` + "`skill`" + `, ` + "`list-activities`" + `, ` + "`get-activity`" + `, ` + "`log-activity`" + `, ` + "`log-fact`" + `, ` + "`log-finding`" + `, ` + "`run-solve`" + `, ` + "`job-start`" + `, ` + "`job-status`" + `, ` + "`job-cancel`" + `, ` + "`job-resume`" + `, ` + "`get-flow`" + `, ` + "`set-flow`" + `, ` + "`annotate`" + `, ` + "`import-analysis`" + `, ` + "`update-intent`" + `.
 3. **Raw HTTP API**:
@@ -952,6 +1105,13 @@ All RE endpoints (` + "`/import`" + `, ` + "`/annotations`" + `, ` + "`/flow`" +
 - ` + "`annotation:<id>`" + ` (from ` + "`POST /re/annotations`" + `)
 - ` + "`activity:<id>`" + ` (from ` + "`/re/solve`" + `, ` + "`/re/solve/jobs`" + `, ` + "`/analyze`" + `)
 - ` + "`poc:<id>`" + `, ` + "`analysis:<id>`" + `
+- ` + "`src:<id>`" + ` (from ` + "`POST /re/sources`" + `), ` + "`claim:<id>`" + ` (from ` + "`POST /re/claims`" + `)
+
+### Malware Intelligence & Client Report Workflow
+- Load ` + "`malware-report`" + ` skill and on-demand references (` + "`references/campaign-intel.md`" + `, ` + "`references/writing.md`" + `, ` + "`references/editorial-examples.md`" + `, ` + "`references/full-report-example-vi.md`" + `, ` + "`references/coverage.md`" + `) via ` + "`GET /api/skills/malware-report/files/...`" + `.
+- Persist external sources via ` + "`POST /api/tasks/{id}/re/sources`" + ` and passage-linked analytical claims via ` + "`POST /api/tasks/{id}/re/claims`" + ` (no source-level blanket ` + "`verified`" + ` flag).
+- Treat ` + "`POST /api/tasks/{id}/re/client-report/draft`" + ` (` + "`artex_draft`" + `) strictly as a traceable scaffold (inspect ` + "`summary_diagnostics`" + ` for exact Overview inclusion/exclusion reasons).
+- Run ` + "`POST /api/tasks/{id}/re/client-report/citations/render`" + ` and ` + "`POST /api/tasks/{id}/re/client-report/citations/validate`" + ` before exporting final DOCX/ZIP (final exports always enforce citation integrity and fail closed with HTTP 422 on broken citations — ` + "`strict_citations=0`" + ` cannot bypass final checks; use ` + "`?mode=draft`" + ` for WIP exports with warning headers).
 
 ### Canonical Execution Flow Schema (` + "`PUT /api/tasks/{id}/re/flow?strict=1`" + `)
 - **Stage ` + "`kind`" + `**: ` + "`entry`" + ` | ` + "`stage`" + ` | ` + "`decision`" + ` | ` + "`hook`" + ` | ` + "`transform`" + ` | ` + "`data`" + ` | ` + "`real`" + ` | ` + "`decoy`" + ` | ` + "`sink`" + `

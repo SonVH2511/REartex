@@ -68,9 +68,15 @@ func (t *ToolSet) REWorkerTools() []actool.CoreTool {
 		t.reRecordC2Command(),
 		t.reGetFlowGraph(),
 		t.reSetFlowGraph(),
+		t.reGetReportFlow(),
+		t.reSetReportFlow(),
+		t.reSeedReportFlow(),
 		t.reCapturePoC(),
 		t.reSaveClientReport(),
 		t.reTILookup(),
+		t.reRecordIntelSource(),
+		t.reRecordIntelClaim(),
+		t.reValidateReportCitations(),
 		t.recordFact(),
 		t.addFinding(),
 		t.listFindings(),
@@ -111,6 +117,8 @@ func (t *ToolSet) REPlannerTools() []actool.CoreTool {
 		t.reDiagnoseProviders(),
 		t.reListMalwareDossier(),
 		t.reGetFlowGraph(),
+		t.reGetReportFlow(),
+		t.reValidateReportCitations(),
 	}
 }
 
@@ -157,9 +165,15 @@ func (t *ToolSet) REMainAgentTools() []actool.CoreTool {
 		t.reRecordC2Command(),
 		t.reGetFlowGraph(),
 		t.reSetFlowGraph(),
+		t.reGetReportFlow(),
+		t.reSetReportFlow(),
+		t.reSeedReportFlow(),
 		t.reCapturePoC(),
 		t.reSaveClientReport(),
 		t.reTILookup(),
+		t.reRecordIntelSource(),
+		t.reRecordIntelClaim(),
+		t.reValidateReportCitations(),
 	}
 }
 

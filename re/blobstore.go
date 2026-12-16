@@ -240,7 +240,7 @@ func PrepareReadableBlobForTool(blobPath, extHint string) (readablePath string, 
 	}
 	defer br.Close()
 
-	tmpDir, err := os.MkdirTemp("", "artex-mat-*")
+	tmpDir, err := MkdirScratchForBlob(blobPath, "artex-mat-*")
 	if err != nil {
 		return "", noop, err
 	}

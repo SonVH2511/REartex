@@ -18,7 +18,7 @@ import (
 
 // FlowSVGRenderVersion stamps rendered SVG output so cached DB SVGs from older
 // renderer builds automatically refresh without manual re-save.
-const FlowSVGRenderVersion = "reartex-flow-svg:v2"
+const FlowSVGRenderVersion = "reartex-flow-svg:v3"
 
 // IsCurrentFlowSVG reports whether svg was produced by the current renderer version.
 func IsCurrentFlowSVG(svg string) bool {
@@ -254,15 +254,19 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		step         int
 		title        string
 		icon         string
+		zone         string
 		artifacts    []string
 		action       string
 		technique    string
 		details      []string
+		substeps     []string
+		evidenceRefs []string
 		status       string
 		rowHint      int
 		isCapCard    bool
 		capabilities []FlowCapability
 	}
+	topo := InspectFlowGraphTopology(fg)
 	cards := make([]cardItem, 0, len(fg.Stages)+1)
 	maxStep := 0
 	for _, st := range fg.Stages {
@@ -270,108 +274,43 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			maxStep = st.Step
 		}
 		cards = append(cards, cardItem{
-			id:        st.ID,
-			step:      st.Step,
-			title:     st.Title,
-			icon:      st.Icon,
-			artifacts: st.Artifacts,
-			action:    st.Action,
-			technique: st.Technique,
-			details:   st.Details,
-			status:    st.Status,
-			rowHint:   st.Row,
+			id:           st.ID,
+			step:         st.Step,
+			title:        st.Title,
+			icon:         st.Icon,
+			zone:         strings.TrimSpace(st.Zone),
+			artifacts:    st.Artifacts,
+			action:       st.Action,
+			technique:    st.Technique,
+			details:      st.Details,
+			substeps:     st.Substeps,
+			evidenceRefs: st.EvidenceRefs,
+			status:       st.Status,
+			rowHint:      st.Row,
 		})
 	}
 	hasCapCard := len(fg.Capabilities) > 0
 	capCardID := "__capabilities__"
 	if hasCapCard {
+		capZone := ""
+		if len(topo.Zones) >= 2 && len(fg.Stages) > 0 {
+			capZone = strings.TrimSpace(fg.Stages[len(fg.Stages)-1].Zone)
+			if capZone == "" {
+				capZone = topo.Zones[len(topo.Zones)-1]
+			}
+		}
 		cards = append(cards, cardItem{
 			id:           capCardID,
 			step:         maxStep + 1,
 			title:        "Capabilities",
+			zone:         capZone,
 			isCapCard:    true,
 			capabilities: fg.Capabilities,
 			status:       "confirmed",
 		})
 	}
 
-	// Partition cards into clean horizontal rows (1-4 rows, keeping <= 4 cards per row up to 16 cards).
-	var rows [][]int
-	n := len(cards)
-	if n > 0 {
-		hasHints := false
-		maxHint := 0
-		for _, c := range cards {
-			if c.rowHint > 0 {
-				hasHints = true
-				if c.rowHint > maxHint {
-					maxHint = c.rowHint
-				}
-			}
-		}
-		if hasHints && maxHint <= 4 {
-			rows = make([][]int, maxHint)
-			for idx, c := range cards {
-				r := c.rowHint - 1
-				if r < 0 || r >= maxHint {
-					r = maxHint - 1
-				}
-				rows[r] = append(rows[r], idx)
-			}
-			compact := make([][]int, 0, len(rows))
-			for _, rw := range rows {
-				if len(rw) > 0 {
-					compact = append(compact, rw)
-				}
-			}
-			rows = compact
-		} else {
-			var rowSizes []int
-			switch {
-			case n <= 3:
-				rowSizes = []int{n}
-			case n == 4:
-				rowSizes = []int{2, 2}
-			case n == 5:
-				rowSizes = []int{3, 2}
-			case n == 6:
-				rowSizes = []int{3, 3}
-			case n == 7:
-				rowSizes = []int{2, 3, 2}
-			case n == 8:
-				rowSizes = []int{2, 2, 2, 2}
-			case n <= 12:
-				r1 := (n + 2) / 3
-				r2 := (n - r1 + 1) / 2
-				r3 := n - r1 - r2
-				rowSizes = []int{r1, r2, r3}
-			default:
-				// 4 rows so dense 13-16 stage graphs stay at <= 4 wide readable cards per row.
-				r1 := (n + 3) / 4
-				rem := n - r1
-				r2 := (rem + 2) / 3
-				rem -= r2
-				r3 := (rem + 1) / 2
-				r4 := rem - r3
-				rowSizes = []int{r1, r2, r3, r4}
-			}
-			pos := 0
-			for _, sz := range rowSizes {
-				if sz <= 0 || pos >= n {
-					continue
-				}
-				end := min(pos+sz, n)
-				rw := make([]int, 0, end-pos)
-				for k := pos; k < end; k++ {
-					rw = append(rw, k)
-				}
-				rows = append(rows, rw)
-				pos = end
-			}
-		}
-	}
-
-	// Build edges (auto-chain last stage -> capabilities card if user didn't wire it explicitly).
+	// Build edges (auto-chain terminal stage(s) -> capabilities card if user didn't wire it explicitly).
 	edges := append([]FlowEdge(nil), fg.Edges...)
 	if hasCapCard && len(fg.Stages) > 0 {
 		alreadyLinked := false
@@ -395,142 +334,418 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		}
 	}
 
-	// Precompute row/col membership so we can tailor gaps cleanly for labeled edges & bypass arcs.
-	rowOf := make(map[string]int, len(cards))
-	colOf := make(map[string]int, len(cards))
-	for rIdx, rw := range rows {
-		for cIdx, cardIdx := range rw {
-			cid := cards[cardIdx].id
-			rowOf[cid] = rIdx
-			colOf[cid] = cIdx
-		}
+	// Compute topological DAG depths across all cards (including optional Capabilities card).
+	cardAdj := make(map[string][]string, len(cards))
+	cardInDeg := make(map[string]int, len(cards))
+	cardExists := make(map[string]bool, len(cards))
+	for _, c := range cards {
+		cardExists[c.id] = true
 	}
-
-	numRows := max(len(rows), 1)
-	rowHasLabeledAdj := make([]bool, numRows)
-	rowHasLongAdjLabel := make([]bool, numRows)
-	bottomRowHasBypass := false
-	topRowHasBypass := false
-	hasMultiRowJump := false
 	for _, e := range edges {
-		rFrom, ok1 := rowOf[e.From]
-		rTo, ok2 := rowOf[e.To]
-		if !ok1 || !ok2 {
-			continue
+		if cardExists[e.From] && cardExists[e.To] {
+			cardAdj[e.From] = append(cardAdj[e.From], e.To)
+			cardInDeg[e.To]++
 		}
-		cFrom, cTo := colOf[e.From], colOf[e.To]
-		if rFrom == rTo {
-			dc := cTo - cFrom
-			if dc < 0 {
-				dc = -dc
-			}
-			if dc == 1 && strings.TrimSpace(e.Label) != "" {
-				rowHasLabeledAdj[rFrom] = true
-				if len([]rune(strings.TrimSpace(e.Label))) > 10 {
-					rowHasLongAdjLabel[rFrom] = true
-				}
-			} else if dc > 1 {
-				if rFrom == numRows-1 {
-					bottomRowHasBypass = true
-				} else if rFrom == 0 {
-					topRowHasBypass = true
-				}
-			}
-		} else if rTo-rFrom > 1 || rFrom-rTo > 1 {
-			hasMultiRowJump = true
+	}
+	depthStages := make([]FlowStage, len(cards))
+	for i, c := range cards {
+		depthStages[i] = FlowStage{ID: c.id}
+	}
+	depthOf := computeFlowStageDepths(depthStages, cardAdj, cardInDeg)
+	maxCardDepth := 0
+	for _, d := range depthOf {
+		if d > maxCardDepth {
+			maxCardDepth = d
 		}
 	}
 
-	// Geometry inside 1920x1080 safe margin.
+	hasHints := false
+	maxHint := 0
+	for _, c := range cards {
+		if c.rowHint > 0 {
+			hasHints = true
+			if c.rowHint > maxHint {
+				maxHint = c.rowHint
+			}
+		}
+	}
+
+	layoutNorm := strings.ToLower(strings.TrimSpace(fg.Layout))
+	useSwimlanes := len(topo.Zones) >= 2 && len(topo.Zones) <= 4 && !hasHints
+	useDAGColumns := !useSwimlanes && !hasHints && topo.HasBranching && maxCardDepth >= 1 && len(cards) <= 12 &&
+		(maxCardDepth <= 4 || ((layoutNorm == "auto_branched" || layoutNorm == "branched" || layoutNorm == "main_chain_branch") && maxCardDepth <= 5))
+
 	const (
 		canvasW = 1920.0
 		canvasH = 1080.0
 	)
+	type zoneBand struct {
+		name string
+		rect svgRect
+	}
+	var zoneBands []zoneBand
+	rects := make(map[string]svgRect, len(cards))
+	rowOf := make(map[string]int, len(cards))
+	colOf := make(map[string]int, len(cards))
+	var rows [][]int
+	numRows := 1
 	marginX := 64.0
-	if hasMultiRowJump {
-		marginX = 82.0 // reserve clean outer vertical corridors for multi-row jumps
-	}
 	topY := 116.0
-	if topRowHasBypass {
-		topY = 148.0
-	}
 	gapY := 62.0
-	if numRows >= 4 {
-		gapY = 50.0
-	}
 	bottomReserve := 52.0
 	if strings.TrimSpace(fg.SummaryBar) != "" || strings.TrimSpace(fg.SourceNote) != "" {
 		bottomReserve = 92.0
 	}
-	if bottomRowHasBypass {
-		bottomReserve += 46.0
-	}
+	cardH := 220.0
+	n := len(cards)
 
-	availW := canvasW - 2*marginX
-	availH := canvasH - topY - bottomReserve
-	cardH := (availH - float64(numRows-1)*gapY) / float64(numRows)
-	if cardH > 260 {
-		cardH = 260
-	}
-	if cardH < 152 {
-		cardH = 152
-	}
-	totalGridH := float64(numRows)*cardH + float64(numRows-1)*gapY
-	startY := topY + (availH-totalGridH)/2
-	if startY < topY {
-		startY = topY
-	}
-
-	// Compute bounding boxes per card ID with adaptive per-row horizontal gaps.
-	rects := make(map[string]svgRect, len(cards))
-	rowGapX := make([]float64, numRows)
-	for rIdx, rw := range rows {
-		cnt := len(rw)
-		y := startY + float64(rIdx)*(cardH+gapY)
-
-		gx := 64.0
-		switch {
-		case cnt <= 2:
-			gx = 84.0
-			if rowHasLabeledAdj[rIdx] {
-				gx = 112.0
-			}
-		case cnt == 3:
-			gx = 68.0
-			if rowHasLongAdjLabel[rIdx] {
-				gx = 104.0
-			} else if rowHasLabeledAdj[rIdx] {
-				gx = 82.0
-			}
-		default: // 4+ columns
-			gx = 56.0
-			if rowHasLongAdjLabel[rIdx] {
-				gx = 92.0
-			} else if rowHasLabeledAdj[rIdx] {
-				gx = 76.0
+	if useSwimlanes {
+		// Mode A: Horizontal Swimlane Bands grouped by Stage.Zone, ordered left-to-right by DAG depth.
+		zoneList := append([]string(nil), topo.Zones...)
+		hasUnzoned := false
+		for _, c := range cards {
+			if c.zone == "" {
+				hasUnzoned = true
+				break
 			}
 		}
-		rowGapX[rIdx] = gx
-
-		weights := make([]float64, cnt)
-		totalWeight := 0.0
-		for cIdx, cardIdx := range rw {
-			w := 1.0
-			if cards[cardIdx].isCapCard && cnt == 2 {
-				w = 1.25
-			} else if len(cards[cardIdx].details) >= 3 && cnt == 2 {
-				w = 1.15
-			}
-			weights[cIdx] = w
-			totalWeight += w
+		if hasUnzoned && len(zoneList) < 4 {
+			zoneList = append(zoneList, "General")
 		}
-		usableRowW := availW - float64(cnt-1)*gx
-		curX := marginX
-		for cIdx, cardIdx := range rw {
-			w := usableRowW * (weights[cIdx] / totalWeight)
-			cid := cards[cardIdx].id
-			rects[cid] = svgRect{x: curX, y: y, w: w, h: cardH}
-			curX += w + gx
+		zoneIdx := make(map[string]int, len(zoneList))
+		for zi, zn := range zoneList {
+			zoneIdx[zn] = zi
+		}
+		rows = make([][]int, len(zoneList))
+		for idx, c := range cards {
+			zn := c.zone
+			if zn == "" {
+				if hasUnzoned && len(zoneList) > len(topo.Zones) {
+					zn = "General"
+				} else {
+					zn = zoneList[0]
+				}
+			}
+			zi := zoneIdx[zn]
+			rows[zi] = append(rows[zi], idx)
+		}
+		for zi := range rows {
+			sort.SliceStable(rows[zi], func(a, b int) bool {
+				da, db := depthOf[cards[rows[zi][a]].id], depthOf[cards[rows[zi][b]].id]
+				if da != db {
+					return da < db
+				}
+				return rows[zi][a] < rows[zi][b]
+			})
+			for ci, cardIdx := range rows[zi] {
+				rowOf[cards[cardIdx].id] = zi
+				colOf[cards[cardIdx].id] = ci
+			}
+		}
+		numRows = max(len(rows), 1)
+		laneGap := 22.0
+		availH := canvasH - topY - bottomReserve
+		laneH := (availH - float64(numRows-1)*laneGap) / float64(numRows)
+		laneHeaderW := 184.0
+		laneInnerPadX := 22.0
+		laneInnerPadY := 16.0
+		cardH = math.Max(136.0, math.Min(230.0, laneH-2*laneInnerPadY))
+		gapY = laneGap + (laneH - cardH)
+		laneLeft := marginX
+		laneW := canvasW - 2*marginX
+		contentLeft := laneLeft + laneHeaderW + laneInnerPadX
+		contentW := laneLeft + laneW - laneInnerPadX - contentLeft
+
+		for zi, rw := range rows {
+			ly := topY + float64(zi)*(laneH+laneGap)
+			zoneBands = append(zoneBands, zoneBand{
+				name: zoneList[zi],
+				rect: svgRect{x: laneLeft, y: ly, w: laneW, h: laneH},
+			})
+			cnt := len(rw)
+			if cnt == 0 {
+				continue
+			}
+			gx := 56.0
+			if cnt <= 2 {
+				gx = 84.0
+			} else if cnt == 3 {
+				gx = 66.0
+			}
+			usableW := contentW - float64(cnt-1)*gx
+			cardW := math.Min(usableW/float64(cnt), 460.0)
+			if cnt == 1 {
+				cardW = math.Min(usableW, 560.0)
+			}
+			// Position cards inside the lane proportionally to their DAG depth when sparse.
+			cy := ly + (laneH-cardH)/2
+			if maxCardDepth > 0 && cnt < maxCardDepth+1 && cnt <= 3 {
+				slotW := (contentW - cardW) / float64(maxCardDepth)
+				prevRight := contentLeft - gx
+				for _, cardIdx := range rw {
+					cid := cards[cardIdx].id
+					d := depthOf[cid]
+					x := contentLeft + float64(d)*slotW
+					if x < prevRight+gx {
+						x = prevRight + gx
+					}
+					if x+cardW > contentLeft+contentW {
+						x = contentLeft + contentW - cardW
+					}
+					rects[cid] = svgRect{x: x, y: cy, w: cardW, h: cardH}
+					prevRight = x + cardW
+				}
+			} else {
+				curX := contentLeft
+				wEach := usableW / float64(cnt)
+				for _, cardIdx := range rw {
+					cid := cards[cardIdx].id
+					rects[cid] = svgRect{x: curX, y: cy, w: wEach, h: cardH}
+					curX += wEach + gx
+				}
+			}
+		}
+	} else if useDAGColumns {
+		// Mode B: True Branched DAG Column Layout (left-to-right columns by topological depth;
+		// parallel fork branches stacked vertically within each column, converging into join nodes).
+		numCols := maxCardDepth + 1
+		cols := make([][]int, numCols)
+		for idx, c := range cards {
+			d := depthOf[c.id]
+			if d < 0 {
+				d = 0
+			}
+			if d >= numCols {
+				d = numCols - 1
+			}
+			cols[d] = append(cols[d], idx)
+		}
+		maxColCards := 1
+		for _, cl := range cols {
+			if len(cl) > maxColCards {
+				maxColCards = len(cl)
+			}
+		}
+		colGapX := 92.0
+		if numCols >= 5 {
+			colGapX = 68.0
+		}
+		availW := canvasW - 2*marginX
+		availH := canvasH - topY - bottomReserve
+		colW := (availW - float64(numCols-1)*colGapX) / float64(numCols)
+		gapY = 38.0
+		if maxColCards >= 4 {
+			gapY = 24.0
+		}
+		cardH = (availH - float64(maxColCards-1)*gapY) / float64(maxColCards)
+		if cardH > 248 {
+			cardH = 248
+		}
+		if cardH < 138 {
+			cardH = 138
+		}
+		numRows = maxColCards
+		for cIdx, cl := range cols {
+			colX := marginX + float64(cIdx)*(colW+colGapX)
+			colTotalH := float64(len(cl))*cardH + float64(max(len(cl)-1, 0))*gapY
+			colStartY := topY + (availH-colTotalH)/2
+			if colStartY < topY {
+				colStartY = topY
+			}
+			for rIdx, cardIdx := range cl {
+				cid := cards[cardIdx].id
+				rowOf[cid] = rIdx
+				colOf[cid] = cIdx
+				rects[cid] = svgRect{
+					x: colX,
+					y: colStartY + float64(rIdx)*(cardH+gapY),
+					w: colW,
+					h: cardH,
+				}
+			}
+		}
+	} else {
+		// Mode C: Classic Compact Multi-Row Grid (linear graphs, explicit Row hints, or deep >5-hop chains).
+		if n > 0 {
+			if hasHints && maxHint <= 4 {
+				rows = make([][]int, maxHint)
+				for idx, c := range cards {
+					r := c.rowHint - 1
+					if r < 0 || r >= maxHint {
+						r = maxHint - 1
+					}
+					rows[r] = append(rows[r], idx)
+				}
+				compact := make([][]int, 0, len(rows))
+				for _, rw := range rows {
+					if len(rw) > 0 {
+						compact = append(compact, rw)
+					}
+				}
+				rows = compact
+			} else {
+				var rowSizes []int
+				switch {
+				case n <= 3:
+					rowSizes = []int{n}
+				case n == 4:
+					rowSizes = []int{2, 2}
+				case n == 5:
+					rowSizes = []int{3, 2}
+				case n == 6:
+					rowSizes = []int{3, 3}
+				case n == 7:
+					rowSizes = []int{2, 3, 2}
+				case n == 8:
+					rowSizes = []int{2, 2, 2, 2}
+				case n <= 12:
+					r1 := (n + 2) / 3
+					r2 := (n - r1 + 1) / 2
+					r3 := n - r1 - r2
+					rowSizes = []int{r1, r2, r3}
+				default:
+					r1 := (n + 3) / 4
+					rem := n - r1
+					r2 := (rem + 2) / 3
+					rem -= r2
+					r3 := (rem + 1) / 2
+					r4 := rem - r3
+					rowSizes = []int{r1, r2, r3, r4}
+				}
+				pos := 0
+				for _, sz := range rowSizes {
+					if sz <= 0 || pos >= n {
+						continue
+					}
+					end := min(pos+sz, n)
+					rw := make([]int, 0, end-pos)
+					for k := pos; k < end; k++ {
+						rw = append(rw, k)
+					}
+					rows = append(rows, rw)
+					pos = end
+				}
+			}
+		}
+
+		for rIdx, rw := range rows {
+			for cIdx, cardIdx := range rw {
+				cid := cards[cardIdx].id
+				rowOf[cid] = rIdx
+				colOf[cid] = cIdx
+			}
+		}
+
+		numRows = max(len(rows), 1)
+		rowHasLabeledAdj := make([]bool, numRows)
+		rowHasLongAdjLabel := make([]bool, numRows)
+		bottomRowHasBypass := false
+		topRowHasBypass := false
+		hasMultiRowJump := false
+		for _, e := range edges {
+			rFrom, ok1 := rowOf[e.From]
+			rTo, ok2 := rowOf[e.To]
+			if !ok1 || !ok2 {
+				continue
+			}
+			cFrom, cTo := colOf[e.From], colOf[e.To]
+			if rFrom == rTo {
+				dc := cTo - cFrom
+				if dc < 0 {
+					dc = -dc
+				}
+				if dc == 1 && strings.TrimSpace(e.Label) != "" {
+					rowHasLabeledAdj[rFrom] = true
+					if len([]rune(strings.TrimSpace(e.Label))) > 10 {
+						rowHasLongAdjLabel[rFrom] = true
+					}
+				} else if dc > 1 {
+					if rFrom == numRows-1 {
+						bottomRowHasBypass = true
+					} else if rFrom == 0 {
+						topRowHasBypass = true
+					}
+				}
+			} else if rTo-rFrom > 1 || rFrom-rTo > 1 {
+				hasMultiRowJump = true
+			}
+		}
+
+		if hasMultiRowJump {
+			marginX = 82.0
+		}
+		if topRowHasBypass {
+			topY = 148.0
+		}
+		if numRows >= 4 {
+			gapY = 50.0
+		}
+		if bottomRowHasBypass {
+			bottomReserve += 46.0
+		}
+
+		availW := canvasW - 2*marginX
+		availH := canvasH - topY - bottomReserve
+		cardH = (availH - float64(numRows-1)*gapY) / float64(numRows)
+		if cardH > 260 {
+			cardH = 260
+		}
+		if cardH < 152 {
+			cardH = 152
+		}
+		totalGridH := float64(numRows)*cardH + float64(numRows-1)*gapY
+		startY := topY + (availH-totalGridH)/2
+		if startY < topY {
+			startY = topY
+		}
+
+		for rIdx, rw := range rows {
+			cnt := len(rw)
+			y := startY + float64(rIdx)*(cardH+gapY)
+
+			gx := 64.0
+			switch {
+			case cnt <= 2:
+				gx = 84.0
+				if rowHasLabeledAdj[rIdx] {
+					gx = 112.0
+				}
+			case cnt == 3:
+				gx = 68.0
+				if rowHasLongAdjLabel[rIdx] {
+					gx = 104.0
+				} else if rowHasLabeledAdj[rIdx] {
+					gx = 82.0
+				}
+			default:
+				gx = 56.0
+				if rowHasLongAdjLabel[rIdx] {
+					gx = 92.0
+				} else if rowHasLabeledAdj[rIdx] {
+					gx = 76.0
+				}
+			}
+
+			weights := make([]float64, cnt)
+			totalWeight := 0.0
+			for cIdx, cardIdx := range rw {
+				w := 1.0
+				if cards[cardIdx].isCapCard && cnt == 2 {
+					w = 1.25
+				} else if len(cards[cardIdx].details) >= 3 && cnt == 2 {
+					w = 1.15
+				}
+				weights[cIdx] = w
+				totalWeight += w
+			}
+			usableRowW := availW - float64(cnt-1)*gx
+			curX := marginX
+			for cIdx, cardIdx := range rw {
+				w := usableRowW * (weights[cIdx] / totalWeight)
+				cid := cards[cardIdx].id
+				rects[cid] = svgRect{x: curX, y: y, w: w, h: cardH}
+				curX += w + gx
+			}
 		}
 	}
 
@@ -556,9 +771,18 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
     .cap-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 15.5px; fill: #202124; }
     .pill-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 19px; fill: #202124; }
     .note-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 500; font-size: 14px; fill: #5F6670; }
+    .zone-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 15px; fill: #1F5E43; letter-spacing: 0.4px; }
+    .substep-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 13.5px; fill: #202124; }
+    .ref-badge { font-family: "Consolas", "Cascadia Mono", monospace; font-weight: 600; font-size: 11.5px; fill: #1F5E43; }
   </style>
   <marker id="arrow-mint" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
     <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#36C583"/>
+  </marker>
+  <marker id="arrow-blue" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#2F96CF"/>
+  </marker>
+  <marker id="arrow-red" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="#E33325"/>
   </marker>
 `)
 	// Emit strict per-card interior clip paths so no text can ever visually spill outside a card frame.
@@ -595,6 +819,28 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		b.WriteString(`<text x="54" y="15" class="note-txt">Inferred / Conditional Link</text></g>` + "\n")
 	}
 
+	// 3b. Horizontal swimlane bands when rendering a multi-zone Report Flow
+	if len(zoneBands) > 0 {
+		for zi, zb := range zoneBands {
+			bandFill := "#FFFFFF"
+			if zi%2 == 1 {
+				bandFill = "#F1F8F4"
+			}
+			fmt.Fprintf(&b, `<g data-zone="%s">`+"\n", xmlEsc(zb.name))
+			fmt.Fprintf(&b, `  <rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="20" fill="%s" stroke="#CBEAD8" stroke-width="1.8"/>`+"\n",
+				zb.rect.x, zb.rect.y, zb.rect.w, zb.rect.h, bandFill)
+			fmt.Fprintf(&b, `  <rect x="%.1f" y="%.1f" width="176" height="%.1f" rx="18" fill="%s"/>`+"\n",
+				zb.rect.x+6, zb.rect.y+6, zb.rect.h-12, flowColorPale)
+			zLines := wrapTextToLines(strings.ToUpper(zb.name), 152, 15.0, true, false, 3)
+			zStartY := zb.rect.y + zb.rect.h/2 - float64(len(zLines)-1)*10.5 + 5
+			for li, zl := range zLines {
+				fmt.Fprintf(&b, `  <text x="%.1f" y="%.1f" text-anchor="middle" class="zone-lbl">%s</text>`+"\n",
+					zb.rect.x+94, zStartY+float64(li)*21.0, xmlEsc(zl))
+			}
+			b.WriteString("</g>\n")
+		}
+	}
+
 	// 4. Draw cards (use one unified typographic density across the diagram for visual consistency)
 	minCardW := canvasW
 	for _, rc := range rects {
@@ -615,6 +861,8 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		if strings.EqualFold(strings.TrimSpace(c.status), "inferred") {
 			strokeDash = ` stroke-dasharray="9 6"`
 		}
+		fmt.Fprintf(&b, `<g data-stage-id="%s" data-col="%d" data-row="%d" data-zone="%s">`+"\n",
+			xmlEsc(c.id), colOf[c.id], rowOf[c.id], xmlEsc(c.zone))
 		fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="22" fill="%s" stroke="%s" stroke-width="2.6"%s/>`+"\n",
 			rc.x, rc.y, rc.w, rc.h, flowColorCard, flowColorFrame, strokeDash)
 
@@ -664,7 +912,7 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 
 		if c.isCapCard {
 			renderCapabilitiesStrip(&b, rc, headerBottom+10, c.capabilities)
-			b.WriteString("</g>\n")
+			b.WriteString("</g>\n</g>\n")
 			continue
 		}
 
@@ -744,7 +992,36 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			curY += bodyStepY
 		}
 
-		b.WriteString("</g>\n")
+		// Optional inline mini-step chain inside card (Substeps: a -> b -> c)
+		if len(c.substeps) > 0 && curY <= bodyBottom {
+			chainText := strings.Join(c.substeps, "  ->  ")
+			subTxt := truncToWidth(chainText, contentMaxW-16, 13.5, true, false)
+			subW := math.Min(estimateTextWidth(subTxt, 13.5, true, false)+18, contentMaxW)
+			subH := 23.0
+			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="6" fill="%s" stroke="#CBEAD8" stroke-width="1.2"/>`+"\n",
+				contentX-4, curY-16, subW, subH, flowColorPale)
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="substep-txt">%s</text>`+"\n",
+				contentX+5, curY-1, xmlEsc(subTxt))
+		}
+
+		// Optional evidence-reference provenance badge pinned cleanly at bottom-right inside clipPath.
+		if len(c.evidenceRefs) > 0 {
+			badgeTxt := strings.Join(c.evidenceRefs, ", ")
+			if len(c.evidenceRefs) > 2 || len(badgeTxt) > 24 {
+				badgeTxt = fmt.Sprintf("%s +%d", c.evidenceRefs[0], len(c.evidenceRefs)-1)
+			}
+			badgeTxt = truncToWidth(badgeTxt, math.Min(rc.w*0.46, 180), 11.5, true, true)
+			bw := estimateTextWidth(badgeTxt, 11.5, true, true) + 14
+			bh := 20.0
+			bx := rc.x + rc.w - bw - 14
+			by := rc.y + rc.h - bh - 10
+			fmt.Fprintf(&b, `<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="6" fill="%s" stroke="#9DD9B8" stroke-width="1.1"/>`+"\n",
+				bx, by, bw, bh, flowColorPale)
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="ref-badge">%s</text>`+"\n",
+				bx+bw/2, by+14, xmlEsc(badgeTxt))
+		}
+
+		b.WriteString("</g>\n</g>\n")
 	}
 
 	// 5. Draw directional mint arrows between stages with obstacle-aware routing and collision-free labels.
@@ -836,6 +1113,18 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		return false
 	}
 
+	// Track fan-out / fan-in edges per column gap in Branched DAG mode so parallel elbows stagger cleanly.
+	dagColGapEdges := map[int][]int{}
+	if useDAGColumns {
+		for idx, e := range edges {
+			cFrom, ok1 := colOf[e.From]
+			cTo, ok2 := colOf[e.To]
+			if ok1 && ok2 && cTo == cFrom+1 {
+				dagColGapEdges[cFrom] = append(dagColGapEdges[cFrom], idx)
+			}
+		}
+	}
+
 	for idx, e := range edges {
 		src, ok1 := rects[e.From]
 		dst, ok2 := rects[e.To]
@@ -843,8 +1132,17 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			continue
 		}
 		dash := ""
+		strokeColor := flowColorArrow
+		arrowMarker := "url(#arrow-mint)"
 		if strings.EqualFold(strings.TrimSpace(e.Status), "inferred") {
 			dash = ` stroke-dasharray="8 6"`
+		}
+		if strings.EqualFold(strings.TrimSpace(e.Kind), "decoy") {
+			strokeColor = flowColorAccent
+			arrowMarker = "url(#arrow-red)"
+		} else if strings.EqualFold(strings.TrimSpace(e.Kind), "ipc") && dash != "" {
+			strokeColor = flowColorBlue
+			arrowMarker = "url(#arrow-blue)"
 		}
 		rFrom, rTo := rowOf[e.From], rowOf[e.To]
 		cFrom, cTo := colOf[e.From], colOf[e.To]
@@ -853,7 +1151,72 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		var pts [][2]float64
 		var lblSpec *edgeLabelSpec
 
-		if rFrom == rTo && (cTo == cFrom+1 || cFrom == cTo+1) {
+		if useDAGColumns && cTo == cFrom+1 {
+			// Branched DAG left-to-right orthogonal elbow (straight when aligned, crisp fork/join step when branching).
+			x1 := src.x + src.w + 2
+			y1 := src.y + src.h/2
+			x2 := dst.x - 4
+			y2 := dst.y + dst.h/2
+			if math.Abs(y1-y2) < 8 {
+				pts = [][2]float64{{x1, y1}, {x2, y2}}
+			} else {
+				gapEdges := dagColGapEdges[cFrom]
+				gIdx := indexIn(gapEdges, idx)
+				shift := anchorOffset(gIdx, len(gapEdges), math.Min((x2-x1)*0.42, 26))
+				midX := (x1+x2)/2 + shift
+				pts = [][2]float64{{x1, y1}, {midX, y1}, {midX, y2}, {x2, y2}}
+			}
+			if lbl != "" {
+				gapSpan := math.Max(math.Abs(x2-x1)-8, 64)
+				fs, cls := 12.5, "edge-lbl"
+				txt := truncToWidth(lbl, math.Min(gapSpan+54, 175), fs, true, false)
+				pillW := estimateTextWidth(txt, fs, true, false) + 14
+				pillH := fs + 9
+				lx := (x1 + x2) / 2
+				ly := y2 - 14
+				if math.Abs(y1-y2) < 8 {
+					ly = y1 - pillH/2 - 7
+				}
+				lblSpec = &edgeLabelSpec{
+					lines:     []string{txt},
+					fontSize:  fs,
+					className: cls,
+					x:         lx,
+					y:         ly,
+					minX:      marginX + pillW/2,
+					maxX:      canvasW - marginX - pillW/2,
+					pillW:     pillW,
+					pillH:     pillH,
+				}
+			}
+		} else if useDAGColumns && cTo > cFrom+1 {
+			// Forward multi-column skip in Branched DAG: route cleanly via top/bottom outer corridor.
+			x1 := src.x + src.w*0.65
+			x2 := dst.x + dst.w*0.35
+			routeTop := (src.y + dst.y) < canvasH
+			var y1, y2, busY float64
+			if routeTop {
+				y1 = src.y - 2
+				y2 = dst.y - 4
+				busY = topY - 18
+			} else {
+				y1 = src.y + src.h + 2
+				y2 = dst.y + dst.h + 4
+				busY = canvasH - bottomReserve + 18
+			}
+			pts = [][2]float64{{x1, y1}, {x1, busY}, {x2, busY}, {x2, y2}}
+			if lbl != "" {
+				fs, cls := 13.0, "edge-lbl"
+				txt := truncToWidth(lbl, 220, fs, true, false)
+				pillW := estimateTextWidth(txt, fs, true, false) + 16
+				pillH := fs + 10
+				lblSpec = &edgeLabelSpec{
+					lines: []string{txt}, fontSize: fs, className: cls,
+					x: (x1 + x2) / 2, y: busY, minX: marginX + pillW/2, maxX: canvasW - marginX - pillW/2,
+					pillW: pillW, pillH: pillH,
+				}
+			}
+		} else if rFrom == rTo && (cTo == cFrom+1 || cFrom == cTo+1) {
 			// Adjacent same-row card-to-card horizontal arrow.
 			var x1, x2 float64
 			if cTo > cFrom {
@@ -1040,8 +1403,8 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		}
 
 		pathD := buildRoundedPolylinePath(pts, 10)
-		fmt.Fprintf(&b, `<path d="%s" fill="none" stroke="%s" stroke-width="3.0" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-mint)"%s/>`+"\n",
-			pathD, flowColorArrow, dash)
+		fmt.Fprintf(&b, `<path d="%s" fill="none" stroke="%s" stroke-width="3.0" stroke-linejoin="round" stroke-linecap="round" marker-end="%s"%s/>`+"\n",
+			pathD, strokeColor, arrowMarker, dash)
 		if lblSpec != nil {
 			pendingLabels = append(pendingLabels, *lblSpec)
 		}
@@ -1345,7 +1708,7 @@ func RenderFlowSVGToPNG(ctx context.Context, svgText string, scriptDir string) (
 	if scriptPath == "" {
 		return nil, errors.New("scripts/render_flow_png.py not found")
 	}
-	tmpDir, err := os.MkdirTemp("", "artex-flow-png-*")
+	tmpDir, err := MkdirScratch("artex-flow-png-*")
 	if err != nil {
 		return nil, err
 	}

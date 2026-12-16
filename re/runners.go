@@ -477,7 +477,7 @@ func runGhidraHeadless(ctx context.Context, blobPath string, am *AddressMap, opt
 		return nil, err
 	}
 	defer cleanup()
-	tmpDir, err := os.MkdirTemp("", "artex-ghidra-*")
+	tmpDir, err := MkdirScratchForBlob(blobPath, "artex-ghidra-*")
 	if err != nil {
 		return nil, err
 	}
@@ -492,7 +492,7 @@ func runGhidraHeadless(ctx context.Context, blobPath string, am *AddressMap, opt
 		"-scriptPath", filepath.Dir(scriptPath),
 		"-postScript", filepath.Base(scriptPath), outJSON,
 	}
-	_, stderr, runErr := runBoundedCmd(ctx, bin, args...)
+	_, stderr, runErr := runBoundedCmdEnv(ctx, tempDirEnv(tmpDir), bin, args...)
 	raw, readErr := os.ReadFile(outJSON)
 	if readErr != nil {
 		return nil, fmt.Errorf("ghidra headless produced no JSON export (%v): %s", runErr, trimSnippet(stderr, 500))
@@ -511,7 +511,7 @@ func runJADX(ctx context.Context, blobPath string) (*ImportedAnalysisBundle, err
 	if !managedCacheReady(cacheDir) {
 		tmpDir, err := os.MkdirTemp(filepath.Dir(blobPath), ".artex-jadx-*")
 		if err != nil {
-			tmpDir, err = os.MkdirTemp("", "artex-jadx-*")
+			tmpDir, err = MkdirScratchForBlob(blobPath, "artex-jadx-*")
 			if err != nil {
 				return nil, err
 			}
@@ -694,7 +694,7 @@ func runDotNetDecompiler(ctx context.Context, blobPath string, opts StaticRunOpt
 	if !managedCacheReady(cacheDir) {
 		tmpDir, err := os.MkdirTemp(filepath.Dir(blobPath), ".artex-dotnet-*")
 		if err != nil {
-			tmpDir, err = os.MkdirTemp("", "artex-dotnet-*")
+			tmpDir, err = MkdirScratchForBlob(blobPath, "artex-dotnet-*")
 			if err != nil {
 				return nil, err
 			}
@@ -820,7 +820,11 @@ func resolveIDACachePaths(blobPath string) (cacheDir, i64Path string, err error)
 		artifactsRoot := filepath.Dir(parent2)
 		cacheDir = filepath.Join(artifactsRoot, "ida_cache", sha[:2], sha)
 	} else {
-		cacheDir = filepath.Join(os.TempDir(), "artex-ida-cache", sha[:2], sha)
+		baseTmp := ScratchRoot()
+		if baseTmp == "" {
+			baseTmp = os.TempDir()
+		}
+		cacheDir = filepath.Join(baseTmp, "artex-ida-cache", sha[:2], sha)
 	}
 	return cacheDir, filepath.Join(cacheDir, "sample.i64"), nil
 }
@@ -969,7 +973,7 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 	if err := os.MkdirAll(baseDir, 0o700); err != nil {
 		return nil, err
 	}
-	tmpDir, err := os.MkdirTemp("", "artex-ida-out-*")
+	tmpDir, err := MkdirScratchForBlob(blobPath, "artex-ida-out-*")
 	if err != nil {
 		return nil, err
 	}
@@ -1016,7 +1020,7 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 		mode = "whole"
 	}
 
-	var extraEnv []string
+	extraEnv := tempDirEnv(tmpDir)
 	if cleanUsr := prepareCleanIDAUserDir(baseDir); cleanUsr != "" {
 		extraEnv = append(extraEnv, "IDAUSR="+cleanUsr)
 	}
@@ -1058,7 +1062,7 @@ func runUPXUnpack(ctx context.Context, blobPath string) (*ImportedAnalysisBundle
 	if !ok {
 		return nil, errors.New("upx CLI not found in PATH or ARTEX_TOOLS_DIR")
 	}
-	tmpDir, err := os.MkdirTemp("", "artex-upx-*")
+	tmpDir, err := MkdirScratchForBlob(blobPath, "artex-upx-*")
 	if err != nil {
 		return nil, err
 	}
@@ -1069,7 +1073,7 @@ func runUPXUnpack(ctx context.Context, blobPath string) (*ImportedAnalysisBundle
 		return nil, err
 	}
 	dstFile := filepath.Join(tmpDir, "unpacked.bin")
-	out, stderr, runErr := runBoundedCmd(ctx, bin, "-d", "-q", "-o", dstFile, srcCopy)
+	out, stderr, runErr := runBoundedCmdEnv(ctx, tempDirEnv(tmpDir), bin, "-d", "-q", "-o", dstFile, srcCopy)
 	raw, readErr := os.ReadFile(dstFile)
 	if readErr != nil || len(raw) == 0 {
 		return nil, fmt.Errorf("upx -d failed (check for tampered UPX! magic, l_info/p_info headers, or non-UPX custom packer — use re_python_solve to repair headers or emulate stub): %v (%s %s)",
@@ -1116,11 +1120,40 @@ func runBoundedCmd(ctx context.Context, bin string, args ...string) (stdout, std
 	return runBoundedCmdEnv(ctx, nil, bin, args...)
 }
 
+func mergeProcessEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	normKey := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	overrideKeys := make(map[string]struct{}, len(overrides))
+	for _, kv := range overrides {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			overrideKeys[normKey(kv[:idx])] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		if idx := strings.IndexByte(kv, '='); idx > 0 {
+			if _, replaced := overrideKeys[normKey(kv[:idx])]; replaced {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	out = append(out, overrides...)
+	return out
+}
+
 func runBoundedCmdEnv(ctx context.Context, extraEnv []string, bin string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	HideCmdWindow(cmd)
 	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
+		cmd.Env = mergeProcessEnv(os.Environ(), extraEnv)
 	}
 	if runtime.GOOS == "windows" {
 		// Kill entire child process tree (e.g. cmd.exe -> java.exe -> decompile.exe) on context timeout!

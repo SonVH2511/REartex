@@ -344,7 +344,7 @@ func BuildLinearViewWithExtras(
 		if len(fullRaw) > 0 {
 			if patchedBuf, _, pErr := BuildPatchedBinary(fullRaw, am, activeOps); pErr == nil {
 				workingRaw = patchedBuf
-				if f, tErr := os.CreateTemp("", "artex-lin-patch-*.bin"); tErr == nil {
+				if f, tErr := CreateScratchFileForBlob(blobPath, "artex-lin-patch-*.bin"); tErr == nil {
 					_, _ = f.Write(patchedBuf)
 					_ = f.Close()
 					tmpPatchedFile = f.Name()

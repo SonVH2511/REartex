@@ -71,7 +71,7 @@ var versionPattern = regexp.MustCompile(`\b[0-9]+([.][0-9]+){1,3}\b`)
 func probeTool(ctx context.Context, t *ToolTest) error {
 	switch t.Adapter {
 	case "ida":
-		root, err := os.MkdirTemp("", "reartex-ida-test-*")
+		root, err := MkdirScratch("reartex-ida-test-*")
 		if err != nil {
 			return err
 		}

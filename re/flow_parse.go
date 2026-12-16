@@ -141,6 +141,7 @@ var knownFlowStageKeys = map[string]bool{
 	"title":         true,
 	"kind":          true,
 	"phase":         true,
+	"zone":          true,
 	"icon":          true,
 	"artifacts":     true,
 	"artifact_id":   true,
@@ -149,6 +150,7 @@ var knownFlowStageKeys = map[string]bool{
 	"action":        true,
 	"technique":     true,
 	"details":       true,
+	"substeps":      true,
 	"status":        true,
 	"evidence_refs": true,
 	"row":           true,
@@ -311,6 +313,7 @@ func parseFlowStagesJSON(raw []byte) ([]FlowStage, []string, error) {
 		}
 
 		st.Phase = strings.TrimSpace(decodeJSONString(obj["phase"]))
+		st.Zone = strings.TrimSpace(decodeJSONString(obj["zone"]))
 		st.Icon = strings.TrimSpace(decodeJSONString(obj["icon"]))
 		st.SymbolName = strings.TrimSpace(decodeJSONString(obj["symbol_name"]))
 		st.Action = strings.TrimSpace(decodeJSONString(obj["action"]))
@@ -330,6 +333,9 @@ func parseFlowStagesJSON(raw []byte) ([]FlowStage, []string, error) {
 		}
 		if rawRefs, ok := obj["evidence_refs"]; ok && len(bytes.TrimSpace(rawRefs)) > 0 && string(bytes.TrimSpace(rawRefs)) != "null" {
 			st.EvidenceRefs = decodeStringOrSlice(rawRefs)
+		}
+		if rawSub, ok := obj["substeps"]; ok && len(bytes.TrimSpace(rawSub)) > 0 && string(bytes.TrimSpace(rawSub)) != "null" {
+			st.Substeps = decodeStringOrSlice(rawSub)
 		}
 		if rawDet, ok := obj["details"]; ok && len(bytes.TrimSpace(rawDet)) > 0 && string(bytes.TrimSpace(rawDet)) != "null" {
 			trimmed := bytes.TrimSpace(rawDet)

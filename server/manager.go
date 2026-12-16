@@ -472,6 +472,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	// Route temporary RE staging (archive extraction, encrypted blob materialization,
+	// Python solver workspaces, and static analyzer scratch) inside <dataDir>/staging
+	// instead of host %TEMP% so live malware analysis stays within AV exclusions.
+	re.SetScratchRoot(filepath.Join(dir, "staging"))
 	if err := re.LoadToolchain(filepath.Join(dir, "re-toolchain.json")); err != nil {
 		return nil, fmt.Errorf("load RE toolchain: %w", err)
 	}

@@ -55,7 +55,7 @@ Set `ARTEX_URL` (default `http://127.0.0.1:8787`) and `ARTEX_TOKEN` (or `ARTEX_U
 
 ## 2. Standard 8-Step RE Task Lifecycle
 1. **Orient in 1 call**: `GET /api/tasks/{id}/brain/handoff` (`?format=markdown` or JSON). Always check `open_goals`, `open_intents`, `math_models`, `milestones`, `dead_ends`, `findings` (which includes both node `id` and `finding_id`/`evidence_ref`), `artifacts`, `solver_jobs`, and `solver_env`. To inspect the full verbatim output (`detail`, `metadata`, `execution_origin`) of any prior `provenance_activity_id`, call `reartex_get_activity` (or `GET /api/tasks/{id}/brain/activity/{aid}`) — read-only, creates no new activity.
-2. **Load domain skills**: Fetch `re-methodology` (and `re-solvers-and-crypto`, `re-vm-and-bytecode`, `re-packers-and-obfuscation` when relevant) via `GET /api/skills/<name>/files/SKILL.md`. To list or read bundled reference files (e.g. `references/z3-example.md`), use `GET /api/skills/<name>/files`, `GET /api/skills/<name>/files/references/z3-example.md`, or MCP `reartex_get_skill(name="re-solvers-and-crypto", file="references/z3-example.md")`.
+2. **Load domain skills**: Fetch `re-methodology` (and `re-solvers-and-crypto`, `re-vm-and-bytecode`, `re-packers-and-obfuscation`, `malware-report`, `malware-report-flow` when relevant) via `GET /api/skills/<name>/files/SKILL.md`. To list or read bundled reference files (e.g. `references/z3-example.md`, `references/campaign-intel.md`, `references/writing.md`, `references/editorial-examples.md`), use `GET /api/skills/<name>/files`, `GET /api/skills/<name>/files/references/<file>`, or MCP `reartex_get_skill(name="malware-report", file="references/campaign-intel.md")`.
 3. **Track work with Intents**: Open via `POST /api/tasks/{id}/brain/intents` (`state="running"`); close or park via `PATCH /api/tasks/{id}/brain/intents/{iid}` (`state="done"` or `"blocked"` + `blocked_reason`).
 4. **Keep external-only tasks paused when editing goals**: On `POST/PATCH /api/tasks/{id}/goals`, include `"keep_paused": true` (or `?keep_paused=1`) so REartex's internal engine does not revive and race with you.
 5. **Run verification on the REartex backend**:
@@ -88,6 +88,7 @@ Set `ARTEX_URL` (default `http://127.0.0.1:8787`) and `ARTEX_TOKEN` (or `ARTEX_U
 | `annotation:<id>` | `POST /re/annotations` (`id`) |
 | `activity:<id>` | `POST /re/solve`, `/re/solve/jobs`, `/analyze` (`activity_id`) |
 | `poc:<id>` / `analysis:<id>` | PoC capture / analysis import records |
+| `src:<id>` / `claim:<id>` | External intel sources (`POST /re/sources`) & scoped analytical claims (`POST /re/claims`) |
 
 ### Canonical Execution Flow Schema (`PUT /api/tasks/{id}/re/flow?strict=1`)
 - **Stage `kind`**: `entry` | `stage` | `decision` | `hook` | `transform` | `data` | `real` | `decoy` | `sink`
@@ -148,3 +149,27 @@ Set `ARTEX_URL` (default `http://127.0.0.1:8787`) and `ARTEX_TOKEN` (or `ARTEX_U
   ]
 }
 ```
+
+---
+
+## 4. Malware Defensive, Intelligence Citations & Client Report Endpoints
+
+When working on `malware_defensive` or multi-source campaign analysis tasks:
+1. **Load reporting & research references on demand**:
+   - `GET /api/skills/malware-report/files/SKILL.md`
+   - `GET /api/skills/malware-report/files/references/campaign-intel.md` (multi-source OSINT, primary-source tracing, denominator/unit audits, competing hypotheses)
+   - `GET /api/skills/malware-report/files/references/writing.md` (four-pass Researcher -> Analyst -> Writer -> Reviewer workflow, Executive Summary overclaim check, readable citations)
+   - `GET /api/skills/malware-report/files/references/editorial-examples.md` (annotated Vietnamese before/after examples & Executive vs Technical variants)
+   - `GET /api/skills/malware-report/files/references/full-report-example-vi.md` (complete end-to-end synthetic Vietnamese client report with editorial commentary)
+2. **Record structured dossier & citations (no blanket source-level `verified` flag)**:
+   - `GET/POST /api/tasks/{id}/re/sources` (`DELETE .../sources/{sid}`): store external sources (`title`, `publisher`, `url`, `published_at`, `updated_at_src`, `accessed_at`, `origin_type`, `cited_source_id`, `access_status`, `scope_note`) -> returns `src:<id>`.
+   - `GET/POST /api/tasks/{id}/re/claims` (`DELETE .../claims/{cid}`): store scoped claims (`statement`, `subject`, `timeframe`, `scope`, `confidence`, `rationale`, `revision_trigger`, `category`, passage-level `evidence_links[]` with `locator`, `origin_kind`, `relation: supports|contradicts|limits`) -> returns `claim:<id>` + `independent_observation_count`.
+   - `GET/POST /api/tasks/{id}/re/iocs`, `GET/POST /api/tasks/{id}/re/c2-commands`, `POST /api/tasks/{id}/re/pocs/capture`, `PATCH /api/tasks/{id}/re/pocs/{pid}`.
+3. **Draft scaffold vs edited client report & post-edit citation checks**:
+   - `POST /api/tasks/{id}/re/client-report/draft`: builds a traceable data scaffold (`artex_draft`) plus `summary_diagnostics` (explaining exact acceptance/rejection reasons for Overview items) — always run editorial & independent Reviewer passes before publishing.
+   - `POST /api/tasks/{id}/re/client-report/citations/render`: converts raw internal tokens (`fact:<id>`, `finding:<id>`, `src:<id>`, `claim:<id>`) into readable `[1]`, `[2]` citations with a backward-traceable reference table.
+   - `POST /api/tasks/{id}/re/client-report/citations/validate`: post-edit integrity audit (detects raw tokens, dangling refs, unresolved `[N]` footnotes, broken claim/source chains).
+   - `PUT /api/tasks/{id}/re/client-report`: save edited Markdown; export via `GET .../export/docx` and `GET .../export/bundle.zip` (final exports always enforce citation integrity and post-export ZIP/DOCX verification — `strict_citations=0` cannot bypass final enforcement — returning HTTP 422 on broken citations; pass `?mode=draft` to export WIP drafts with warning headers).
+4. **Decoupled Report Flow (separate from Binary Topology Execution Flow)**:
+   - `GET /api/tasks/{id}/re/report-flow` (`PUT .../re/report-flow`, `POST .../re/report-flow/seed`, `GET .../render.svg`, `GET .../render.png`, or MCP `reartex_get_report_flow` / `reartex_set_report_flow` / `reartex_seed_report_flow`).
+   - Supports multi-zone swimlanes (`stage.zone`), true branched fork/join DAG layout (`layout: "auto_branched"`), inline substeps (`stage.substeps`), dashed inferred edges, traceable `evidence_refs`, one-way seeding from Execution Flow (HTTP 409 protects existing edits unless `overwrite: true`), and non-destructive `source_changed` drift warnings when Execution Flow updates later.

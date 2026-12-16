@@ -1105,4 +1105,222 @@ func (s *MCPServer) registerTools() {
 			return omitInlineSVG(txt), false
 		},
 	})
+
+	// 8. Malware Intelligence Sources, Claims & Report Citations
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_record_intel_source",
+			Description: "Record an external intelligence source (title, publisher, url, publication/update/access dates, origin_type, cited_source_id, access_status, scope_note). Returns evidence_ref 'src:<id>'. Carries no blanket source-level verified flag.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":          intProp("REartex task ID"),
+				"id":               intProp("Optional existing source ID to update"),
+				"title":            strProp("Document or post title"),
+				"publisher":        strProp("Publishing organization or researcher"),
+				"url":              strProp("Canonical http(s) URL"),
+				"published_at":     strProp("Publication date (e.g. 2026-06-02)"),
+				"updated_at_src":   strProp("Revision or erratum date"),
+				"accessed_at":      strProp("Date analyst read the source"),
+				"origin_type":      enumProp("Source origin provenance", "original_observation", "cited_secondary", "mixed", "unknown"),
+				"cited_source_id":  intProp("Optional upstream IntelSource ID on this task"),
+				"cited_source_ref": strProp("Optional descriptor if upstream original was unreachable"),
+				"access_status":    enumProp("Read depth", "full_text_read", "excerpt_only", "secondary_only", "unreachable"),
+				"scope_note":       strProp("Observation window, metric units/denominators, or erratum details"),
+			}, "task_id", "title", "publisher"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			payload := map[string]any{
+				"id":               argInt64(args, "id"),
+				"title":            argStr(args, "title"),
+				"publisher":        argStr(args, "publisher"),
+				"url":              argStr(args, "url"),
+				"published_at":     argStr(args, "published_at"),
+				"updated_at_src":   argStr(args, "updated_at_src"),
+				"accessed_at":      argStr(args, "accessed_at"),
+				"origin_type":      argStr(args, "origin_type"),
+				"cited_source_ref": argStr(args, "cited_source_ref"),
+				"access_status":    argStr(args, "access_status"),
+				"scope_note":       argStr(args, "scope_note"),
+			}
+			if csid := argInt64(args, "cited_source_id"); csid > 0 {
+				payload["cited_source_id"] = csid
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/sources", tid), payload, 20*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_record_intel_claim",
+			Description: "Record a scoped analytical claim with passage-level evidence_links (supports|contradicts|limits, original_observation|cited_secondary). Returns evidence_ref 'claim:<id>' and independent_observation_count.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":          intProp("REartex task ID"),
+				"id":               intProp("Optional existing claim ID to update"),
+				"statement":        strProp("Concrete scoped claim statement"),
+				"subject":          strProp("Exact measured entity, metric, or component"),
+				"timeframe":        strProp("Observation timeframe"),
+				"scope":            strProp("Applicability bounds and denominator"),
+				"confidence":       enumProp("Analytic confidence", "high", "moderate", "low", "insufficient"),
+				"rationale":        strProp("Justification for confidence and unit/denominator audit"),
+				"revision_trigger": strProp("Concrete new data that would revise the assessment"),
+				"category":         enumProp("Evidence tier", "sample_direct", "external_context", "synthesis"),
+				"evidence_links": map[string]any{
+					"type":        "array",
+					"description": "Passage-level links with source_id or internal_ref, locator, origin_kind, relation, excerpt",
+					"items":       map[string]any{"type": "object"},
+				},
+			}, "task_id", "statement", "subject", "scope", "rationale", "evidence_links"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			payload := map[string]any{
+				"id":               argInt64(args, "id"),
+				"statement":        argStr(args, "statement"),
+				"subject":          argStr(args, "subject"),
+				"timeframe":        argStr(args, "timeframe"),
+				"scope":            argStr(args, "scope"),
+				"confidence":       argStr(args, "confidence"),
+				"rationale":        argStr(args, "rationale"),
+				"revision_trigger": argStr(args, "revision_trigger"),
+				"category":         argStr(args, "category"),
+				"evidence_links":   args["evidence_links"],
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/claims", tid), payload, 20*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_render_report_citations",
+			Description: "Convert internal tracking tokens (fact:N, finding:N, src:N, claim:N) in Markdown into readable [1], [2] citations paired with a traceable reference table.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":  intProp("REartex task ID"),
+				"markdown": strProp("Optional Markdown text (defaults to saved client report)"),
+				"language": enumProp("Output language for traceability table", "vi", "en"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			payload := map[string]any{
+				"markdown": argStr(args, "markdown"),
+				"language": argStr(args, "language"),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/client-report/citations/render", tid), payload, 20*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_validate_report_citations",
+			Description: "Validate citation links in the saved (or supplied) client report after editing: checks raw internal tokens, dangling refs, unresolved [N] footnotes, broken claim links, and circular source chains.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":  intProp("REartex task ID"),
+				"markdown": strProp("Optional Markdown text (defaults to saved client report)"),
+				"language": enumProp("Language hint", "vi", "en"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			payload := map[string]any{
+				"markdown": argStr(args, "markdown"),
+				"language": argStr(args, "language"),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/client-report/citations/validate", tid), payload, 20*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_get_report_flow",
+			Description: "Fetch the decoupled Report Flow diagram (separate from Binary Topology's Execution Flow), including topology diagnostics (linear vs branched vs swimlane_branched), source_execution_hash, and whether Execution Flow changed since seeding.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":     intProp("REartex task ID"),
+				"include_svg": boolProp("Include rendered SVG markup (default false to save context)"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			q := "?include_svg=0"
+			if argBool(args, "include_svg", false) {
+				q = "?include_svg=1"
+			}
+			return s.callAPI(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%d/re/report-flow%s", tid, q), nil, 20*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_set_report_flow",
+			Description: "Save the decoupled Report Flow diagram (independent of Binary Topology Execution Flow). Supports multi-zone swimlanes (stage.zone), parallel/conditional branching (layout='auto_branched'), inline substeps (stage.substeps), dashed inferred/external edges, and traceable evidence_refs (fact:N, finding:N, src:N, claim:N).",
+			InputSchema: objSchema(map[string]any{
+				"task_id":                   intProp("REartex task ID"),
+				"title":                     strProp("Diagram title (English)"),
+				"layout":                    strProp("Layout hint: auto_branched (default) | swimlanes | two_row_zigzag"),
+				"summary_bar":               strProp("Concise bottom summary strip"),
+				"source_note":               strProp("Optional attribution/scope note"),
+				"stages":                    map[string]any{"type": "array", "description": "Array of FlowStage objects (id, step, title, zone, icon, artifacts, action, technique, details, substeps, status, evidence_refs)"},
+				"edges":                     map[string]any{"type": "array", "description": "Array of FlowEdge objects (from, to, label, kind, status, evidence_refs)"},
+				"capabilities":              map[string]any{"type": "array", "description": "Optional terminal capability items ({icon, label})"},
+				"acknowledge_source_change": boolProp("Set true to acknowledge Execution Flow drift without overwriting your Report Flow edits"),
+				"strict":                    boolProp("Set true to fail closed (422) if any confirmed stage/edge lacks valid evidence_refs"),
+			}, "task_id", "title", "stages"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			payload := map[string]any{
+				"title":                     argStr(args, "title"),
+				"layout":                    argStr(args, "layout"),
+				"summary_bar":               argStr(args, "summary_bar"),
+				"source_note":               argStr(args, "source_note"),
+				"stages":                    args["stages"],
+				"edges":                     args["edges"],
+				"capabilities":              args["capabilities"],
+				"acknowledge_source_change": argBool(args, "acknowledge_source_change", false),
+			}
+			q := ""
+			if argBool(args, "strict", false) {
+				q = "?strict=1"
+			}
+			return s.callAPI(ctx, http.MethodPut, fmt.Sprintf("/api/tasks/%d/re/report-flow%s", tid, q), payload, 25*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_seed_report_flow",
+			Description: "One-way seed the decoupled Report Flow from Binary Topology's current Execution Flow (records source_execution_hash & preserves evidence_refs). Fails with 409 if a Report Flow already exists unless overwrite=true.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":   intProp("REartex task ID"),
+				"overwrite": boolProp("Must be true to overwrite an existing Report Flow (default false preserves edits)"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			payload := map[string]any{
+				"overwrite": argBool(args, "overwrite", false),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/report-flow/seed", tid), payload, 20*time.Second)
+		},
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -20,7 +21,7 @@ type ArchiveExtractBudget struct {
 	MaxFiles           int
 	MaxTotalBytes      int64
 	MaxSingleFileBytes int64
-	ScratchRoot        string // optional parent directory for isolated artex-7z-* temp dirs (defaults to os.TempDir())
+	ScratchRoot        string // optional parent directory for isolated artex-7z-* temp dirs (defaults to ScratchRootForBlob / ScratchRoot / os.TempDir())
 }
 
 // DefaultArchiveExtractBudget returns the standard static-ingestion extraction limits.
@@ -240,6 +241,16 @@ func Find7ZipBinary() (string, bool) {
 			return p, true
 		}
 	}
+	if runtime.GOOS == "windows" {
+		for _, cand := range []string{
+			`C:\Program Files\7-Zip\7z.exe`,
+			`C:\Program Files (x86)\7-Zip\7z.exe`,
+		} {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand, true
+			}
+		}
+	}
 	return "", false
 }
 
@@ -265,6 +276,7 @@ func ExtractArchiveWithBudget(ctx context.Context, srcPath, password string, bud
 		return collectExtractedDirWithBudget(cleanSrc, budget)
 	}
 	// Transparently materialize ARTXQB01 encrypted-at-rest vault blobs into an isolated temp file.
+	origSrc := cleanSrc
 	readableSrc, cleanupBlob, prepErr := PrepareReadableBlobForTool(cleanSrc, filepath.Ext(cleanSrc))
 	if prepErr != nil {
 		return nil, fmt.Errorf("prepare source blob (%s): %w", cleanSrc, prepErr)
@@ -336,8 +348,17 @@ func ExtractArchiveWithBudget(ctx context.Context, srcPath, password string, bud
 		}
 
 		// Phase 2: extract into isolated temp directory with live scratch-disk watchdog.
-		tmpDir, mErr := os.MkdirTemp(budget.ScratchRoot, "artex-7z-*")
+		scratchParent := strings.TrimSpace(budget.ScratchRoot)
+		if scratchParent == "" {
+			scratchParent = ScratchRootForBlob(origSrc)
+		}
+		tmpDir, mErr := MkdirScratchIn(scratchParent, "artex-7z-*")
 		if mErr != nil {
+			return nil, mErr
+		}
+		outDir := filepath.Join(tmpDir, "out")
+		if mErr := os.MkdirAll(outDir, 0o700); mErr != nil {
+			_ = os.RemoveAll(tmpDir)
 			return nil, mErr
 		}
 		runCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -353,7 +374,7 @@ func ExtractArchiveWithBudget(ctx context.Context, srcPath, password string, bud
 				case <-runCtx.Done():
 					return
 				case <-tk.C:
-					fc, tb, mf := measureDirUsage(tmpDir)
+					fc, tb, mf := measureDirUsage(outDir)
 					if fc > budget.MaxFiles {
 						scratchReason.Store(fmt.Sprintf("scratch file count %d exceeded limit %d", fc, budget.MaxFiles))
 						scratchExceeded.Store(true)
@@ -376,8 +397,8 @@ func ExtractArchiveWithBudget(ctx context.Context, srcPath, password string, bud
 			}
 		}()
 
-		args := []string{"x", cleanSrc, "-o" + tmpDir, "-y", "-bd", "-snl-", "-p" + pw}
-		out, stderr, runErr := runBoundedCmd(runCtx, sevenZip, args...)
+		args := []string{"x", cleanSrc, "-o" + outDir, "-y", "-bd", "-snl-", "-p" + pw}
+		out, stderr, runErr := runBoundedCmdEnv(runCtx, tempDirEnv(tmpDir), sevenZip, args...)
 		cancel()
 		<-watchDone
 
@@ -388,7 +409,7 @@ func ExtractArchiveWithBudget(ctx context.Context, srcPath, password string, bud
 		}
 
 		if runErr == nil {
-			items, walkErr := collectExtractedDirWithBudget(tmpDir, budget)
+			items, walkErr := collectExtractedDirWithBudget(outDir, budget)
 			_ = os.RemoveAll(tmpDir)
 			var bErr *ErrArchiveBudgetExceeded
 			if errors.As(walkErr, &bErr) {

@@ -110,7 +110,7 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 	}
 	cleanIDAUnpackedFragments(workDir, workI64)
 
-	tmpDir, err := os.MkdirTemp("", "artex-ida-mut-*")
+	tmpDir, err := MkdirScratchForBlob(blobPath, "artex-ida-mut-*")
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +128,7 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 		return nil, err
 	}
 
-	var extraEnv []string
+	extraEnv := tempDirEnv(tmpDir)
 	if cleanUsr := prepareCleanIDAUserDir(baseDir); cleanUsr != "" {
 		extraEnv = append(extraEnv, "IDAUSR="+cleanUsr)
 	}

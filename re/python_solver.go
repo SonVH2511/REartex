@@ -860,7 +860,21 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	tmpDir, err := os.MkdirTemp("", "artex-pysolve-*")
+	scratchBlob := strings.TrimSpace(req.PrimaryBlob)
+	if scratchBlob == "" && len(req.ArtifactBlobs) > 0 {
+		keys := make([]string, 0, len(req.ArtifactBlobs))
+		for k := range req.ArtifactBlobs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if bp := strings.TrimSpace(req.ArtifactBlobs[k]); bp != "" {
+				scratchBlob = bp
+				break
+			}
+		}
+	}
+	tmpDir, err := MkdirScratchForBlob(scratchBlob, "artex-pysolve-*")
 	if err != nil {
 		return nil, err
 	}
@@ -868,6 +882,10 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 
 	extractDir := filepath.Join(tmpDir, "extracted")
 	if err := os.MkdirAll(extractDir, 0o700); err != nil {
+		return nil, err
+	}
+	pyTmpDir := filepath.Join(tmpDir, "tmp")
+	if err := os.MkdirAll(pyTmpDir, 0o700); err != nil {
 		return nil, err
 	}
 	checkpointDir := strings.TrimSpace(req.CheckpointDir)
@@ -943,12 +961,16 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 		wslScript := windowsToWSLPath(scriptPath)
 		wslPrimary := windowsToWSLPath(matReq.PrimaryBlob)
 		wslExtract := windowsToWSLPath(extractDir)
+		wslTmp := windowsToWSLPath(pyTmpDir)
 		wslArgs := []string{
 			"-d", altRT.WSLDistro, "--exec", "env",
 			"PYTHONIOENCODING=utf-8",
 			"PYTHONUNBUFFERED=1",
 			"PYTHONDONTWRITEBYTECODE=1",
 			"PYTHONSAFEPATH=1",
+			"TMPDIR=" + wslTmp,
+			"TEMP=" + wslTmp,
+			"TMP=" + wslTmp,
 			"ARTEX_ARTIFACT_PATH=" + wslPrimary,
 			"ARTIFACT_PATH=" + wslPrimary,
 			"ARTEX_ARTIFACTS_JSON=" + string(wslArtJSON),
@@ -992,6 +1014,9 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 			"PYTHONIOENCODING=utf-8",
 			"PYTHONUNBUFFERED=1",
 			"PYTHONDONTWRITEBYTECODE=1",
+			"TEMP=" + pyTmpDir,
+			"TMP=" + pyTmpDir,
+			"TMPDIR=" + pyTmpDir,
 			"ARTEX_ARTIFACT_PATH=" + matReq.PrimaryBlob,
 			"ARTIFACT_PATH=" + matReq.PrimaryBlob, // backwards-compatible alias
 			"ARTEX_ARTIFACTS_JSON=" + string(artMapJSON),
@@ -1009,9 +1034,10 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 		if jid := strings.TrimSpace(req.JobID); jid != "" {
 			env = append(env, "ARTEX_JOB_ID="+jid)
 		}
-		// Preserve essential OS/Python runtime lookup variables without exposing secrets.
+		// Preserve essential OS/Python runtime lookup variables without exposing secrets
+		// or spilling temporary solver files into host %TEMP%.
 		// Only forward proxy settings when network_policy="restricted" (passive Stage-N fetch).
-		passVars := []string{"SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME", "LD_LIBRARY_PATH"}
+		passVars := []string{"SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOME", "LD_LIBRARY_PATH"}
 		if netPolicy == "restricted" {
 			passVars = append(passVars, "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy")
 		}

@@ -66,9 +66,11 @@ import type {
   REC2Command,
   REClientReport,
   REFlowGraph,
+  REFlowTopologyDiagnostics,
   REIOC,
   REMalwareDossier,
   REPoCMedia,
+  REReportFlowRecord,
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
@@ -1782,6 +1784,7 @@ export const api = {
       iocs: arr(d.iocs),
       c2_commands: arr(d.c2_commands),
       flow_graph: d.flow_graph ?? null,
+      report_flow: d.report_flow ?? null,
       pocs: arr(d.pocs),
       client_report: d.client_report ?? null,
       source_status: d.source_status ?? null,
@@ -1846,8 +1849,51 @@ export const api = {
       flow_graph: REFlowGraph;
       svg: string;
       provenance?: import("./types").REFlowProvenanceSummary;
+      topology?: REFlowTopologyDiagnostics;
       warnings?: string[];
     }>(`/tasks/${encodeURIComponent(taskId)}/re/flow${opts?.strict ? "?strict=1" : ""}`, fg),
+  reGetReportFlow: (taskId: string, includeSvg = true) =>
+    get<{
+      report_flow: REReportFlowRecord | null;
+      svg: string;
+      provenance?: import("./types").REFlowProvenanceSummary;
+      topology?: REFlowTopologyDiagnostics;
+      execution_topology?: REFlowTopologyDiagnostics | null;
+      has_execution_flow: boolean;
+      current_execution_hash?: string;
+      source_execution_hash?: string;
+      source_changed: boolean;
+      seeded_at?: string | null;
+    }>(`/tasks/${encodeURIComponent(taskId)}/re/report-flow${includeSvg ? "" : "?include_svg=0"}`),
+  reSaveReportFlow: (
+    taskId: string,
+    fg: REFlowGraph,
+    opts?: { strict?: boolean; acknowledgeSourceChange?: boolean },
+  ) =>
+    put<{
+      report_flow: REReportFlowRecord;
+      svg: string;
+      provenance?: import("./types").REFlowProvenanceSummary;
+      topology?: REFlowTopologyDiagnostics;
+      warnings?: string[];
+      source_changed: boolean;
+    }>(
+      `/tasks/${encodeURIComponent(taskId)}/re/report-flow${opts?.strict ? "?strict=1" : ""}`,
+      {
+        ...fg,
+        ...(opts?.acknowledgeSourceChange ? { acknowledge_source_change: true } : {}),
+      },
+    ),
+  reSeedReportFlow: (taskId: string, overwrite = false) =>
+    post<{
+      seeded: boolean;
+      report_flow: REReportFlowRecord;
+      svg: string;
+      provenance?: import("./types").REFlowProvenanceSummary;
+      topology?: REFlowTopologyDiagnostics;
+      warnings?: string[];
+      source_changed: boolean;
+    }>(`/tasks/${encodeURIComponent(taskId)}/re/report-flow/seed`, { overwrite }),
   reFetchAuthedBlobUrl: async (path: string): Promise<string> => {
     const token = getToken();
     const headers: Record<string, string> = {};
