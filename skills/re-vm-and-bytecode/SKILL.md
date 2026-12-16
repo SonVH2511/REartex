@@ -51,7 +51,7 @@ When a binary contains 1,000–100,000 states (`state = next_table[state][input_
 1. Extract the transition graph statically in `re_python_solve`: `(state, input_byte) -> (next_state, side_effect)`.
 2. Identify `START_STATE`, `ACCEPT_STATE` (and explicit `TRAP/DEAD_STATE`!).
 3. **Crucial State-Key Rule**: Check whether transitions also mutate an auxiliary accumulator/buffer read at `ACCEPT_STATE`!
-   - Pure DFA/Maze: BFS over `state` finds the shortest accepting input in milliseconds.
+   - Pure DFA/Maze: BFS over `state` finds a shortest accepting input when the reachable state graph is small.
    - Stateful transducer (`FlareCalc` pattern): BFS/Dijkstra state key MUST be `(state_id, live_buffer_tuple)`, pruning dead states.
 
 ---

@@ -32,7 +32,8 @@ type Input struct {
 	Facts            []*db.Node // All non-origin/non-dismissed exploration facts (bucketed by provenance in renderREMarkdown)
 	VerifiedFacts    []*db.Node // Provenance-verified observations only (re-checked inside renderREMarkdown)
 	ArtifactBindings map[int64][]re.FindingArtifactBinding
-	Dossier          *re.MalwareDossier // Optional structured malware dossier (IOCs, C2 commands, FlowGraph, PoCs)
+	Dossier          *re.MalwareDossier     // Optional structured malware dossier (IOCs, C2 commands, FlowGraph, PoCs)
+	SourceStatus     *re.ReportSourceStatus // Optional completeness/truncation/error metadata for report sources
 }
 
 // reportMaxGaps caps the coverage gap list of the report; the rest is counted.

@@ -30,6 +30,7 @@ import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { formatCooldownText, resolveLLMHealth } from "@/lib/llm-health";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 import { setVisibleInterval } from "@/lib/polling";
@@ -79,38 +80,7 @@ const EFFORT_LEVELS: { value: string; label: string }[] = [
 ];
 
 function cooldownText(secs: number) {
-  if (secs <= 0) return "";
-  if (secs < 60) return t("{n}s", { n: secs });
-  return t("{n}min", { n: Math.ceil(secs / 60) });
-}
-
-// The "healthy or not" badge a profile shows on its card. A profile without a Key cannot send any request at all — say that before the breaker;
-// the exception is Ollama, a keyless local server that IS callable without a key. The other states come from the pool's breaker
-// records (with polling off no new records appear, so "healthy" = no known failure).
-type Health = { label: string; cls: string; hint?: string };
-function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
-    return {
-      label: t("No Key configured"),
-      cls: "border-muted-foreground/40 text-muted-foreground",
-      hint: t("No API Key set; cannot be called"),
-    };
-  }
-  if (m?.state === "tripped") {
-    return {
-      label: m.cooldown_secs > 0 ? t("Tripped · {cooldown}", { cooldown: cooldownText(m.cooldown_secs) }) : t("Tripped"),
-      cls: "border-destructive/50 text-destructive",
-      hint: m.last_error,
-    };
-  }
-  if (m?.state === "degraded") {
-    return {
-      label: t("Degraded · failed {count} times", { count: m.fails }),
-      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
-      hint: m.last_error,
-    };
-  }
-  return { label: t("Healthy"), cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
+  return formatCooldownText(secs);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -930,6 +900,8 @@ function ProfileSheet({
 export default function LLMPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
+  const [poolError, setPoolError] = React.useState<string | null>(null);
+  const [profilesError, setProfilesError] = React.useState<string | null>(null);
   const [poolOpen, setPoolOpen] = React.useState(false);
   // The drawer's open flag and its content are stored separately: editing stays put on close, otherwise during the closing animation the title would flash
   // from "Edit X" to "New". editing = null means create.
@@ -943,16 +915,18 @@ export default function LLMPage() {
   const loadPool = React.useCallback(async () => {
     try {
       setPool(await api.llmPool());
-    } catch {
-      /* ignore */
+      setPoolError(null);
+    } catch (e) {
+      setPoolError((e as Error)?.message || t("Failed to load pool health status"));
     }
   }, []);
 
   const load = React.useCallback(async () => {
     try {
       setProfiles(await api.llmProfiles());
-    } catch {
-      /* ignore */
+      setProfilesError(null);
+    } catch (e) {
+      setProfilesError((e as Error)?.message || t("Failed to load LLM profiles"));
     }
     await loadPool();
   }, [loadPool]);
@@ -1027,9 +1001,17 @@ export default function LLMPage() {
         </TabsList>
 
         <TabsContent value="profiles" className="mt-4">
+          {(profilesError || poolError) && (
+            <div className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-700 text-xs dark:text-amber-300">
+              <span>{profilesError || t("Pool health status unavailable: {error}", { error: poolError ?? "" })}</span>
+              <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void load()}>
+                {t("Retry")}
+              </Button>
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {profiles.map((p) => {
-              const h = healthOf(p, health.get(p.id));
+              const h = resolveLLMHealth(p, health.get(p.id), { poolLoaded: pool !== null, poolError });
               return (
                 // biome-ignore lint/a11y/useSemanticElements: the card contains its own action buttons; a native <button> would nest buttons (invalid HTML)
                 <Card

@@ -35,6 +35,7 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
@@ -51,7 +52,22 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import type { REFlowGraph, REMalwareDossier, TaskDomain } from "@/lib/types";
+import { useDesktopDirtySource } from "@/lib/desktop-bridge";
+import {
+  clearSessionReportDraft,
+  ensureSessionReportDraftDirtySource,
+  getCurrentReportAccount,
+  getSessionReportDraft,
+  setSessionReportDraft,
+} from "@/lib/re-report-draft-store";
+import type {
+  REClientReport,
+  REFlowGraph,
+  REIOC,
+  REMalwareDossier,
+  REReportSourceStatus,
+  TaskDomain,
+} from "@/lib/types";
 import { copyText } from "@/lib/utils";
 
 const RE_REPORT_TEMPLATES = [
@@ -183,15 +199,77 @@ export function ReportTab({
   const [flowJsonText, setFlowJsonText] = React.useState<string>("");
   const [savingFlow, setSavingFlow] = React.useState(false);
 
-  // Client report composer state
-  const [reportLang, setReportLang] = React.useState<"vi" | "en">("vi");
-  const [reportTitle, setReportTitle] = React.useState<string>("");
-  const [clientMd, setClientMd] = React.useState<string>("");
+  // Client report composer state — separated cleanly into saved snapshot vs live editor.
+  // Live unsaved edits are mirrored in the volatile per-(account, taskId) session store so
+  // switching tasks or unmounting/remounting never drops unsaved drafts (U01-R).
+  const initialAccount = domain === "re" ? getCurrentReportAccount() : "__anonymous__";
+  const initialDraft = domain === "re" ? getSessionReportDraft(initialAccount, taskId) : null;
+  const [savedReport, setSavedReport] = React.useState<REClientReport | null>(null);
+  const [reportLang, setReportLang] = React.useState<"vi" | "en">(initialDraft?.language ?? "vi");
+  // Draft generation language is strictly decoupled from the current document's language (L01):
+  // toggling draftLang chooses which language Draft from Dossier generates next without
+  // silently relabeling or translating an existing saved report.
+  const [draftLang, setDraftLang] = React.useState<"vi" | "en">(initialDraft?.language ?? "vi");
+  const [reportTitle, setReportTitle] = React.useState<string>(initialDraft?.title ?? "");
+  const [clientMd, setClientMd] = React.useState<string>(initialDraft?.markdown ?? "");
   const [clientView, setClientView] = React.useState<"split" | "edit" | "preview">("split");
   const [savingReport, setSavingReport] = React.useState(false);
   const [draftingReport, setDraftingReport] = React.useState(false);
   const [exportingDocx, setExportingDocx] = React.useState(false);
   const [exportingZip, setExportingZip] = React.useState(false);
+  const [emptyExportAlert, setEmptyExportAlert] = React.useState<{
+    kind: "docx" | "zip";
+    mode: "final" | "draft";
+  } | null>(null);
+  const [conflictState, setConflictState] = React.useState<{
+    action: "save" | "docx" | "zip";
+    mode: "final" | "draft";
+    message: string;
+    currentReport: REClientReport | null;
+  } | null>(null);
+  const [assetChangedAlert, setAssetChangedAlert] = React.useState<{
+    action: "save" | "docx" | "zip";
+    mode: "final" | "draft";
+    message: string;
+    changed: string[];
+    removed: string[];
+    forceSave?: boolean;
+  } | null>(null);
+  const [unapprovedMediaAlert, setUnapprovedMediaAlert] = React.useState<{
+    kind: "docx" | "zip";
+    mode: "final" | "draft";
+    message: string;
+    unapproved: Array<{
+      id: number;
+      title: string;
+      filename: string;
+      alt?: string;
+      target?: string;
+      line?: number;
+      reason: string;
+    }>;
+  } | null>(null);
+  const [draftPreview, setDraftPreview] = React.useState<{
+    taskId: string;
+    language: "vi" | "en";
+    title: string;
+    markdown: string;
+    approvedAssets: Record<string, string>;
+    requestedAtRev: number;
+    hasExisting: boolean;
+    excludedUnapprovedPoCs: Array<{ id: number; title: string; filename: string; behavior_group?: string }>;
+    excludedUnverifiedIOCs: Array<{
+      id: number;
+      kind: string;
+      defanged: string;
+      role?: string;
+      verified: boolean;
+      needs_review: boolean;
+      review_reason?: string;
+    }>;
+    sourceStatus: REReportSourceStatus | null;
+  } | null>(null);
+  const [sourceLoadError, setSourceLoadError] = React.useState<string | null>(null);
   const [missingMediaAlert, setMissingMediaAlert] = React.useState<{
     kind: "docx" | "zip";
     message: string;
@@ -199,6 +277,184 @@ export function ReportTab({
     warnings: string[];
     embeddedCount: number;
   } | null>(null);
+
+  // Monotonic refs guarding against out-of-order responses, metadata refreshes, and task switches
+  const activeTaskIdRef = React.useRef<string>(taskId);
+  const activeAccountRef = React.useRef<string>(initialAccount);
+  const savedReportRef = React.useRef<REClientReport | null>(null);
+  savedReportRef.current = savedReport;
+  // Provenance of the active unsaved draft (locked to the base version the draft branched from
+  // so revisiting a task after another tab wrote D never silently fast-forwards the expected hash).
+  const draftBaseRef = React.useRef<{
+    contentHash: string;
+    bundleHash?: string;
+    assetHashes?: Record<string, string>;
+  } | null>(
+    initialDraft
+      ? {
+          contentHash: initialDraft.baseContentHash || "__none__",
+          bundleHash: initialDraft.baseBundleHash,
+          assetHashes: initialDraft.reviewedAssetHashes ? { ...initialDraft.reviewedAssetHashes } : undefined,
+        }
+      : null,
+  );
+  // Asset digests reviewed during preview or loaded with the base report prior to saving.
+  const reviewedAssetHashesRef = React.useRef<Record<string, string>>(
+    initialDraft?.reviewedAssetHashes ? { ...initialDraft.reviewedAssetHashes } : {},
+  );
+  const editorRevRef = React.useRef<number>(initialDraft ? 1 : 0);
+  const taskInitRevRef = React.useRef<number>(0);
+  const hydratedTaskIdRef = React.useRef<string | null>(initialDraft ? taskId : null);
+  const dossierReqSeqRef = React.useRef<number>(0);
+  const latestDossierSeqRef = React.useRef<number>(0);
+  const saveReqSeqRef = React.useRef<number>(0);
+  const latestSaveSeqRef = React.useRef<number>(0);
+  const savedMutationSeqRef = React.useRef<number>(0);
+  const flowUserEditedRef = React.useRef<boolean>(false);
+  const editorStateRef = React.useRef<{
+    taskId: string;
+    lang: "vi" | "en";
+    title: string;
+    md: string;
+    rev: number;
+  }>({
+    taskId,
+    lang: initialDraft?.language ?? "vi",
+    title: initialDraft?.title ?? "",
+    md: initialDraft?.markdown ?? "",
+    rev: initialDraft ? 1 : 0,
+  });
+
+  const computeIsDirty = React.useCallback(
+    (lang: "vi" | "en", title: string, md: string, savedSnap: REClientReport | null): boolean => {
+      if (domain !== "re") return false;
+      if (savedSnap) {
+        const savedLang: "vi" | "en" = savedSnap.language === "en" ? "en" : "vi";
+        return (
+          title.trim() !== (savedSnap.title || "").trim() ||
+          md !== (savedSnap.markdown || "") ||
+          lang !== savedLang
+        );
+      }
+      return title.trim().length > 0 || md.trim().length > 0;
+    },
+    [domain],
+  );
+
+  const syncSessionDraft = React.useCallback(
+    (targetTaskId: string, lang: "vi" | "en", title: string, md: string, savedSnap: REClientReport | null) => {
+      if (domain !== "re") return;
+      const acct = getCurrentReportAccount();
+      activeAccountRef.current = acct;
+      if (!draftBaseRef.current) {
+        draftBaseRef.current = savedSnap
+          ? {
+              contentHash: savedSnap.content_hash || "__none__",
+              bundleHash: savedSnap.bundle_hash,
+              assetHashes: savedSnap.approved_assets ? { ...savedSnap.approved_assets } : undefined,
+            }
+          : { contentHash: "__none__" };
+      }
+      const mergedAssets: Record<string, string> = {
+        ...(draftBaseRef.current.assetHashes ?? {}),
+        ...reviewedAssetHashesRef.current,
+      };
+      if (computeIsDirty(lang, title, md, savedSnap)) {
+        setSessionReportDraft(acct, targetTaskId, {
+          language: lang,
+          title,
+          markdown: md,
+          baseContentHash: draftBaseRef.current.contentHash || "__none__",
+          baseBundleHash: draftBaseRef.current.bundleHash,
+          reviewedAssetHashes: Object.keys(mergedAssets).length > 0 ? mergedAssets : undefined,
+        });
+      } else {
+        clearSessionReportDraft(acct, targetTaskId);
+      }
+    },
+    [domain, computeIsDirty],
+  );
+
+  React.useEffect(() => {
+    if (domain === "re") {
+      ensureSessionReportDraftDirtySource();
+    }
+  }, [domain]);
+
+  const isClientReportDirty = React.useMemo(
+    () => computeIsDirty(reportLang, reportTitle, clientMd, savedReport),
+    [computeIsDirty, reportLang, reportTitle, clientMd, savedReport],
+  );
+
+  useDesktopDirtySource(`re-client-report:${taskId}`, isClientReportDirty);
+
+  const updateReportTitle = React.useCallback(
+    (next: string) => {
+      editorRevRef.current += 1;
+      const curTask = activeTaskIdRef.current;
+      editorStateRef.current = {
+        ...editorStateRef.current,
+        taskId: curTask,
+        title: next,
+        rev: editorRevRef.current,
+      };
+      syncSessionDraft(curTask, editorStateRef.current.lang, next, editorStateRef.current.md, savedReportRef.current);
+      setReportTitle(next);
+    },
+    [syncSessionDraft],
+  );
+
+  const updateClientMd = React.useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const val = typeof next === "function" ? next(editorStateRef.current.md) : next;
+      editorRevRef.current += 1;
+      const curTask = activeTaskIdRef.current;
+      editorStateRef.current = {
+        ...editorStateRef.current,
+        taskId: curTask,
+        md: val,
+        rev: editorRevRef.current,
+      };
+      syncSessionDraft(curTask, editorStateRef.current.lang, editorStateRef.current.title, val, savedReportRef.current);
+      if (val.trim()) {
+        setEmptyExportAlert(null);
+      }
+      setClientMd(val);
+    },
+    [syncSessionDraft],
+  );
+
+  const hydrateEditorFromSaved = React.useCallback((rep: REClientReport | null, targetTaskId: string) => {
+    const lang: "vi" | "en" = rep?.language === "en" ? "en" : "vi";
+    const title = rep?.title || "";
+    const md = rep?.markdown || "";
+    editorRevRef.current += 1;
+    editorStateRef.current = {
+      taskId: targetTaskId,
+      lang,
+      title,
+      md,
+      rev: editorRevRef.current,
+    };
+    hydratedTaskIdRef.current = targetTaskId;
+    draftBaseRef.current = rep
+      ? {
+          contentHash: rep.content_hash || "__none__",
+          bundleHash: rep.bundle_hash,
+          assetHashes: rep.approved_assets ? { ...rep.approved_assets } : undefined,
+        }
+      : { contentHash: "__none__" };
+    reviewedAssetHashesRef.current = rep?.approved_assets ? { ...rep.approved_assets } : {};
+    clearSessionReportDraft(getCurrentReportAccount(), targetTaskId);
+    setReportLang(lang);
+    setDraftLang(lang);
+    setReportTitle(title);
+    setClientMd(md);
+    setEmptyExportAlert(null);
+    setConflictState(null);
+    setAssetChangedAlert(null);
+    setUnapprovedMediaAlert(null);
+  }, []);
 
   // Authenticated blob URLs for previewing flow & PoC images inside Markdown & Gallery
   const [pocUrls, setPocUrls] = React.useState<Record<string, string>>({});
@@ -215,6 +471,12 @@ export function ReportTab({
   const [iocStage, setIocStage] = React.useState("");
   const [iocRole, setIocRole] = React.useState("");
   const [iocCondition, setIocCondition] = React.useState("");
+  const [iocEvidenceRef, setIocEvidenceRef] = React.useState("");
+  const [editingIocId, setEditingIocId] = React.useState<number | null>(null);
+  const [editIocStage, setEditIocStage] = React.useState("");
+  const [editIocRole, setEditIocRole] = React.useState("");
+  const [editIocCondition, setEditIocCondition] = React.useState("");
+  const [editIocEvidenceRef, setEditIocEvidenceRef] = React.useState("");
 
   const [cmdName, setCmdName] = React.useState("");
   const [cmdDir, setCmdDir] = React.useState("c2_to_client");
@@ -247,57 +509,202 @@ export function ReportTab({
     };
   }, [domain, taskId, template]);
 
-  const loadDossier = React.useCallback(async () => {
-    if (domain !== "re") return;
-    try {
-      const [d, fgResp] = await Promise.all([
-        api.reGetMalwareDossier(taskId),
-        api.reGetFlowGraph(taskId).catch(() => ({ flow_graph: null, svg: "" })),
-      ]);
-      setDossier(d);
-      setFlowSvg(fgResp.svg || "");
-      if (fgResp.flow_graph) {
-        setFlowJsonText(JSON.stringify(fgResp.flow_graph, null, 2));
-      } else if (!flowJsonText) {
-        setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
+  const loadDossier = React.useCallback(
+    async (opts?: { metadataOnly?: boolean }) => {
+      if (domain !== "re") return;
+      const reqTaskId = taskId;
+      const reqSeq = ++dossierReqSeqRef.current;
+      const startMutationSeq = savedMutationSeqRef.current;
+      try {
+        const [d, fgResp] = await Promise.all([
+          api.reGetMalwareDossier(reqTaskId),
+          api.reGetFlowGraph(reqTaskId).catch(() => ({ flow_graph: null, svg: "" })),
+        ]);
+        // Drop responses belonging to a previous task or superseded by a newer dossier fetch.
+        if (reqTaskId !== activeTaskIdRef.current || reqSeq < latestDossierSeqRef.current) {
+          return;
+        }
+        latestDossierSeqRef.current = reqSeq;
+        setSourceLoadError(null);
+        setDossier(d);
+        setFlowSvg(fgResp.svg || "");
+        if (!flowUserEditedRef.current) {
+          if (fgResp.flow_graph) {
+            setFlowJsonText(JSON.stringify(fgResp.flow_graph, null, 2));
+          } else {
+            setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
+          }
+        }
+        // Only update saved snapshot if no newer local Save completed while this GET was in flight.
+        if (startMutationSeq === savedMutationSeqRef.current) {
+          savedReportRef.current = d.client_report ?? null;
+          setSavedReport(d.client_report ?? null);
+        }
+        // Check if an unsaved volatile session draft exists for this (account, taskId).
+        const sessionDraft = getSessionReportDraft(getCurrentReportAccount(), reqTaskId);
+        if (sessionDraft) {
+          // Preserve the draft's original base version provenance — NEVER silently fast-forward
+          // draftBaseRef to a newer server version D written by another session while away!
+          if (!draftBaseRef.current) {
+            draftBaseRef.current = {
+              contentHash: sessionDraft.baseContentHash || "__none__",
+              bundleHash: sessionDraft.baseBundleHash,
+              assetHashes: sessionDraft.reviewedAssetHashes ? { ...sessionDraft.reviewedAssetHashes } : undefined,
+            };
+          }
+          if (sessionDraft.reviewedAssetHashes && Object.keys(reviewedAssetHashesRef.current).length === 0) {
+            reviewedAssetHashesRef.current = { ...sessionDraft.reviewedAssetHashes };
+          }
+          const latestServer = savedReportRef.current;
+          if (!computeIsDirty(sessionDraft.language, sessionDraft.title, sessionDraft.markdown, latestServer)) {
+            clearSessionReportDraft(getCurrentReportAccount(), reqTaskId);
+            draftBaseRef.current = latestServer
+              ? {
+                  contentHash: latestServer.content_hash || "__none__",
+                  bundleHash: latestServer.bundle_hash,
+                  assetHashes: latestServer.approved_assets ? { ...latestServer.approved_assets } : undefined,
+                }
+              : { contentHash: "__none__" };
+            reviewedAssetHashesRef.current = latestServer?.approved_assets ? { ...latestServer.approved_assets } : {};
+          } else {
+            const serverHash = latestServer?.content_hash || "__none__";
+            if (sessionDraft.baseContentHash && serverHash !== sessionDraft.baseContentHash) {
+              setConflictState({
+                action: "save",
+                mode: "final",
+                message: t(
+                  "Another session updated this report while you were editing this draft. Your local draft is preserved; reload the latest version or confirm overwrite.",
+                ),
+                currentReport: latestServer,
+              });
+            }
+          }
+          hydratedTaskIdRef.current = reqTaskId;
+          return;
+        }
+        // Metadata refreshes (PoCs, IOCs, C2, Flow, post-Save) NEVER overwrite live editor text.
+        // Initial load for a task hydrates editor only if the user has not already started editing.
+        if (
+          !opts?.metadataOnly &&
+          hydratedTaskIdRef.current !== reqTaskId &&
+          editorRevRef.current === taskInitRevRef.current
+        ) {
+          hydratedTaskIdRef.current = reqTaskId;
+          if (d.client_report) {
+            hydrateEditorFromSaved(d.client_report, reqTaskId);
+          } else {
+            draftBaseRef.current = { contentHash: "__none__" };
+            reviewedAssetHashesRef.current = {};
+          }
+        }
+      } catch (err) {
+        // Preserve last good dossier, saved report, and live editor on source read error,
+        // while clearly warning the editor instead of mistaking read failure for empty data (C07).
+        if (reqTaskId === activeTaskIdRef.current) {
+          setSourceLoadError(
+            (err as Error)?.message ||
+              t("Failed to load dossier sources; last loaded data and unsaved edits have been preserved."),
+          );
+        }
       }
-      if (d.client_report) {
-        setReportLang(d.client_report.language === "en" ? "en" : "vi");
-        setReportTitle(d.client_report.title || "");
-        setClientMd(d.client_report.markdown || "");
-      }
-    } catch {
-      // Ignore quietly if task has no dossier yet
-    }
-  }, [domain, taskId]);
+    },
+    [domain, taskId, hydrateEditorFromSaved, computeIsDirty],
+  );
 
   React.useEffect(() => {
-    void loadDossier();
-  }, [loadDossier]);
+    if (domain !== "re") return;
+    const acct = getCurrentReportAccount();
+    if (activeTaskIdRef.current !== taskId || activeAccountRef.current !== acct) {
+      activeTaskIdRef.current = taskId;
+      activeAccountRef.current = acct;
+      const restoredDraft = getSessionReportDraft(acct, taskId);
+      editorRevRef.current += 1;
+      taskInitRevRef.current = restoredDraft ? editorRevRef.current - 1 : editorRevRef.current;
+      hydratedTaskIdRef.current = restoredDraft ? taskId : null;
+      dossierReqSeqRef.current += 1;
+      latestDossierSeqRef.current = dossierReqSeqRef.current;
+      saveReqSeqRef.current += 1;
+      latestSaveSeqRef.current = saveReqSeqRef.current;
+      savedMutationSeqRef.current += 1;
+      flowUserEditedRef.current = false;
+      savedReportRef.current = null;
+      draftBaseRef.current = restoredDraft
+        ? {
+            contentHash: restoredDraft.baseContentHash || "__none__",
+            bundleHash: restoredDraft.baseBundleHash,
+            assetHashes: restoredDraft.reviewedAssetHashes ? { ...restoredDraft.reviewedAssetHashes } : undefined,
+          }
+        : null;
+      reviewedAssetHashesRef.current = restoredDraft?.reviewedAssetHashes
+        ? { ...restoredDraft.reviewedAssetHashes }
+        : {};
+      const nextLang: "vi" | "en" = restoredDraft?.language ?? "vi";
+      const nextTitle = restoredDraft?.title ?? "";
+      const nextMd = restoredDraft?.markdown ?? "";
+      editorStateRef.current = {
+        taskId,
+        lang: nextLang,
+        title: nextTitle,
+        md: nextMd,
+        rev: editorRevRef.current,
+      };
+      setSavedReport(null);
+      setReportLang(nextLang);
+      setDraftLang(nextLang);
+      setReportTitle(nextTitle);
+      setClientMd(nextMd);
+      setDossier({
+        iocs: [],
+        c2_commands: [],
+        flow_graph: null,
+        pocs: [],
+        client_report: null,
+      });
+      setFlowSvg("");
+      setFlowJsonText("");
+      setEmptyExportAlert(null);
+      setConflictState(null);
+      setAssetChangedAlert(null);
+      setUnapprovedMediaAlert(null);
+      setDraftPreview(null);
+      setMissingMediaAlert(null);
+      setSourceLoadError(null);
+      setEditingIocId(null);
+    }
+    void loadDossier({ metadataOnly: false });
+  }, [domain, taskId, loadDossier]);
 
-  // Create authenticated object URLs for PoC gallery & inline Markdown preview
+  // Create authenticated object URLs for PoC gallery & inline Markdown preview (loaded concurrently)
   React.useEffect(() => {
     if (domain !== "re") return;
     let alive = true;
     const created: string[] = [];
     (async () => {
-      const next: Record<string, string> = {};
-      for (const p of dossier.pocs) {
-        try {
-          const url = await api.reFetchAuthedBlobUrl(
-            `/api/tasks/${encodeURIComponent(taskId)}/re/pocs/${p.id}/image`,
-          );
-          if (!alive) {
-            URL.revokeObjectURL(url);
-            return;
+      const entries = await Promise.all(
+        dossier.pocs.map(async (p) => {
+          try {
+            const url = await api.reFetchAuthedBlobUrl(
+              `/api/tasks/${encodeURIComponent(taskId)}/re/pocs/${p.id}/image`,
+            );
+            return { filename: p.filename, url };
+          } catch {
+            return null;
           }
-          created.push(url);
-          next[p.filename] = url;
-        } catch {
-          // ignore
+        }),
+      );
+      if (!alive) {
+        for (const e of entries) {
+          if (e?.url) URL.revokeObjectURL(e.url);
         }
+        return;
       }
-      if (alive) setPocUrls(next);
+      const next: Record<string, string> = {};
+      for (const e of entries) {
+        if (!e) continue;
+        created.push(e.url);
+        next[e.filename] = e.url;
+      }
+      setPocUrls(next);
     })();
     return () => {
       alive = false;
@@ -397,14 +804,84 @@ export function ReportTab({
     }
   }
 
-  async function handleDraftClientReport() {
+  type ClientReportApiError = Error & {
+    status?: number;
+    payload?: {
+      code?: string;
+      error?: string;
+      current_client_report?: REClientReport | null;
+      changed_assets?: string[];
+      removed_assets?: string[];
+      unapproved_images?: Array<{
+        id: number;
+        title: string;
+        filename: string;
+        alt?: string;
+        target?: string;
+        line?: number;
+        reason: string;
+      }>;
+      missing_images?: Array<{ alt: string; target: string; line: number; reason: string }>;
+      asset_warnings?: string[];
+      embedded_count?: number;
+    };
+  };
+
+  async function handleDraftClientReport(targetLang?: "vi" | "en") {
+    const reqTaskId = taskId;
+    const reqRev = editorRevRef.current;
+    const reqLang: "vi" | "en" = targetLang ?? draftLang;
+    const hadExisting = Boolean(
+      editorStateRef.current.md.trim() || savedReportRef.current?.markdown?.trim(),
+    );
     setDraftingReport(true);
+    setEmptyExportAlert(null);
     try {
-      const rep = await api.reDraftClientReport(taskId, reportLang, true);
-      setReportTitle(rep.title || "");
-      setClientMd(rep.markdown || "");
-      toast.success(t("Draft generated from Malware Dossier"));
-      void loadDossier();
+      // Always request an unsaved preview (save: false) so Draft from Dossier never
+      // overwrites the saved DB copy or live editor without explicit confirmation.
+      const rep = await api.reDraftClientReport(reqTaskId, reqLang, false);
+      if (reqTaskId !== activeTaskIdRef.current) return;
+      const previewLang: "vi" | "en" = rep.language === "en" ? "en" : "vi";
+      const previewApprovedAssets: Record<string, string> = rep.approved_assets ? { ...rep.approved_assets } : {};
+      const excludedPoCs = rep.excluded_unapproved_pocs ?? [];
+      const excludedIOCs = rep.excluded_unverified_iocs ?? [];
+      const srcStatus = rep.source_status ?? null;
+      const sourceIncomplete = Boolean(srcStatus && !srcStatus.complete);
+      const editedMidFlight = editorRevRef.current !== reqRev;
+      if (!hadExisting && !editedMidFlight && excludedPoCs.length === 0 && excludedIOCs.length === 0 && !sourceIncomplete) {
+        editorRevRef.current += 1;
+        editorStateRef.current = {
+          taskId: reqTaskId,
+          lang: previewLang,
+          title: rep.title || "",
+          md: rep.markdown || "",
+          rev: editorRevRef.current,
+        };
+        hydratedTaskIdRef.current = reqTaskId;
+        reviewedAssetHashesRef.current = {
+          ...(draftBaseRef.current?.assetHashes ?? savedReportRef.current?.approved_assets ?? {}),
+          ...previewApprovedAssets,
+        };
+        syncSessionDraft(reqTaskId, previewLang, rep.title || "", rep.markdown || "", savedReportRef.current);
+        setReportLang(previewLang);
+        setDraftLang(previewLang);
+        setReportTitle(rep.title || "");
+        setClientMd(rep.markdown || "");
+        toast.success(t("Draft generated into editor (unsaved)"));
+        return;
+      }
+      setDraftPreview({
+        taskId: reqTaskId,
+        language: previewLang,
+        title: rep.title || "",
+        markdown: rep.markdown || "",
+        approvedAssets: previewApprovedAssets,
+        requestedAtRev: reqRev,
+        hasExisting: hadExisting,
+        excludedUnapprovedPoCs: excludedPoCs,
+        excludedUnverifiedIOCs: excludedIOCs,
+        sourceStatus: srcStatus,
+      });
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -412,122 +889,369 @@ export function ReportTab({
     }
   }
 
-  async function handleSaveClientReport() {
+  function applyDraftPreview() {
+    if (!draftPreview || draftPreview.taskId !== activeTaskIdRef.current) {
+      setDraftPreview(null);
+      return;
+    }
+    editorRevRef.current += 1;
+    editorStateRef.current = {
+      taskId: draftPreview.taskId,
+      lang: draftPreview.language,
+      title: draftPreview.title,
+      md: draftPreview.markdown,
+      rev: editorRevRef.current,
+    };
+    hydratedTaskIdRef.current = draftPreview.taskId;
+    reviewedAssetHashesRef.current = {
+      ...(draftBaseRef.current?.assetHashes ?? savedReportRef.current?.approved_assets ?? {}),
+      ...draftPreview.approvedAssets,
+    };
+    syncSessionDraft(
+      draftPreview.taskId,
+      draftPreview.language,
+      draftPreview.title,
+      draftPreview.markdown,
+      savedReportRef.current,
+    );
+    setReportLang(draftPreview.language);
+    setDraftLang(draftPreview.language);
+    setReportTitle(draftPreview.title);
+    setClientMd(draftPreview.markdown);
+    setEmptyExportAlert(null);
+    setConflictState(null);
+    setAssetChangedAlert(null);
+    setUnapprovedMediaAlert(null);
+    setDraftPreview(null);
+    toast.success(t("Draft applied to editor (review and click Save to persist)"));
+  }
+
+  function restoreSavedReport() {
+    const saved = savedReportRef.current;
+    if (!saved) {
+      hydrateEditorFromSaved(null, activeTaskIdRef.current);
+      toast.success(t("Discarded unsaved draft"));
+      return;
+    }
+    hydrateEditorFromSaved(saved, activeTaskIdRef.current);
+    toast.success(t("Restored last saved report"));
+  }
+
+  async function saveCurrentClientReport(opts?: {
+    force?: boolean;
+    reapproveAssets?: boolean;
+    conflictAction?: "save" | "docx" | "zip";
+    conflictMode?: "final" | "draft";
+    silentSuccess?: boolean;
+  }): Promise<REClientReport | null> {
+    const reqTaskId = taskId;
+    const reqAccount = getCurrentReportAccount();
+    const snap = { ...editorStateRef.current };
+    const reqSeq = ++saveReqSeqRef.current;
+    const savedSnap = savedReportRef.current;
+    const baseRef = draftBaseRef.current;
+    const expectedHash = opts?.force
+      ? undefined
+      : baseRef?.contentHash || savedSnap?.content_hash || "__none__";
+    const baseBundle = baseRef ? baseRef.bundleHash : savedSnap?.bundle_hash;
+    const expectedBundleHash =
+      !opts?.force && !opts?.reapproveAssets && baseBundle ? baseBundle : undefined;
+    const mergedExpectedAssets: Record<string, string> = {
+      ...(baseRef?.assetHashes ?? savedSnap?.approved_assets ?? {}),
+      ...reviewedAssetHashesRef.current,
+    };
+    const expectedAssetHashes =
+      !opts?.reapproveAssets && Object.keys(mergedExpectedAssets).length > 0
+        ? mergedExpectedAssets
+        : undefined;
     setSavingReport(true);
     try {
-      await api.reSaveClientReport(taskId, {
-        language: reportLang,
-        title: reportTitle.trim(),
-        markdown: clientMd,
+      const saved = await api.reSaveClientReport(reqTaskId, {
+        language: snap.lang,
+        title: snap.title.trim(),
+        markdown: snap.md,
         updated_by: "analyst",
+        ...(expectedHash ? { expected_content_hash: expectedHash } : {}),
+        ...(expectedBundleHash ? { expected_bundle_hash: expectedBundleHash } : {}),
+        ...(expectedAssetHashes ? { expected_asset_hashes: expectedAssetHashes } : {}),
+        ...(opts?.reapproveAssets ? { reapprove_assets: true } : {}),
+        ...(opts?.force ? { force: true } : {}),
       });
-      toast.success(t("Client report saved"));
-      void loadDossier();
+      if (reqTaskId !== activeTaskIdRef.current || reqSeq < latestSaveSeqRef.current) {
+        return null;
+      }
+      latestSaveSeqRef.current = reqSeq;
+      savedMutationSeqRef.current += 1;
+      savedReportRef.current = saved;
+      draftBaseRef.current = {
+        contentHash: saved.content_hash || "__none__",
+        bundleHash: saved.bundle_hash,
+        assetHashes: saved.approved_assets ? { ...saved.approved_assets } : undefined,
+      };
+      setSavedReport(saved);
+      setDossier((prev) => ({ ...prev, client_report: saved }));
+      setConflictState(null);
+      setAssetChangedAlert(null);
+      setEmptyExportAlert(null);
+      // Only clear session draft and synchronize normalized title when the user did NOT
+      // continue typing while the save request was in flight; otherwise preserve newer live edits!
+      if (editorRevRef.current === snap.rev) {
+        reviewedAssetHashesRef.current = saved.approved_assets ? { ...saved.approved_assets } : {};
+        clearSessionReportDraft(reqAccount, reqTaskId);
+        editorStateRef.current = {
+          ...editorStateRef.current,
+          title: saved.title || "",
+        };
+        setReportTitle(saved.title || "");
+      } else {
+        reviewedAssetHashesRef.current = {
+          ...(saved.approved_assets ?? {}),
+          ...reviewedAssetHashesRef.current,
+        };
+        syncSessionDraft(
+          reqTaskId,
+          editorStateRef.current.lang,
+          editorStateRef.current.title,
+          editorStateRef.current.md,
+          saved,
+        );
+      }
+      if (!opts?.silentSuccess) {
+        toast.success(t("Client report saved"));
+      }
+      return saved;
     } catch (e) {
-      toast.error((e as Error).message);
+      if (reqTaskId !== activeTaskIdRef.current) return null;
+      const err = e as ClientReportApiError;
+      if (err.status === 409 && err.payload?.code === "report_asset_changed") {
+        setAssetChangedAlert({
+          action: opts?.conflictAction ?? "save",
+          mode: opts?.conflictMode ?? "final",
+          message: err.payload.error || err.message,
+          changed: err.payload.changed_assets ?? [],
+          removed: err.payload.removed_assets ?? [],
+          forceSave: Boolean(opts?.force),
+        });
+        toast.error(t("Referenced images or Flow changed since approval — review before saving."));
+      } else if (err.status === 409 && err.payload?.code === "report_version_conflict") {
+        setConflictState({
+          action: opts?.conflictAction ?? "save",
+          mode: opts?.conflictMode ?? "final",
+          message: err.payload.error || err.message,
+          currentReport: err.payload.current_client_report ?? null,
+        });
+        toast.error(t("Report changed in another session — review conflict before overwriting."));
+      } else {
+        toast.error(err.message);
+      }
+      return null;
     } finally {
       setSavingReport(false);
     }
   }
 
-  async function handleDownloadDocx(mode: "final" | "draft" = "final") {
-    setExportingDocx(true);
+  async function handleSaveClientReport(opts?: { force?: boolean; reapproveAssets?: boolean }) {
+    await saveCurrentClientReport({
+      force: opts?.force,
+      reapproveAssets: opts?.reapproveAssets,
+      conflictAction: "save",
+    });
+  }
+
+  async function handleExportClientReport(
+    kind: "docx" | "zip",
+    mode: "final" | "draft" = "final",
+    opts?: { forceSave?: boolean; reapproveAssets?: boolean },
+  ) {
+    const snap = { ...editorStateRef.current };
+    // E02: Never skip save and silently download stale DB version A or auto-draft when editor is blank!
+    if (!snap.md.trim()) {
+      setEmptyExportAlert({ kind, mode });
+      toast.error(t("Cannot export an empty report. Restore the saved version or generate a preview draft first."));
+      return;
+    }
+
+    const setBusy = kind === "docx" ? setExportingDocx : setExportingZip;
+    setBusy(true);
+    setEmptyExportAlert(null);
     try {
-      if (clientMd.trim()) {
-        await api.reSaveClientReport(taskId, {
-          language: reportLang,
-          title: reportTitle.trim(),
-          markdown: clientMd,
-          updated_by: "analyst",
+      const savedSnap = savedReportRef.current;
+      const savedLang: "vi" | "en" = savedSnap?.language === "en" ? "en" : "vi";
+      const dirtyNow =
+        !savedSnap ||
+        !savedSnap.content_hash ||
+        snap.title.trim() !== (savedSnap.title || "").trim() ||
+        snap.md !== (savedSnap.markdown || "") ||
+        snap.lang !== savedLang;
+
+      let pinnedHash = savedSnap?.content_hash || "";
+      let pinnedBundleHash = savedSnap?.bundle_hash || "";
+      if (dirtyNow || opts?.forceSave || opts?.reapproveAssets) {
+        const saved = await saveCurrentClientReport({
+          force: opts?.forceSave,
+          reapproveAssets: opts?.reapproveAssets,
+          conflictAction: kind,
+          conflictMode: mode,
+          silentSuccess: true,
         });
+        if (!saved) {
+          // Save failed, conflicted (409), or task switched — abort export cleanly preserving edits!
+          return;
+        }
+        if (editorRevRef.current !== snap.rev) {
+          toast.error(t("Report was edited while saving; review your latest changes and export again."));
+          return;
+        }
+        pinnedHash = saved.content_hash || "";
+        pinnedBundleHash = saved.bundle_hash || "";
       }
+
       const modeQS = mode === "draft" ? "&mode=draft" : "";
+      const hashQS = pinnedHash ? `&expected_content_hash=${encodeURIComponent(pinnedHash)}` : "";
+      const bundleQS = pinnedBundleHash ? `&expected_bundle_hash=${encodeURIComponent(pinnedBundleHash)}` : "";
+      const endpoint = kind === "docx" ? "docx" : "bundle.zip";
+      const ext = kind === "docx" ? "docx" : "zip";
       const fn = await api.reDownloadFile(
-        `/api/tasks/${encodeURIComponent(taskId)}/re/client-report/export/docx?lang=${reportLang}${modeQS}`,
-        `task_${taskId}_malware_report.docx`,
+        `/api/tasks/${encodeURIComponent(taskId)}/re/client-report/export/${endpoint}?lang=${snap.lang}${modeQS}${hashQS}${bundleQS}`,
+        `task_${taskId}_malware_report.${ext}`,
       );
       setMissingMediaAlert(null);
+      setConflictState(null);
+      setAssetChangedAlert(null);
+      setUnapprovedMediaAlert(null);
       toast.success(
         mode === "draft"
-          ? t("Exported draft (with placeholders): {name}", { name: fn })
-          : t("Exported {name}", { name: fn }),
+          ? kind === "docx"
+            ? t("Exported draft file (with placeholders): {name} — export succeeded; review report claims before delivery.", { name: fn })
+            : t("Exported draft bundle: {name} — export succeeded; review report claims before delivery.", { name: fn })
+          : t("Exported file {name} — export succeeded; verify report claims and scope before client delivery.", { name: fn }),
       );
     } catch (e) {
-      const err = e as Error & {
-        status?: number;
-        payload?: {
-          code?: string;
-          error?: string;
-          missing_images?: Array<{ alt: string; target: string; line: number; reason: string }>;
-          asset_warnings?: string[];
-          embedded_count?: number;
-        };
-      };
-      if (err.status === 422 && err.payload?.code === "missing_evidence_media") {
+      const err = e as ClientReportApiError;
+      if (err.status === 409 && err.payload?.code === "report_asset_changed") {
+        setAssetChangedAlert({
+          action: kind,
+          mode,
+          message: err.payload.error || err.message,
+          changed: err.payload.changed_assets ?? [],
+          removed: err.payload.removed_assets ?? [],
+        });
+        toast.error(t("Export blocked: referenced images or Flow diagram changed since approval."));
+      } else if (err.status === 409 && err.payload?.code === "report_version_conflict") {
+        setConflictState({
+          action: kind,
+          mode,
+          message: err.payload.error || err.message,
+          currentReport: err.payload.current_client_report ?? null,
+        });
+        toast.error(t("Export blocked: another session modified the saved report."));
+      } else if (err.status === 422 && err.payload?.code === "unapproved_evidence_media") {
+        setUnapprovedMediaAlert({
+          kind,
+          mode,
+          message: err.payload.error || err.message,
+          unapproved: err.payload.unapproved_images ?? [],
+        });
+        toast.error(t("Export blocked: report references internal/unapproved PoC images."));
+      } else if (err.status === 422 && err.payload?.code === "missing_evidence_media") {
         setMissingMediaAlert({
-          kind: "docx",
+          kind,
           message: err.payload.error || err.message,
           missing: err.payload.missing_images ?? [],
           warnings: err.payload.asset_warnings ?? [],
           embeddedCount: err.payload.embedded_count ?? 0,
         });
-        toast.error(t("Missing required evidence images — review list before delivering to client."));
+        toast.error(
+          kind === "docx"
+            ? t("Missing required evidence images — review list before delivering to client.")
+            : t("Missing required evidence images — review list before exporting bundle."),
+        );
       } else {
         toast.error(err.message);
       }
     } finally {
-      setExportingDocx(false);
+      setBusy(false);
     }
   }
 
+  async function handleDownloadDocx(mode: "final" | "draft" = "final") {
+    await handleExportClientReport("docx", mode);
+  }
+
   async function handleDownloadBundle(mode: "final" | "draft" = "final") {
-    setExportingZip(true);
-    try {
-      if (clientMd.trim()) {
-        await api.reSaveClientReport(taskId, {
-          language: reportLang,
-          title: reportTitle.trim(),
-          markdown: clientMd,
-          updated_by: "analyst",
-        });
-      }
-      const modeQS = mode === "draft" ? "&mode=draft" : "";
-      const fn = await api.reDownloadFile(
-        `/api/tasks/${encodeURIComponent(taskId)}/re/client-report/export/bundle.zip?lang=${reportLang}${modeQS}`,
-        `task_${taskId}_malware_report.zip`,
-      );
-      setMissingMediaAlert(null);
-      toast.success(
-        mode === "draft"
-          ? t("Exported draft bundle: {name}", { name: fn })
-          : t("Exported {name}", { name: fn }),
-      );
-    } catch (e) {
-      const err = e as Error & {
-        status?: number;
-        payload?: {
-          code?: string;
-          error?: string;
-          missing_images?: Array<{ alt: string; target: string; line: number; reason: string }>;
-          asset_warnings?: string[];
-          embedded_count?: number;
-        };
-      };
-      if (err.status === 422 && err.payload?.code === "missing_evidence_media") {
-        setMissingMediaAlert({
-          kind: "zip",
-          message: err.payload.error || err.message,
-          missing: err.payload.missing_images ?? [],
-          warnings: err.payload.asset_warnings ?? [],
-          embeddedCount: err.payload.embedded_count ?? 0,
-        });
-        toast.error(t("Missing required evidence images — review list before exporting bundle."));
-      } else {
-        toast.error(err.message);
-      }
-    } finally {
-      setExportingZip(false);
+    await handleExportClientReport("zip", mode);
+  }
+
+  async function handleResolveConflictReload() {
+    if (conflictState?.currentReport) {
+      savedReportRef.current = conflictState.currentReport;
+      setSavedReport(conflictState.currentReport);
+      setDossier((prev) => ({ ...prev, client_report: conflictState.currentReport }));
+      hydrateEditorFromSaved(conflictState.currentReport, activeTaskIdRef.current);
+      toast.success(t("Reloaded latest saved report"));
+      return;
     }
+    setConflictState(null);
+    const fresh = await api.reGetClientReport(taskId).catch(() => null);
+    if (taskId !== activeTaskIdRef.current) return;
+    savedReportRef.current = fresh;
+    setSavedReport(fresh);
+    hydrateEditorFromSaved(fresh, activeTaskIdRef.current);
+    toast.success(t("Reloaded latest saved report"));
+  }
+
+  async function handleResolveConflictOverwrite() {
+    const action = conflictState?.action ?? "save";
+    const mode = conflictState?.mode ?? "final";
+    if (action === "docx" || action === "zip") {
+      await handleExportClientReport(action, mode, { forceSave: true });
+    } else {
+      await handleSaveClientReport({ force: true });
+    }
+  }
+
+  async function handleReapproveChangedAssets() {
+    const action = assetChangedAlert?.action ?? "save";
+    const mode = assetChangedAlert?.mode ?? "final";
+    const force = Boolean(assetChangedAlert?.forceSave);
+    if (action === "docx" || action === "zip") {
+      await handleExportClientReport(action, mode, { forceSave: force, reapproveAssets: true });
+    } else {
+      await handleSaveClientReport({ force, reapproveAssets: true });
+    }
+  }
+
+  async function handleApproveUnapprovedPoCs() {
+    if (!unapprovedMediaAlert) return;
+    try {
+      for (const item of unapprovedMediaAlert.unapproved) {
+        await api.reSetPoCApproval(taskId, item.id, true);
+      }
+      setUnapprovedMediaAlert(null);
+      toast.success(t("Approved listed PoC(s) for client delivery — re-save or export to lock snapshot."));
+      void loadDossier({ metadataOnly: true });
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  function handleRemoveUnapprovedRefsFromEditor() {
+    if (!unapprovedMediaAlert) return;
+    const blocked = new Set(unapprovedMediaAlert.unapproved.map((u) => u.filename));
+    updateClientMd((prev) =>
+      prev
+        .split("\n")
+        .filter((line) => {
+          const m = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
+          if (!m) return true;
+          const target = m[2].trim().split(/\s+/)[0] || "";
+          const base = target.split("/").pop() || target;
+          return !blocked.has(base);
+        })
+        .join("\n"),
+    );
+    setUnapprovedMediaAlert(null);
+    toast.success(t("Removed unapproved image reference(s) from editor; review surrounding captions before saving."));
   }
 
   async function handleAddIOC() {
@@ -536,19 +1260,73 @@ export function ReportTab({
       return;
     }
     try {
+      // C06 / V01: Separate saving an IOC from verifying it — manual entries default to unverified.
       await api.reUpsertIOC(taskId, {
         kind: iocKind,
         value: iocValue.trim(),
         stage: iocStage.trim() || undefined,
         role: iocRole.trim() || undefined,
         condition: iocCondition.trim() || undefined,
-        verified: true,
+        evidence_ref: iocEvidenceRef.trim() || undefined,
+        verified: false,
       });
       setIocValue("");
       setIocRole("");
       setIocCondition("");
-      toast.success(t("IOC added (auto-defanged)"));
-      void loadDossier();
+      setIocEvidenceRef("");
+      toast.success(t("IOC saved as unverified (verify with evidence reference before client delivery)"));
+      void loadDossier({ metadataOnly: true });
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  function isIOCFullyVerified(i: REIOC): boolean {
+    const hasBasis =
+      Boolean(i.evidence_ref?.trim()) &&
+      Boolean(i.role?.trim() || i.stage?.trim() || i.condition?.trim() || i.verification_scope?.trim());
+    return Boolean(i.verified) && hasBasis && !i.needs_review && !i.review_reason?.trim();
+  }
+
+  async function handleToggleIOCVerified(i: REIOC) {
+    const currentlyVerified = isIOCFullyVerified(i);
+    const nextVerified = !currentlyVerified;
+    try {
+      await api.reUpdateIOC(taskId, i.id, { verified: nextVerified });
+      toast.success(
+        nextVerified
+          ? t("IOC marked verified for client reports")
+          : t("IOC marked unverified for editorial review"),
+      );
+      void loadDossier({ metadataOnly: true });
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
+  function startEditIOC(i: REIOC) {
+    setEditingIocId(i.id);
+    setEditIocStage(i.stage || "");
+    setEditIocRole(i.role || "");
+    setEditIocCondition(i.condition || "");
+    setEditIocEvidenceRef(i.evidence_ref || "");
+  }
+
+  async function handleSaveIOCEdit(iocId: number) {
+    try {
+      const updated = await api.reUpdateIOC(taskId, iocId, {
+        stage: editIocStage.trim(),
+        role: editIocRole.trim(),
+        condition: editIocCondition.trim(),
+        evidence_ref: editIocEvidenceRef.trim(),
+      });
+      setEditingIocId(null);
+      if (updated.needs_review || updated.review_reason) {
+        toast.info(t("IOC updated; prior verification was cleared for re-review."));
+      } else {
+        toast.success(t("IOC saved"));
+      }
+      void loadDossier({ metadataOnly: true });
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -570,7 +1348,7 @@ export function ReportTab({
       setCmdBehavior("");
       setCmdConditions("");
       toast.success(t("C2 command added"));
-      void loadDossier();
+      void loadDossier({ metadataOnly: true });
     } catch (e) {
       toast.error((e as Error).message);
     }
@@ -582,8 +1360,9 @@ export function ReportTab({
       const parsed = JSON.parse(flowJsonText) as REFlowGraph;
       const res = await api.reSaveFlowGraph(taskId, parsed);
       setFlowSvg(res.svg);
+      flowUserEditedRef.current = false;
       toast.success(t("Infection Flow saved & rendered"));
-      void loadDossier();
+      void loadDossier({ metadataOnly: true });
     } catch (e) {
       toast.error(t("Invalid flow JSON: {error}", { error: (e as Error).message }));
     } finally {
@@ -609,7 +1388,7 @@ export function ReportTab({
       setPocTitle("");
       setPocDesc("");
       toast.success(t("PoC screenshot uploaded"));
-      void loadDossier();
+      void loadDossier({ metadataOnly: true });
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -619,7 +1398,7 @@ export function ReportTab({
 
   function insertPoCIntoClientReport(filename: string, title: string, desc?: string) {
     const snippet = `\n\n${desc?.trim() ? `${desc.trim()}\n\n` : ""}![${title || "PoC"}](assets/${filename})\n`;
-    setClientMd((prev) => prev + snippet);
+    updateClientMd((prev) => prev + snippet);
     setActiveTab("client");
     toast.success(t("Inserted PoC reference into Client Report"));
   }
@@ -707,6 +1486,23 @@ export function ReportTab({
                   ))}
                 </div>
 
+                {isClientReportDirty && (
+                  <>
+                    <Badge variant="outline" className="h-6 border-amber-500/40 bg-amber-500/10 px-2 text-[11px] text-amber-700 dark:text-amber-300">
+                      {t("Unsaved")}
+                    </Badge>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 px-2 text-xs text-muted-foreground"
+                      disabled={savingReport}
+                      onClick={restoreSavedReport}
+                    >
+                      {t("Discard")}
+                    </Button>
+                  </>
+                )}
+
                 <Button size="sm" variant="outline" className="h-8 text-xs" disabled={savingReport} onClick={() => void handleSaveClientReport()}>
                   {savingReport ? <Loader2Icon className="size-3.5 animate-spin" /> : <SaveIcon className="size-3.5" />}
                   {t("Save")}
@@ -736,20 +1532,38 @@ export function ReportTab({
                   </DropdownMenuContent>
                 </DropdownMenu>
 
+                <Badge
+                  variant="outline"
+                  data-report-doc-lang={reportLang}
+                  className="h-6 px-2 text-[11px] font-medium text-muted-foreground"
+                  title={
+                    reportLang === "vi"
+                      ? t("Current document language: Tiếng Việt (only changes when accepting a generated draft)")
+                      : t("Current document language: English (only changes when accepting a generated draft)")
+                  }
+                >
+                  {reportLang === "vi" ? "Doc: VI" : "Doc: EN"}
+                </Badge>
+
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button size="icon-sm" variant="outline" className="size-8" title={t("Report options")}>
                       <MoreHorizontalIcon className="size-3.5" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-52 text-xs">
-                    <DropdownMenuItem disabled={draftingReport} onClick={() => void handleDraftClientReport()}>
+                  <DropdownMenuContent align="end" className="w-60 text-xs">
+                    <DropdownMenuItem disabled={draftingReport} onClick={() => void handleDraftClientReport(draftLang)}>
                       {draftingReport ? <Loader2Icon className="size-3.5 animate-spin" /> : <SparklesIcon className="size-3.5" />}
-                      {t("Draft from Dossier")}
+                      {draftLang === "vi" ? t("Draft from Dossier (VI)") : t("Draft from Dossier (EN)")}
                     </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => setReportLang(reportLang === "vi" ? "en" : "vi")}>
+                    <DropdownMenuItem
+                      onClick={() => setDraftLang((prev) => (prev === "vi" ? "en" : "vi"))}
+                      title={t("Applies only to the next generated draft; does not translate or relabel the current report.")}
+                    >
                       <FileTextIcon className="size-3.5" />
-                      {reportLang === "vi" ? t("Language: Tiếng Việt → EN") : t("Language: English → VI")}
+                      {draftLang === "vi"
+                        ? t("Draft language: Tiếng Việt → EN")
+                        : t("Draft language: English → VI")}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -759,6 +1573,261 @@ export function ReportTab({
 
           {/* 1. Client Malware Report Composer (Vietnamese / English, Markdown + Word .docx TNR 16pt) */}
           <TabsContent value="client" className="space-y-3">
+            {sourceLoadError && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Source read error (last loaded report preserved)")}
+                    </div>
+                    <p className="text-muted-foreground">{sourceLoadError}</p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={() => void loadDossier({ metadataOnly: true })}
+                    >
+                      {t("Retry load")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setSourceLoadError(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {dossier.source_status && !dossier.source_status.complete && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                    <ShieldAlertIcon className="size-4 shrink-0" />
+                    {t("Incomplete source data (record limit reached)")}
+                  </div>
+                  <p className="text-muted-foreground">
+                    {(dossier.source_status.warnings && dossier.source_status.warnings.length > 0
+                      ? dossier.source_status.warnings.join(" ")
+                      : t("Exploration findings or facts exceeded report caps; coverage cannot be marked complete."))}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {dossier.review_notice?.needs_review && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                    <ShieldAlertIcon className="size-4 shrink-0" />
+                    {t("Editorial review recommended (manual report unchanged)")}
+                  </div>
+                  <ul className="list-disc space-y-0.5 pl-4 text-muted-foreground">
+                    {(dossier.review_notice.reasons ?? []).map((reason, idx) => (
+                      <li key={idx}>{reason}</li>
+                    ))}
+                  </ul>
+                  <p className="text-[11px] text-muted-foreground">
+                    {t("Automatic checks cannot verify semantic accuracy; your saved text was not overwritten. Review manually before client delivery.")}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {emptyExportAlert && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Export blocked: report editor is empty")}
+                    </div>
+                    <p className="text-muted-foreground">
+                      {savedReport?.markdown?.trim()
+                        ? t("Export will not download an older saved copy automatically. Restore your saved report or generate a preview draft first.")
+                        : t("Add report content or generate an unsaved preview draft before exporting.")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {savedReport?.markdown?.trim() && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={restoreSavedReport}
+                      >
+                        {t("Restore saved report")}
+                      </Button>
+                    )}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      disabled={draftingReport}
+                      onClick={() => void handleDraftClientReport()}
+                    >
+                      {t("Generate preview draft")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setEmptyExportAlert(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {conflictState && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Version conflict detected")}
+                    </div>
+                    <p className="text-muted-foreground">
+                      {conflictState.message ||
+                        t("Another session updated this report since your last load or save. Your current edits are preserved.")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={() => void handleResolveConflictReload()}
+                    >
+                      {t("Reload latest saved")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      className="h-7 text-xs"
+                      disabled={savingReport || exportingDocx || exportingZip}
+                      onClick={() => void handleResolveConflictOverwrite()}
+                    >
+                      {t("Overwrite with my draft")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setConflictState(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {assetChangedAlert && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Referenced assets changed since approval")}
+                    </div>
+                    <p className="text-muted-foreground">{assetChangedAlert.message}</p>
+                    {(assetChangedAlert.changed.length > 0 || assetChangedAlert.removed.length > 0) && (
+                      <div className="font-mono text-[11px] text-foreground">
+                        {assetChangedAlert.changed.length > 0 && (
+                          <div>{t("Changed: {list}", { list: assetChangedAlert.changed.join(", ") })}</div>
+                        )}
+                        {assetChangedAlert.removed.length > 0 && (
+                          <div>{t("Removed: {list}", { list: assetChangedAlert.removed.join(", ") })}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      disabled={savingReport || exportingDocx || exportingZip}
+                      onClick={() => void handleReapproveChangedAssets()}
+                    >
+                      {t("Review & re-approve assets")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setAssetChangedAlert(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {unapprovedMediaAlert && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-1.5 font-semibold text-amber-800 dark:text-amber-300">
+                      <ShieldAlertIcon className="size-4 shrink-0" />
+                      {t("Export blocked: {count} unapproved internal PoC image(s)", {
+                        count: unapprovedMediaAlert.unapproved.length,
+                      })}
+                    </div>
+                    <p className="text-muted-foreground">{unapprovedMediaAlert.message}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={() => void handleApproveUnapprovedPoCs()}
+                    >
+                      {t("Approve listed PoC(s)")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={handleRemoveUnapprovedRefsFromEditor}
+                    >
+                      {t("Remove unapproved references")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 px-2 text-xs"
+                      onClick={() => setUnapprovedMediaAlert(null)}
+                    >
+                      {t("Dismiss")}
+                    </Button>
+                  </div>
+                </div>
+                <ul className="mt-2 space-y-1 font-mono text-[11px] text-foreground">
+                  {unapprovedMediaAlert.unapproved.map((u) => (
+                    <li key={`${u.id}-${u.filename}`} className="flex flex-wrap items-center gap-1.5">
+                      {u.line ? (
+                        <Badge variant="outline" className="border-amber-500/40 px-1 py-0 text-[10px]">
+                          L{u.line}
+                        </Badge>
+                      ) : null}
+                      <span className="font-semibold">{u.filename}</span>
+                      {u.title && <span className="text-muted-foreground">({u.title})</span>}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {missingMediaAlert && (
               <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
@@ -824,8 +1893,9 @@ export function ReportTab({
             <div className="grid gap-1.5">
               <Label className="text-xs">{t("Report Title (Sample name + verified behavior/impact)")}</Label>
               <Input
+                data-desktop-ignore-dirty="true"
                 value={reportTitle}
-                onChange={(e) => setReportTitle(e.target.value)}
+                onChange={(e) => updateReportTitle(e.target.value)}
                 placeholder={t("e.g. LXBASE RAT đánh cắp thông tin đăng nhập và điều khiển máy Windows từ xa")}
                 className="h-8 text-xs"
               />
@@ -834,8 +1904,9 @@ export function ReportTab({
             <div className={clientView === "split" ? "grid grid-cols-1 gap-3 lg:grid-cols-2" : "grid grid-cols-1"}>
               {clientView !== "preview" && (
                 <Textarea
+                  data-desktop-ignore-dirty="true"
                   value={clientMd}
-                  onChange={(e) => setClientMd(e.target.value)}
+                  onChange={(e) => updateClientMd(e.target.value)}
                   rows={22}
                   placeholder={t("Click 'Draft from Dossier' to generate the 5-section malware report draft, or paste/edit Markdown directly...")}
                   className="font-mono text-xs leading-relaxed"
@@ -865,7 +1936,10 @@ export function ReportTab({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2))}
+                  onClick={() => {
+                    flowUserEditedRef.current = true;
+                    setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
+                  }}
                 >
                   {t("Load Template")}
                 </Button>
@@ -928,7 +2002,10 @@ export function ReportTab({
               <Textarea
                 rows={12}
                 value={flowJsonText}
-                onChange={(e) => setFlowJsonText(e.target.value)}
+                onChange={(e) => {
+                  flowUserEditedRef.current = true;
+                  setFlowJsonText(e.target.value);
+                }}
                 className="font-mono text-xs"
               />
             </div>
@@ -1026,6 +2103,16 @@ export function ReportTab({
                                 {dims.w}×{dims.h}
                               </span>
                             )}
+                            <Badge
+                              variant="outline"
+                              className={
+                                p.client_approved
+                                  ? "border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300"
+                                  : "border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-700 dark:text-amber-300"
+                              }
+                            >
+                              {p.client_approved ? t("Client approved") : t("Internal only")}
+                            </Badge>
                             {isWordOversized && (
                               <Badge
                                 variant="outline"
@@ -1040,6 +2127,26 @@ export function ReportTab({
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() =>
+                              void api
+                                .reSetPoCApproval(taskId, p.id, !p.client_approved)
+                                .then(() => {
+                                  toast.success(
+                                    !p.client_approved
+                                      ? t("Marked PoC as approved for client delivery")
+                                      : t("Marked PoC as internal only"),
+                                  );
+                                  void loadDossier({ metadataOnly: true });
+                                })
+                                .catch((e) => toast.error((e as Error).message))
+                            }
+                          >
+                            {p.client_approved ? t("Mark internal") : t("Approve for client")}
+                          </Button>
                           {pocUrls[p.filename] && (
                             <Button
                               size="icon-xs"
@@ -1066,7 +2173,7 @@ export function ReportTab({
                                 .reDeletePoC(taskId, p.id)
                                 .then(() => {
                                   toast.success(t("PoC deleted"));
-                                  void loadDossier();
+                                  void loadDossier({ metadataOnly: true });
                                 })
                                 .catch((e) => toast.error((e as Error).message))
                             }
@@ -1186,7 +2293,7 @@ export function ReportTab({
                               onClick={() =>
                                 void api
                                   .reDeleteC2Command(taskId, c.id)
-                                  .then(() => void loadDossier())
+                                  .then(() => void loadDossier({ metadataOnly: true }))
                                   .catch((e) => toast.error((e as Error).message))
                               }
                             >
@@ -1203,7 +2310,12 @@ export function ReportTab({
 
             {/* IOCs */}
             <div className="space-y-2">
-              <div className="text-xs font-semibold">{t("Indicators of Compromise (Auto-Defanged)")}</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold">{t("Indicators of Compromise (Auto-Defanged)")}</div>
+                <span className="text-[11px] text-muted-foreground">
+                  {t("New entries save as Unverified; verify with a concrete evidence reference to include in client drafts.")}
+                </span>
+              </div>
               <div className="grid grid-cols-1 gap-2 rounded-md border bg-muted/20 p-2.5 sm:grid-cols-12">
                 <Select value={iocKind} onValueChange={setIocKind}>
                   <SelectTrigger className="h-8 text-xs sm:col-span-2">
@@ -1221,25 +2333,31 @@ export function ReportTab({
                   value={iocValue}
                   onChange={(e) => setIocValue(e.target.value)}
                   placeholder={t("Raw IOC (URL/IP/domain auto-defanged)")}
-                  className="h-8 font-mono text-xs sm:col-span-4"
+                  className="h-8 font-mono text-xs sm:col-span-3"
                 />
                 <Input
                   value={iocStage}
                   onChange={(e) => setIocStage(e.target.value)}
                   placeholder={t("Stage")}
-                  className="h-8 text-xs sm:col-span-2"
+                  className="h-8 text-xs sm:col-span-1"
                 />
                 <Input
                   value={iocRole}
                   onChange={(e) => setIocRole(e.target.value)}
                   placeholder={t("Role")}
-                  className="h-8 text-xs sm:col-span-1"
+                  className="h-8 text-xs sm:col-span-2"
                 />
                 <Input
                   value={iocCondition}
                   onChange={(e) => setIocCondition(e.target.value)}
                   placeholder={t("Condition")}
-                  className="h-8 text-xs sm:col-span-2"
+                  className="h-8 text-xs sm:col-span-1"
+                />
+                <Input
+                  value={iocEvidenceRef}
+                  onChange={(e) => setIocEvidenceRef(e.target.value)}
+                  placeholder={t("Evidence ref (e.g. activity:12)")}
+                  className="h-8 font-mono text-xs sm:col-span-2"
                 />
                 <Button size="sm" className="h-8 sm:col-span-1" onClick={() => void handleAddIOC()}>
                   <PlusIcon className="size-3.5" />
@@ -1252,40 +2370,154 @@ export function ReportTab({
                       <tr>
                         <th className="p-2 font-medium">{t("Kind")}</th>
                         <th className="p-2 font-medium">{t("Defanged Value")}</th>
+                        <th className="p-2 font-medium">{t("Status")}</th>
                         <th className="p-2 font-medium">{t("Stage / Role")}</th>
-                        <th className="p-2 font-medium">{t("Condition")}</th>
-                        <th className="w-10 p-2" />
+                        <th className="p-2 font-medium">{t("Condition / Source")}</th>
+                        <th className="w-40 p-2 font-medium">{t("Actions")}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {dossier.iocs.map((i) => (
-                        <tr key={i.id} className="border-t">
-                          <td className="p-2">
-                            <Badge variant="secondary" className="text-[10px]">
-                              {i.kind}
-                            </Badge>
-                          </td>
-                          <td className="p-2 font-mono">{i.defanged || i.value}</td>
-                          <td className="p-2 text-muted-foreground">
-                            {[i.stage, i.role].filter(Boolean).join(" · ") || "-"}
-                          </td>
-                          <td className="p-2 text-muted-foreground">{i.condition || "-"}</td>
-                          <td className="p-2">
-                            <Button
-                              size="icon-xs"
-                              variant="ghost"
-                              onClick={() =>
-                                void api
-                                  .reDeleteIOC(taskId, i.id)
-                                  .then(() => void loadDossier())
-                                  .catch((e) => toast.error((e as Error).message))
-                              }
-                            >
-                              <Trash2Icon className="size-3.5 text-destructive" />
-                            </Button>
-                          </td>
-                        </tr>
-                      ))}
+                      {dossier.iocs.map((i) => {
+                        const verifiedClean = isIOCFullyVerified(i);
+                        const legacyNoSource = i.verified && !verifiedClean;
+                        const isEditing = editingIocId === i.id;
+                        return (
+                          <tr key={i.id} className="border-t align-top">
+                            <td className="p-2">
+                              <Badge variant="secondary" className="text-[10px]">
+                                {i.kind}
+                              </Badge>
+                            </td>
+                            <td className="p-2 font-mono">{i.defanged || i.value}</td>
+                            <td className="p-2">
+                              {verifiedClean ? (
+                                <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-300">
+                                  {t("Verified")}
+                                </Badge>
+                              ) : legacyNoSource ? (
+                                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-800 dark:text-amber-300">
+                                  {t("Needs review (no source)")}
+                                </Badge>
+                              ) : i.needs_review || i.review_reason ? (
+                                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-800 dark:text-amber-300">
+                                  {t("Needs re-review")}
+                                </Badge>
+                              ) : (
+                                <Badge variant="outline" className="text-[10px] text-muted-foreground">
+                                  {t("Unverified")}
+                                </Badge>
+                              )}
+                              {i.review_reason && (
+                                <div className="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
+                                  {i.review_reason}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-2 text-muted-foreground">
+                              {isEditing ? (
+                                <div className="flex flex-col gap-1">
+                                  <Input
+                                    value={editIocStage}
+                                    onChange={(e) => setEditIocStage(e.target.value)}
+                                    placeholder={t("Stage")}
+                                    className="h-7 text-xs"
+                                  />
+                                  <Input
+                                    value={editIocRole}
+                                    onChange={(e) => setEditIocRole(e.target.value)}
+                                    placeholder={t("Role")}
+                                    className="h-7 text-xs"
+                                  />
+                                </div>
+                              ) : (
+                                [i.stage, i.role].filter(Boolean).join(" · ") || "-"
+                              )}
+                            </td>
+                            <td className="p-2 text-muted-foreground">
+                              {isEditing ? (
+                                <div className="flex flex-col gap-1">
+                                  <Input
+                                    value={editIocCondition}
+                                    onChange={(e) => setEditIocCondition(e.target.value)}
+                                    placeholder={t("Condition")}
+                                    className="h-7 text-xs"
+                                  />
+                                  <Input
+                                    value={editIocEvidenceRef}
+                                    onChange={(e) => setEditIocEvidenceRef(e.target.value)}
+                                    placeholder={t("Evidence ref")}
+                                    className="h-7 font-mono text-xs"
+                                  />
+                                </div>
+                              ) : (
+                                <div className="space-y-0.5">
+                                  <div>{i.condition || "-"}</div>
+                                  {i.evidence_ref && (
+                                    <div className="font-mono text-[10px] text-foreground">
+                                      ref: {i.evidence_ref}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="p-2">
+                              <div className="flex flex-wrap items-center gap-1">
+                                {isEditing ? (
+                                  <>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-6 px-2 text-[10px]"
+                                      onClick={() => void handleSaveIOCEdit(i.id)}
+                                    >
+                                      {t("Save IOC")}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-6 px-1.5 text-[10px]"
+                                      onClick={() => setEditingIocId(null)}
+                                    >
+                                      {t("Cancel")}
+                                    </Button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-6 px-2 text-[10px]"
+                                      onClick={() => void handleToggleIOCVerified(i)}
+                                    >
+                                      {verifiedClean ? t("Unverify") : t("Verify")}
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-6 px-2 text-[10px]"
+                                      onClick={() => startEditIOC(i)}
+                                    >
+                                      {t("Edit IOC")}
+                                    </Button>
+                                    <Button
+                                      size="icon-xs"
+                                      variant="ghost"
+                                      onClick={() =>
+                                        void api
+                                          .reDeleteIOC(taskId, i.id)
+                                          .then(() => void loadDossier({ metadataOnly: true }))
+                                          .catch((e) => toast.error((e as Error).message))
+                                      }
+                                    >
+                                      <Trash2Icon className="size-3.5 text-destructive" />
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1492,9 +2724,12 @@ export function ReportTab({
               )}
             </DialogHeader>
 
-            <div className="min-h-0 flex-1 overflow-auto rounded-md border bg-[#F7F8F8] p-3">
+            <div
+              className="min-h-0 flex-1 overflow-auto rounded-md border bg-[#F7F8F8] p-3"
+              data-lightbox-viewport="true"
+            >
               {activeLightboxUrl ? (
-                <div className="flex min-h-full items-start justify-center">
+                <div className="flex min-h-full min-w-full items-start" data-lightbox-stage="true">
                   <img
                     src={activeLightboxUrl}
                     alt={activeLightboxPoC?.title || "Preview"}
@@ -1505,10 +2740,10 @@ export function ReportTab({
                     }
                     className={
                       lightboxZoom === "fit"
-                        ? "max-h-[calc(92vh-11rem)] max-w-full rounded border bg-white object-contain shadow-sm"
+                        ? "m-auto max-h-[calc(92vh-11rem)] max-w-full shrink-0 rounded border bg-white object-contain shadow-sm"
                         : lightboxZoom === "fit-w"
-                          ? "w-full max-w-[1280px] rounded border bg-white shadow-sm"
-                          : "rounded border bg-white shadow-sm"
+                          ? "m-auto w-full max-w-[1280px] shrink-0 rounded border bg-white shadow-sm"
+                          : "m-auto shrink-0 rounded border bg-white shadow-sm"
                     }
                   />
                 </div>
@@ -1518,6 +2753,77 @@ export function ReportTab({
                 </div>
               )}
             </div>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={Boolean(draftPreview)} onOpenChange={(open) => !open && setDraftPreview(null)}>
+          <DialogContent className="flex max-h-[88vh] max-w-4xl flex-col gap-3 p-4" data-desktop-ignore-dirty="true">
+            <DialogHeader className="shrink-0 space-y-1">
+              <DialogTitle className="text-sm">
+                {draftPreview
+                  ? t("Preview Generated Draft ({lang} · Unsaved)", { lang: draftPreview.language.toUpperCase() })
+                  : t("Preview Generated Draft (Unsaved)")}
+              </DialogTitle>
+              <DialogDescription className="text-xs">
+                {t("Your saved report and current editor changes have not been modified. Cancel to keep them, or apply this preview to the editor.")}
+              </DialogDescription>
+            </DialogHeader>
+
+            {draftPreview && editorRevRef.current !== draftPreview.requestedAtRev && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                {t("New edits were made while this draft was generating. Keeping current edits preserves them; applying the preview will replace the editor contents.")}
+              </div>
+            )}
+
+            {draftPreview && draftPreview.excludedUnapprovedPoCs.length > 0 && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                {t("{count} internal/unapproved PoC(s) were excluded from this client draft ({names}). Approve them in the PoCs tab if you want to include them.", {
+                  count: draftPreview.excludedUnapprovedPoCs.length,
+                  names: draftPreview.excludedUnapprovedPoCs.map((p) => p.filename).join(", "),
+                })}
+              </div>
+            )}
+
+            {draftPreview && draftPreview.excludedUnverifiedIOCs.length > 0 && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                {t("{count} unverified/unreviewed IOC(s) were excluded from this client draft ({items}). Verify them with a concrete evidence reference in the IOC & C2 tab to include them.", {
+                  count: draftPreview.excludedUnverifiedIOCs.length,
+                  items: draftPreview.excludedUnverifiedIOCs.map((i) => i.defanged).join(", "),
+                })}
+              </div>
+            )}
+
+            {draftPreview && draftPreview.sourceStatus && !draftPreview.sourceStatus.complete && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                {(draftPreview.sourceStatus.warnings && draftPreview.sourceStatus.warnings.length > 0
+                  ? draftPreview.sourceStatus.warnings.join(" ")
+                  : t("Source data exceeded record limits; review coverage before applying."))}
+              </div>
+            )}
+
+            {draftPreview && (
+              <div className="min-h-0 flex-1 space-y-2 overflow-auto rounded-md border bg-muted/20 p-3">
+                <div className="text-xs">
+                  <span className="font-medium text-muted-foreground">{t("Draft title:")}</span>{" "}
+                  <span className="font-semibold text-foreground">{draftPreview.title}</span>{" "}
+                  <Badge variant="outline" className="ml-1 px-1.5 py-0 text-[10px] uppercase">
+                    {draftPreview.language}
+                  </Badge>
+                </div>
+                <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-foreground">
+                  {draftPreview.markdown}
+                </pre>
+              </div>
+            )}
+
+            <DialogFooter className="shrink-0 gap-2">
+              <Button size="sm" variant="outline" onClick={() => setDraftPreview(null)}>
+                {t("Keep current edits")}
+              </Button>
+              <Button size="sm" onClick={applyDraftPreview}>
+                {t("Apply preview to editor")}
+              </Button>
+            </DialogFooter>
           </DialogContent>
         </Dialog>
       </CardContent>

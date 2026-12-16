@@ -30,16 +30,16 @@ Three seemingly similar prompts require completely different effort budgets:
 
 | Operator Goal | What Actually Solves It | What You Should **Skip** |
 |---|---|---|
-| **1. "Find an accepted input / flag / key"** | Any **sufficient condition** satisfying the final acceptance predicate | Full algorithm recovery over unreachable branches, unused helper math, or unknown random weights when per-term identity makes weights cancel |
+| **1. "Find an accepted input / flag / key"** | One input verified against the full acceptance predicate | Claims of uniqueness or historical origin unless the goal asks for them |
 | **2. "Explain why input X behaves this way"** | Concrete data-flow slice along the single path executed by X | Unreached state transitions, full CFF unflattening of untouched cases |
 | **3. "Recover full algorithm / protocol / vulnerability root cause"** | Complete domain invariants, edge-case guards, signedness/width behavior, and caller-to-sink constraints | Guessing from function names or single-input coincidence |
 
-### The Sufficient-Condition Shortcut (Flare-On Principle)
-Always read the **final comparison equation** before inverting inner math:
-- Suppose a checker computes `S = sum(w[i] * F(i, input[i]))` and accepts when `abs(S - sum(w[i])) < 1e-6` with non-zero weights `w[i]` seeded PRNG-style.
-- **Amateur trap**: spending 40 turns reversing the PRNG seed and Taylor-series math of `F`.
-- **Reverser move**: notice that if `F(i, input[i]) == 1.0` for every index `i`, then `S == sum(w[i])` **for ANY valid weights `w[i]`**! And if `input[i]` is 1 byte (`0..255`), bounded evaluation of `F(i, b)` in Unicorn (`re_python_solve`) takes `28 * 256 = 7,168` micro-runs — solving the entire target without ever reversing the PRNG or the Taylor approximation.
-- **Check independence first**: this holds iff `input[i]` does not mutate state read by `F(j, input[j])` (`j > i`). Verify independence via data flow or a two-input perturbation probe.
+### Separate sufficiency, independence and arithmetic
+
+For `sum(w[i] * F_i(x)) == sum(w[i])` in exact arithmetic with the same weights, one **joint** input making every `F_i(x) = 1` suffices. Other inputs may satisfy the equality through cancellation. Failure to meet the sufficient condition leaves the original question open.
+
+- **Composition.** This implication holds even if terms share state. Combining separately chosen values needs a separate justification that all terms still have the required values on the combined input. A counterexample disproves independence. Agreement on a few inputs only covers those inputs.
+- **Numerics.** With floating point, check the actual order of accumulation, intermediate precision, rounding, finite values and the final tolerance. Two reductions of identical terms can round differently. Evaluate the final predicate with those semantics before claiming a match.
 
 ---
 
@@ -49,7 +49,7 @@ Even when `re_inspect_artifact` and `DIE` encounter an unfamiliar framework, cus
 
 1. **Prioritize Reading Order with Static Library Attribution & Entry Slicing (`entry_point_va -> main`)**:
    - Inspect `library_attribution` in `re_inspect_artifact` and check `origin_class`, `library_owner`, `origin_reason`, and `origin_confidence` on symbols and xrefs.
-   - Start with `origin_class="user"` symbols, `entry_point_va -> main` (`_start` / CRT startup sliced with `llvm-objdump` in ~50ms), `.init_array` / PE `TLS` callbacks, and registered closures rather than auditing large unreferenced library bulk.
+   - Start with `origin_class="user"` symbols, `entry_point_va -> main` (`_start` / CRT startup sliced with `llvm-objdump`), `.init_array` / PE `TLS` callbacks, and registered closures rather than auditing large unreferenced library bulk.
    - **Targeted-Slice Override (CRITICAL)**: Do **NOT** treat `native_lib` as an unconditional prohibition! Cluster-based attributions (`linker_cluster`, `adjacent_lib_cluster`, `std_cluster`, `confidence="derived"`) are inferred from neighboring addresses, and even directly attributed library functions can be hooked, patched, or serve as the final writer of a compared buffer. Whenever a trace, xref, or producer–consumer data flow points directly into a `native_lib`-labeled function as the producer/mutator of a caller-consumed value, read the specific slice responsible for that value; otherwise pivot back via callers (`from_origin="user"`) or callbacks.
 2. **Byte-Budget & High-Entropy Pointer-Table Audit (*"Where are the megabytes hiding?"*)**:
    - Inspect section sizes and entropies. If `.rodata` / `.rdata` / `.rsrc` / EOF overlay holds megabytes of high-entropy (`6.8–8.0`) data, never guess archive magic headers blindly!
@@ -62,7 +62,7 @@ Even when `re_inspect_artifact` and `DIE` encounter an unfamiliar framework, cus
 | Prohibited LLM Trap | Mandatory Reverser Action Instead |
 |---|---|
 | Seeing a digest (`SHA-256`, `MD5`) or cipher (`AES`) and trying to brute-force / crack an unbounded input space | Trace **backward to the buffer immediately before hashing/encryption**. Check input length, chunking, canonical serialization, endianness, or whether the hash only checks a small 2–3 byte chunk / prefix |
-| Jumping straight into IDA/Ghidra function-by-function reading on a fresh or `> 5 MiB` binary | Run `re_inspect_artifact` + `re_run_static_provider(provider="die")` first. Unpack/extract embedded layers (`upx`, PyInstaller, Tauri raw-Brotli, ASAR, `.NET` resource) before decompiling. Prefer `llvm-objdump` + `re_list_xrefs` for lightweight slices, escalate to `provider="ida"` once Hex-Rays decompilation is warranted, and reserve `ghidra` for game ROMs or exotic MCU/DSP architectures IDA cannot load |
+| Jumping straight into IDA/Ghidra function-by-function reading on a fresh or `> 5 MiB` binary | Run `re_inspect_artifact` + `re_run_static_provider(provider="die")` first. Unpack/extract embedded layers (`upx`, PyInstaller, Tauri raw-Brotli, ASAR, `.NET` resource) before decompiling. Prefer `llvm-objdump` + `re_list_xrefs` for localized slices, then choose `provider="ida"` or `provider="ghidra"` based on format, installed providers, and existing index (and use `ghidra`/`rizin` for game ROMs or exotic MCU/DSP architectures) |
 | Trusting the first `flag{...}`, `"Correct!"`, or `strcmp` you see in `.rodata` | Run the **Producer–Consumer & Decoy Protocol** (§3): verify what produces the buffer, whether a pre-main initializer/TLS/destructor/hook overwrote it, and what downstream stage consumes it |
 | Renaming blocks without improving a prediction at the caller | Recheck the live-in state and caller-consumed return/writes. When a boundary probe cannot explain the effect, trace the first differing write inside the dispatcher and recover the handler that produced it. |
 | Copy-pasting decompiler C expressions directly into Python/Z3 without checking assembly widths | Check assembly operand sizes (`al`/`ax`/`eax`/`rax`), signed vs logical shifts (`sar` vs `shr` -> Z3 `>>` vs `LShR`), and `movsx`/`movsxd` sign-extension |
@@ -118,19 +118,19 @@ Common caller-demand patterns:
 
 ---
 
-## 5. Single-Byte Perturbation & Strategy Selection
+## 5. What a sample can establish
 
-Once you locate the buffer **right before final comparison** (before `memcmp` / loop `xor-or` reduction to `0/1` — NEVER after a cryptographic hash's avalanche!):
+Read each row as a hypothesis about a fixed function and domain. Record the inputs, starting state and exact output observed. If two explanations fit, state a prediction on which they differ before collecting more observations.
 
-Run two valid-framing probes in `re_python_solve`: baseline `X0`, single-byte flip `X1` (at index `k`), plus a second background `Y0`/`Y1` near carry boundaries (`0x7f -> 0x80` or `0xff -> 0x00`):
+Keep three claims separate. A sample can fit a model. A candidate can satisfy the original comparison. A global claim needs a derivation covering the domain or an exhaustive check. State which of these the evidence supports.
 
-| Observed effect on the value being compared | Hypothesis | Useful next test or method | Evidence that would change the decision |
+| Observation | Hypothesis | Prediction | What would change the conclusion |
 |---|---|---|---|
-| Flipping `input[k]` changes **exactly 1 output position `p(k)`** | Position-independent byte substitution + optional permutation | 256-entry per-position oracle table (`256 * N` evaluations) + inverse map | Changing background `X0 -> Y0` alters `p(k)` or changes deltas at other positions |
-| Flipping `input[k]` changes `output[k..N-1]` (triangular cascade) | Stream cipher feedback, CBC, rolling XOR/add/CRC, or stateful VM | Sequential prefix solver: lock `input[0]`, solve `output[0]`, advance `k = 1..N-1` (backtrack if multi-solution per byte) | Later byte `input[j]` (`j > k`) retroactively alters `output[k]` (full block diffusion) |
-| `D(a ^ b) == D(a) ^ D(b)` holds across random pairs, where `D(x) = F(x) ^ F(0)` | Affine / linear map over `GF(2)` (CRC, LFSR, XOR-shift-mix network) | Probe `F(0)` and `F(1 << bit)` for each input bit -> solve `A * x = target ^ F(0)` via **GF(2) Gaussian elimination** in milliseconds | A single random pair violates `D(a ^ b) == D(a) ^ D(b)` (AND/ADD carry nonlinearity present) |
-| Arithmetic and bitwise operations affect the same output | Reversible word operations, state coupling, or a lossy projection | First inspect which operands are available at the comparison. If a local ambiguity survives, model that slice with exact widths and one observation that can distinguish its predecessors. | Use another representation or trace an additional observation when the measured ambiguity or solver cost grows beyond the task budget. |
-| Large integers, mixed arithmetic domains, or stateful transformations | Candidate model for the observed comparison | Follow the unknown through the value the caller retains. Use a direct inverse when justified. If multiple explanations fit, choose an input, history, or intermediate observation on which they disagree (§5A of `re-solvers-and-crypto`). | If the experiment contradicts the prediction, revise the affected step. If several inputs remain indistinguishable, determine whether the goal accepts any preimage or requires the original. |
+| Changing one input changes one output position | That output depends on just that input | Its value stays fixed when that input is held constant and the rest change | A different output value or position refutes the proposed independence |
+| A change affects only a suffix | Each output prefix depends only on the corresponding input prefix | Equal input prefixes give equal output prefixes from the same starting state; if that holds, a sequential prefix search (with backtracking on multi-match bytes) can propose a candidate for full replay | One differing prefix disproves that dependency bound |
+| Sampled pairs satisfy `D(a ^ b) == D(a) ^ D(b)` for `D(x) = F(x) ^ F(0)` | `F` may be affine over `GF(2)` | The identity holds for every pair on a fixed bit-vector space | One valid counterexample refutes global affineness. A candidate from a provisional matrix still needs independent verification against `F`. See §3 of `re-solvers-and-crypto` |
+| Arithmetic and bitwise operations affect the same output | Two inputs may become indistinguishable at an intermediate step | Both predict the same retained observation | A second observation separating them resolves this pair only |
+| Several explanations fit an observed sequence | The next value depends on history | Changing the history while holding the current input fixed changes the prediction under one explanation | Report remaining ambiguity if every available observation agrees with both. See §5A of `re-solvers-and-crypto` |
 
 ---
 
@@ -139,7 +139,7 @@ Run two valid-framing probes in `re_python_solve`: baseline `X0`, single-byte fl
 Never claim a task or goal is solved on a raw guess, and never apply an executable-checker rule blindly to capture-only or behavior-explanation goals. Label every result with its exact achieved tier:
 
 1. **`Candidate`**: Suggested by static pattern, string decode, or partial mathematical model.
-2. **`Routine-verified`**: Validated against an extracted or isolated sub-routine (`Unicorn` / faithful byte-exact port checked on >=2 test vectors), **not yet** confirmed end-to-end against the full checker or outer framing.
+2. **`Routine-verified`**: Give the tested inputs, expected values and their source in the isolated routine or an independent reference. Limit the claim to the comparisons actually made. Two ports using the same transcription can agree on every vector while sharing a wrong constant. If the expected values depend on that same transcription, report internal consistency only and leave fidelity to the original open.
 3. **`Capture / Transform-verified`**: Reproducible transformation over exact stream/offset input bytes corroborated by independent integrity constraints when present (MAC/tag, checksum/CRC, framing/schema).
 4. **`Checker-verified` (+ Targeted Negative Control)**: Accepted end-to-end by the **unmodified** full checker logic (including outer framing, initializers, TLS/destructors, and all stage gates), paired with a negative control that perturbs the specific condition under test (while keeping outer framing valid) and confirms actual rejection.
 
@@ -152,12 +152,12 @@ Never claim a task or goal is solved on a raw guess, and never apply an executab
 | **Explain behavior on a specific input** | Identify the concrete data-flow path or decision branch anchored to the input and exact coordinates (`VA`/`RVA`/`file_offset`) | Explicitly state scope limitations when only one input or execution path was verified. |
 
 ### ARTEX 3-Tier Tool & Decompiler Ladder
-1. **Triage & Peel Containers First (~0.2s)**:
+1. **Triage & Peel Containers First**:
    - `re_list_artifacts` -> (`re_extract_archive` if `.7z/.zip/.rar`) -> `re_inspect_artifact` -> `re_run_static_provider(provider="die")`.
    - Extract inner layers first (`provider="upx"` or `re_python_solve` with `brotli`/`zlib`/`lief`/`unicorn` writing to `ARTEX_EXTRACT_DIR`).
-2. **Tier 1 Native Reading — Exact Assembly Slicing First (~50ms, Zero Decompiler Distortion)**:
+2. **Tier 1 Native Reading — Localized Assembly**:
    - Locate candidate code `VA`s via `re_search_strings`, `re_read_bytes`, `re_list_xrefs`, or `re_python_solve` (`lief` RIP-relative xref scan `lea reg, [rip+disp32]`).
-   - Slice exact Intel-syntax assembly using **`re_run_static_provider(provider="llvm-objdump", target_addresses="0x...,0x...")`** (or `start_address`..`stop_address`) or `capstone` inside `re_python_solve`.
+   - Read Intel-syntax assembly using **`re_run_static_provider(provider="llvm-objdump", target_addresses="0x...,0x...")`** (or `start_address`..`stop_address`) or `capstone` inside `re_python_solve`.
 3. **Tier 2 Whole-Binary Decompilation (Heuristic — Match Format, Installed Providers & Existing Index)**:
    - First check `re_inspect_artifact` (`analysis_records` / existing symbol counts) and `re_diagnose_providers` so you reuse already-indexed symbols/decompilation rather than needlessly re-running a heavy provider.
    - For native PE/ELF/Mach-O binaries: use `provider="ida"` (builds a cached `.i64` database + Hex-Rays, then query `re_get_symbol(va="0x...")`) **or** `provider="ghidra"` (equally valid for standard PE/ELF/Mach-O whenever IDA is unavailable or Ghidra is already indexed — verify critical signedness/bit-widths against assembly either way).
@@ -174,5 +174,5 @@ Never claim a task or goal is solved on a raw guess, and never apply an executab
   - Edge fields: `from`, `to`, `label`, `kind` (**canonical enum**: `flow|branch_real|decoy|hook|data_mutate|unpack|ipc`), `status` (`confirmed|inferred`), `evidence_refs`.
   - Always inspect the returned `warnings` array after saving a flow graph and fix any alias/unknown-field/provenance warnings.
 - **Machine-readable facts & evidence refs**:
-  - When logging `fact_type="math_model"`, always include `structured` JSON (`--structured-file`) + `model_ref`; when logging `fact_type="dead_end"`, always include `scope` JSON (`--scope-file`) with exact tested bounds/variants.
+  - When logging `fact_type="math_model"`, always include `structured` JSON (`--structured-file`) + `model_ref`; use `fact_type="milestone"` for verified refutations (recording prediction, observation, and `scope` JSON); reserve `fact_type="dead_end"` with `scope` JSON (`--scope-file`) for bounded negative sweeps.
   - Prefer canonical `evidence_ref` strings returned by the API and `/brain/handoff` (`finding:<finding_id>`, `fact:<id>`, `annotation:<id>`, `activity:<id>`).

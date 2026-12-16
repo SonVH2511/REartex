@@ -360,6 +360,7 @@ type LLMPoolMemberStatus struct {
 	CooldownSecs int    `json:"cooldown_secs"` // remaining cooling-off seconds; 0 = none
 	LastError    string `json:"last_error,omitempty"`
 	LastAt       string `json:"last_at,omitempty"`
+	LastOKAt     string `json:"last_ok_at,omitempty"`
 }
 
 // llmPoolStatus reports the whole picture for the LLM page: whether failover is
@@ -402,6 +403,9 @@ func (s *Server) llmPoolStatus() map[string]any {
 		}
 		if !st.LastAt.IsZero() {
 			m.LastAt = st.LastAt.Format(time.RFC3339)
+		}
+		if okAt := s.llmHealth.LastOK(p.ID); !okAt.IsZero() {
+			m.LastOKAt = okAt.Format(time.RFC3339)
 		}
 		chain = append(chain, m)
 	}

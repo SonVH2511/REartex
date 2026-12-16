@@ -153,7 +153,7 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_handoff",
-			Description: "Fetch the 1-call SVG-free task handoff snapshot (pinned open goals, active intents, origin, latest math_models & dead_ends, findings with finding_id+evidence_ref, artifacts, symbols, annotations, flow summary, solver_jobs, solver_env, skills). Always call this first when starting or resuming a task.",
+			Description: "Fetch the 1-call SVG-free task handoff snapshot (pinned open goals, active intents, origin, latest math_models, milestones & dead_ends, findings with finding_id+evidence_ref, artifacts, symbols, annotations, flow summary, solver_jobs, solver_env, skills). Always call this first when starting or resuming a task.",
 			InputSchema: objSchema(map[string]any{
 				"task_id":           intProp("REartex task ID"),
 				"format":            enumProp("Output format (default: json)", "json", "markdown"),
@@ -408,7 +408,7 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_record_fact",
-			Description: "Record an observation, structured math_model, scoped dead_end, hypothesis, or milestone. Pass activity_id from reartex_run_solve/reartex_run_provider for backend_executed provenance. Always provide structured+model_ref for math_model and scope for dead_end.",
+			Description: "Record an observation, structured math_model, milestone (verified refutation or stage milestone), scoped dead_end (bounded negative result), or hypothesis. Cite a completed activity_id from reartex_run_solve/reartex_run_provider for backend_executed provenance. Provide structured+model_ref for math_model and scope for dead_end or bounded milestone refutations.",
 			InputSchema: objSchema(map[string]any{
 				"task_id":     intProp("REartex task ID"),
 				"intent_id":   intProp("Intent node ID this fact belongs to"),
@@ -421,7 +421,7 @@ func (s *MCPServer) registerTools() {
 				"evidence":    strProp("Optional verbatim tool output lines"),
 				"model_ref":   strProp("Optional versioned identifier for math_model (e.g. 'checker_v1')"),
 				"structured":  map[string]any{"type": "object", "description": "Machine-readable JSON object for math_model (params, equations, test_vectors, mutation_checks)"},
-				"scope":       map[string]any{"type": "object", "description": "Machine-readable JSON object for dead_end (exact tested bounds, variants, family, reopen_conditions)"},
+				"scope":       map[string]any{"type": "object", "description": "Machine-readable JSON object for dead_end or milestone refutations (exact tested bounds, variants, prediction/observation, reopen_conditions)"},
 				"worker":      strProp("Worker label (default: external-brain)"),
 			}, "task_id", "summary"),
 		},

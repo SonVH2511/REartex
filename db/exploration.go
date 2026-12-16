@@ -991,6 +991,31 @@ ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
 	return nodes, hasMore, nil
 }
 
+// ListActiveByKindPage returns up to `limit` newest-first non-origin, non-dismissed
+// nodes of a kind together with an exact `hasMore` truncation flag so report caps
+// are never skewed by hidden origin or dismissed nodes.
+func (s *ExplorationStore) ListActiveByKindPage(kind string, limit int) ([]*Node, bool, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 AND state NOT IN ('origin', 'dismissed')
+ORDER BY id DESC LIMIT $3`, s.expID, kind, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	nodes, err := scanNodes(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(nodes) > limit
+	if hasMore {
+		nodes = nodes[:limit]
+	}
+	return nodes, hasMore, nil
+}
+
 // ListByKindAndStates returns newest-first nodes of a kind whose state matches any entry
 // in states (e.g., active open/running intents or open goals) so long task histories never
 // evict live work from handoff snapshots.
@@ -1258,6 +1283,45 @@ WHERE exploration_id=$1 AND (src_id IN (`+list+`) OR dst_id IN (`+list+`))`, arg
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// YieldSourcesForFacts returns the producing intent for each requested fact.
+// Querying the selected facts avoids losing provenance when a task has more
+// edges than the graph display limit.
+func (s *ExplorationStore) YieldSourcesForFacts(ids []int64) (map[int64]int64, error) {
+	result := make(map[int64]int64)
+	if len(ids) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(ids); start += 500 {
+		end := min(start+500, len(ids))
+		args := []any{s.expID, RelYields}
+		marks := make([]string, 0, end-start)
+		for _, id := range ids[start:end] {
+			args = append(args, id)
+			marks = append(marks, "$"+fmt.Sprint(len(args)))
+		}
+		rows, err := s.db.Query(`SELECT dst_id, src_id FROM exploration_edges WHERE exploration_id=$1 AND rel=$2 AND dst_id IN (`+strings.Join(marks, ",")+`) ORDER BY dst_id, src_id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var factID, intentID int64
+			if err := rows.Scan(&factID, &intentID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if _, exists := result[factID]; !exists {
+				result[factID] = intentID
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return result, nil
 }
 
 // Edge is one row from exploration_edges.

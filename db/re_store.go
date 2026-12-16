@@ -1274,6 +1274,43 @@ ORDER BY b.position ASC, b.id ASC`, findingID)
 	return out, rows.Err()
 }
 
+// ListFindingArtifactBindingsByNodeID loads all finding artifact provenance bindings for
+// a task in a single query, keyed by findings.node_id (eliminating per-finding N+1 queries).
+func (d *DB) ListFindingArtifactBindingsByNodeID(taskID int64) (map[int64][]re.FindingArtifactBinding, error) {
+	out := map[int64][]re.FindingArtifactBinding{}
+	if taskID <= 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`
+SELECT f.node_id, b.id, b.finding_id, b.artifact_id, a.sha256, a.filename, b.role, b.symbol_name,
+       b.va, b.rva, b.file_offset, b.byte_len, b.excerpt, b.provider, b.note, b.position
+FROM finding_artifact_bindings b
+JOIN findings f ON f.id = b.finding_id
+JOIN re_artifacts a ON a.id = b.artifact_id
+WHERE f.task_id = $1 AND f.node_id IS NOT NULL
+ORDER BY f.node_id ASC, b.position ASC, b.id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			nodeID        int64
+			b             re.FindingArtifactBinding
+			va, rva, foff sql.NullInt64
+		)
+		if err := rows.Scan(&nodeID, &b.ID, &b.FindingID, &b.ArtifactID, &b.ArtifactSHA, &b.Filename,
+			&b.Role, &b.SymbolName, &va, &rva, &foff, &b.ByteLen, &b.Excerpt, &b.Provider, &b.Note, &b.Position); err != nil {
+			return nil, err
+		}
+		b.VA = nullInt64ToUint64Ptr(va)
+		b.RVA = nullInt64ToUint64Ptr(rva)
+		b.FileOffset = nullInt64ToUint64Ptr(foff)
+		out[nodeID] = append(out[nodeID], b)
+	}
+	return out, rows.Err()
+}
+
 // VerifyREFindingProofForNode verifies whether an RE finding node has at least
 // one bound artifact belonging to taskID with concrete binary coordinates.
 func (s *ExplorationStore) VerifyREFindingProofForNode(ctx context.Context, taskID, nodeID int64) (*FindingProofCheck, error) {

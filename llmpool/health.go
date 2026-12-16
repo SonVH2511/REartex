@@ -43,8 +43,9 @@ const softTripAfter = 3
 // (saving an unrelated profile, toggling a setting) never clears what we've learned
 // about which backends are broken.
 type Registry struct {
-	mu sync.Mutex
-	m  map[int64]*State
+	mu     sync.Mutex
+	m      map[int64]*State
+	lastOK map[int64]time.Time
 
 	// persist / forget mirror state to the DB so a cooling-off window survives a
 	// restart. Both may be nil (no DB). Both run while r.mu is held, so a later
@@ -93,7 +94,7 @@ func (r *Registry) coolFor(trips int) time.Duration {
 
 // NewRegistry builds an empty registry. persist/forget may be nil.
 func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
-	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
+	return &Registry{m: map[int64]*State{}, lastOK: map[int64]time.Time{}, persist: persist, forget: forget}
 }
 
 // Restore seeds state loaded from the DB at startup (bypasses persistence).
@@ -117,11 +118,22 @@ func (r *Registry) Get(id int64) State {
 // IsOpen reports whether a profile is in its cooling-off window.
 func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
 
-// Pass records a successful call: clears the failure counters so a profile that
-// recovers is fully trusted again (and drops the persisted row).
+// Pass records a successful call: stamps lastOK and clears the failure counters
+// so a profile that recovers is trusted again (and drops the persisted row).
 func (r *Registry) Pass(id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.lastOK == nil {
+		r.lastOK = map[int64]time.Time{}
+	}
+	r.lastOK[id] = time.Now()
+	r.clearFailuresLocked(id)
+}
+
+// clearFailuresLocked drops breaker failure counters without claiming a call
+// succeeded (used when an atomic call ended with a non-failover error such as
+// context cancellation or a caller-side 4xx).
+func (r *Registry) clearFailuresLocked(id int64) {
 	st := r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
 		return // already clean; nothing to write
@@ -130,6 +142,15 @@ func (r *Registry) Pass(id int64) {
 	if r.forget != nil {
 		r.forget(id)
 	}
+}
+
+// LastOK returns the timestamp of the most recent verified successful call for
+// id in this process, or the zero time if no call has succeeded since startup
+// or Reset.
+func (r *Registry) LastOK(id int64) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastOK[id]
 }
 
 // Trip records a failed call. hard=true marks a deterministic failure (no credit,
@@ -190,7 +211,9 @@ func (r *Registry) RecordCall(ctx context.Context, id int64, stream, committed b
 	}
 	if !shouldFailover(ctx, err) {
 		if !stream {
-			r.Pass(id)
+			r.mu.Lock()
+			r.clearFailuresLocked(id)
+			r.mu.Unlock()
 		}
 		return false, ""
 	}
@@ -206,6 +229,7 @@ func (r *Registry) Reset(id int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.m, id)
+	delete(r.lastOK, id)
 	if r.forget != nil {
 		r.forget(id)
 	}

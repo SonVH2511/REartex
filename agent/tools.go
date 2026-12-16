@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -118,27 +119,41 @@ type reProgressReport struct {
 	SpinningInIntents []map[string]any
 }
 
+// This field is rendered inside an untrusted data envelope. Keep the
+// interpretation in the RE system prompts, separate from task summaries.
+func (r reProgressReport) warning() map[string]any {
+	if len(r.StaleDirections) == 0 && len(r.SpinningInIntents) == 0 {
+		return nil
+	}
+	warn := make(map[string]any)
+	if len(r.StaleDirections) > 0 {
+		warn["directions"] = r.StaleDirections
+	}
+	if len(r.SpinningInIntents) > 0 {
+		warn["spinning_running_intents"] = r.SpinningInIntents
+	}
+	return warn
+}
+
 func isNegativeFactPayload(p map[string]any) (isDeadEnd bool, hasScope bool) {
 	ft, _ := p["fact_type"].(string)
-	if strings.EqualFold(strings.TrimSpace(ft), "dead_end") {
-		if sc, ok := p["scope"]; ok && sc != nil {
-			hasScope = true
+	switch strings.ToLower(strings.TrimSpace(ft)) {
+	case "dead_end":
+		return true, p["scope"] != nil
+	case "", "observation":
+		// Legacy records used prose. A typed milestone may say "ruled out"
+		// while documenting a successful refutation.
+		summary, _ := p["summary"].(string)
+		low := strings.ToLower(summary)
+		if strings.Contains(low, "ruled out") || strings.Contains(low, "no match") || strings.Contains(low, "negative result") {
+			return true, p["scope"] != nil
 		}
-		return true, hasScope
-	}
-	summ, _ := p["summary"].(string)
-	low := strings.ToLower(summ)
-	if strings.Contains(low, "ruled out") || strings.Contains(low, "no match") || strings.Contains(low, "negative result") {
-		if sc, ok := p["scope"]; ok && sc != nil {
-			hasScope = true
-		}
-		return true, hasScope
 	}
 	return false, false
 }
 
 // referencedStructuredSupplementFactID parses explicit structured-scope/schema
-// retrofit summaries like "[Structured scope for Fact #12 / activity 34] ..."
+// retrofit summaries like "[Structured scope for Fact #280 / activity 2115] ..."
 // so attaching machine-readable scope JSON to an already-recorded pre-progress
 // dead_end fact is not miscounted as a brand-new failed sweep.
 func referencedStructuredSupplementFactID(summary string) int64 {
@@ -166,14 +181,13 @@ func referencedStructuredSupplementFactID(summary string) int64 {
 func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yieldsOf map[int64][]int64) reProgressReport {
 	factByID := make(map[int64]map[string]any, len(facts))
 	factMetaByID := make(map[int64]re.FactClassification, len(facts))
-	findingByID := make(map[int64]*db.Node, len(findings))
+	progress := make(map[int64]bool, len(findings))
 	for _, f := range findings {
 		if f != nil {
-			findingByID[f.ID] = f
+			progress[f.ID] = !findingTriageBlocksGoal(findingPayloadStatus(f))
 		}
 	}
 
-	var verifiedProgressFactIDs []int64
 	mathModels, verifiedMathModels, deadEnds, deadEndsScoped, milestones := 0, 0, 0, 0, 0
 	backendFacts, externalFacts := 0, 0
 
@@ -199,12 +213,12 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 			mathModels++
 			if isVerified {
 				verifiedMathModels++
-				verifiedProgressFactIDs = append(verifiedProgressFactIDs, fn.ID)
+				progress[fn.ID] = true
 			}
 		case "milestone":
 			milestones++
 			if isVerified {
-				verifiedProgressFactIDs = append(verifiedProgressFactIDs, fn.ID)
+				progress[fn.ID] = true
 			}
 		case "dead_end":
 			deadEnds++
@@ -214,23 +228,36 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 		}
 	}
 
-	// Cross-intent stagnation: disarm ONLY if a finding OR a verified (non-inferred,
-	// non-error) math_model/milestone fact landed after the first attempt in that direction.
-	rawStale := detectStagnation(done, findings)
-	var stale []map[string]any
-	for _, entry := range rawStale {
-		sinceID, _ := entry["since"].(int64)
-		advanced := false
-		for _, pid := range verifiedProgressFactIDs {
-			if pid > sinceID {
-				advanced = true
-				break
+	// Only results yielded by attempts in the same direction reset its count.
+	// Track the highest intent ID in each direction that yielded verified progress
+	// (not the yielded node ID, which can exceed concurrently queued sibling intents
+	// and silently mask subsequent failed retries).
+	lastProgressIntent := make(map[string]int64)
+	directions := make(map[int64]string, len(done))
+	for _, n := range done {
+		if n == nil {
+			continue
+		}
+		var p struct{ Summary string }
+		_ = json.Unmarshal(n.Payload, &p)
+		direction := normalizeDirection(p.Summary)
+		directions[n.ID] = direction
+		for _, id := range yieldsOf[n.ID] {
+			if progress[id] && id > n.ID && n.ID > lastProgressIntent[direction] {
+				lastProgressIntent[direction] = n.ID
 			}
 		}
-		if !advanced {
-			stale = append(stale, entry)
+	}
+	var repeated []*db.Node
+	for _, n := range done {
+		if n == nil {
+			continue
+		}
+		if n.ID > lastProgressIntent[directions[n.ID]] {
+			repeated = append(repeated, n)
 		}
 	}
+	stale := detectStagnation(repeated, nil)
 
 	// In-intent stagnation: count negative/dead-end facts SINCE the most recent
 	// verified progress event (verified math_model/milestone or finding yielded by
@@ -249,25 +276,13 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 		lastVerifiedProgressID := int64(0)
 		hasVerifiedModel := false
 		for _, yid := range yIDs {
-			if findingByID[yid] != nil {
-				if yid > lastVerifiedProgressID {
-					lastVerifiedProgressID = yid
-				}
+			if !progress[yid] {
 				continue
 			}
-			fc, ok := factMetaByID[yid]
-			if !ok {
-				continue
+			if factMetaByID[yid].FactType == "math_model" {
+				hasVerifiedModel = true
 			}
-			if (fc.FactType == "math_model" || fc.FactType == "milestone") &&
-				fc.Tier == re.FactTierVerified && !fc.ActivityIsError {
-				if fc.FactType == "math_model" {
-					hasVerifiedModel = true
-				}
-				if yid > lastVerifiedProgressID {
-					lastVerifiedProgressID = yid
-				}
-			}
+			lastVerifiedProgressID = max(lastVerifiedProgressID, yid)
 		}
 
 		seenActBeforeProgress := map[int64]bool{}
@@ -318,15 +333,15 @@ func detectREProgressAndStagnation(done, running, findings, facts []*db.Node, yi
 		}
 		if negSinceProgress >= reInIntentDeadEndThreshold {
 			spinning = append(spinning, map[string]any{
-				"intent_id":                    rn.ID,
-				"summary":                      summ,
-				"negative_facts":               totalNeg,
-				"negative_facts_since_model":   negSinceProgress,
-				"last_verified_progress_id":    lastVerifiedProgressID,
-				"scoped_dead_ends":             scopedSinceProgress,
-				"has_verified_math_model":      hasVerifiedModel || verifiedMathModels > 0,
+				"intent_id":                      rn.ID,
+				"summary":                        summ,
+				"negative_facts":                 totalNeg,
+				"negative_facts_since_model":     negSinceProgress,
+				"last_verified_progress_id":      lastVerifiedProgressID,
+				"scoped_dead_ends":               scopedSinceProgress,
+				"has_verified_math_model":        hasVerifiedModel || verifiedMathModels > 0,
 				"intent_has_verified_math_model": hasVerifiedModel,
-				"unscoped_warning":             scopedSinceProgress < negSinceProgress,
+				"unscoped_warning":               scopedSinceProgress < negSinceProgress,
 			})
 		}
 	}
@@ -832,6 +847,20 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// via node_detail(id).
 	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
 	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
+	if re.NormalizeDomain(t.domain) == re.DomainRE {
+		factIDs := make([]int64, 0, len(factNodes))
+		for _, fact := range factNodes {
+			factIDs = append(factIDs, fact.ID)
+		}
+		if sources, err := t.ts.YieldSourcesForFacts(factIDs); err == nil {
+			for factID, intentID := range sources {
+				factFrom[factID] = intentID
+				if !slices.Contains(yieldsOf[intentID], factID) {
+					yieldsOf[intentID] = append(yieldsOf[intentID], factID)
+				}
+			}
+		}
+	}
 	// findings_total is what goal judgment reads. A false_positive, duplicate,
 	// or ignored triage label is not an open finding, so it does not count.
 	// finding_list still shows those rows, with status, so the planner can see them.
@@ -846,16 +875,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		rep := detectREProgressAndStagnation(recentDone, running, vulnNodes, factNodes, yieldsOf)
 		out["re_progress_signals"] = rep.Signals
-		if len(rep.StaleDirections) > 0 || len(rep.SpinningInIntents) > 0 {
-			warn := map[string]any{
-				"instruction": "repeated attempts or in-intent negative sweeps without a new verified math_model, vector check, or finding — enforce the re-solvers-and-crypto §2B/§5 precondition gate or trigger §6 STOP & PIVOT to a different axis; preserve exact bounds in every dead_end fact",
-			}
-			if len(rep.StaleDirections) > 0 {
-				warn["directions"] = rep.StaleDirections
-			}
-			if len(rep.SpinningInIntents) > 0 {
-				warn["spinning_running_intents"] = rep.SpinningInIntents
-			}
+		if warn := rep.warning(); warn != nil {
 			out["stagnation_warning"] = warn
 		}
 	} else if stale := detectStagnation(recentDone, vulnNodes); len(stale) > 0 {
@@ -1168,6 +1188,18 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		item["hints"] = hintSummary
 
 		facts, _ := ts.ListByKind(db.KindFact, relatedOverviewMaxFactsPerSource)
+		factIDs := make([]int64, 0, len(facts))
+		for _, fact := range facts {
+			factIDs = append(factIDs, fact.ID)
+		}
+		if sources, err := ts.YieldSourcesForFacts(factIDs); err == nil {
+			for factID, intentID := range sources {
+				factFrom[factID] = intentID
+				if !slices.Contains(yieldsOf[intentID], factID) {
+					yieldsOf[intentID] = append(yieldsOf[intentID], factID)
+				}
+			}
+		}
 		findings, _ := ts.ListByKind(db.KindFinding, relatedOverviewMaxFindingsPerTask)
 		intentNodes, _ := ts.ListByKind(db.KindIntent, 300)
 		terminalIntent := make(map[int64]bool, len(intentNodes))

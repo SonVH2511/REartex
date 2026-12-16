@@ -16,7 +16,7 @@ Connect `reartex-mcp` (compiled from `cmd/reartex-mcp`) over stdio in your MCP c
 {
   "mcpServers": {
     "reartex": {
-      "command": "reartex-mcp",
+      "command": "/path/to/reartex-mcp",
       "env": {
         "ARTEX_URL": "http://127.0.0.1:8787",
         "ARTEX_USER": "ARTEX",
@@ -54,21 +54,21 @@ Set `ARTEX_URL` (default `http://127.0.0.1:8787`) and `ARTEX_TOKEN` (or `ARTEX_U
 ---
 
 ## 2. Standard 8-Step RE Task Lifecycle
-1. **Orient in 1 call**: `GET /api/tasks/{id}/brain/handoff` (`?format=markdown` or JSON). Always check `open_goals`, `open_intents`, `math_models`, `dead_ends`, `findings` (which includes both node `id` and `finding_id`/`evidence_ref`), `artifacts`, `solver_jobs`, and `solver_env`. To inspect the full verbatim output (`detail`, `metadata`, `execution_origin`) of any prior `provenance_activity_id`, call `reartex_get_activity` (or `GET /api/tasks/{id}/brain/activity/{aid}`) — read-only, creates no new activity.
-2. **Load domain skills**: Fetch `re-methodology` (and `re-solvers-and-crypto`, `re-vm-and-bytecode`, `re-packers-and-obfuscation` when relevant) via `GET /api/skills/<name>/files/SKILL.md`.
+1. **Orient in 1 call**: `GET /api/tasks/{id}/brain/handoff` (`?format=markdown` or JSON). Always check `open_goals`, `open_intents`, `math_models`, `milestones`, `dead_ends`, `findings` (which includes both node `id` and `finding_id`/`evidence_ref`), `artifacts`, `solver_jobs`, and `solver_env`. To inspect the full verbatim output (`detail`, `metadata`, `execution_origin`) of any prior `provenance_activity_id`, call `reartex_get_activity` (or `GET /api/tasks/{id}/brain/activity/{aid}`) — read-only, creates no new activity.
+2. **Load domain skills**: Fetch `re-methodology` (and `re-solvers-and-crypto`, `re-vm-and-bytecode`, `re-packers-and-obfuscation` when relevant) via `GET /api/skills/<name>/files/SKILL.md`. To list or read bundled reference files (e.g. `references/z3-example.md`), use `GET /api/skills/<name>/files`, `GET /api/skills/<name>/files/references/z3-example.md`, or MCP `reartex_get_skill(name="re-solvers-and-crypto", file="references/z3-example.md")`.
 3. **Track work with Intents**: Open via `POST /api/tasks/{id}/brain/intents` (`state="running"`); close or park via `PATCH /api/tasks/{id}/brain/intents/{iid}` (`state="done"` or `"blocked"` + `blocked_reason`).
 4. **Keep external-only tasks paused when editing goals**: On `POST/PATCH /api/tasks/{id}/goals`, include `"keep_paused": true` (or `?keep_paused=1`) so REartex's internal engine does not revive and race with you.
 5. **Run verification on the REartex backend**:
-   - Synchronous: `POST /api/tasks/{id}/re/solve` -> returns `activity_id` with `backend_executed` provenance.
-   - Long-running (>60s): `POST /api/tasks/{id}/re/solve/jobs` (600–3600s, checkpointed via `ARTEX_CHECKPOINT_DIR` / `ARTEX_CHECKPOINT_FILE`; exclusive lock per `(task_id, checkpoint_key)` shared with sync `/re/solve`, which returns HTTP `409` on collision).
-6. **Persist unpacked child artifacts, complete call-graph imports & structured knowledge incrementally (after every major milestone / ~10–15 turns)**:
-   - **Unpacked child binaries**: After statically unpacking or decrypting a packed executable, reconstruct a loadable unpacked binary (PE/ELF/DEX) when feasible and register it as a child artifact (either by writing it into `ARTEX_EXTRACT_DIR` inside `/re/solve`, or via `POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack`), then run an integrated analyzer (`ida`/`ghidra`/`rizin`/`jadx`/`llvm-objdump`) on that unpacked child artifact so Byte viewer, Strings, Functions & annotations, and Call Map operate on the real unpacked image instead of packed bytes.
+   - `POST /api/tasks/{id}/re/solve` can return a completed result or HTTP `202` with a `job_id` when automatic promotion is enabled. A completed activity records where the computation ran. Verify the assumptions and expected values independently.
+   - `POST /api/tasks/{id}/re/solve/jobs` starts a background job. The script owns checkpoint state and recovery (see `re-solvers-and-crypto` §4B). Both endpoints share an exclusive writer lock per `(task_id, checkpoint_key)` and report conflicts with HTTP `409`.
+6. **Persist unpacked child artifacts, complete call-graph imports & structured knowledge when the evidence or conclusion changes**:
+   - **Complete unpacked child binaries (OEP + IAT rebuild + de-wrapping)**: After statically unpacking or decrypting a packed executable, do **not** stop at barely-readable decrypted code bytes with a wiped `.idata` — reconstruct a **complete, handoff-ready** unpacked binary (`re-packers-and-obfuscation` §2C.1): restore OEP, recover `IAT_slot -> DLL!FuncName` statically (e.g., via Unicorn import-resolver hooks), rebuild valid `IMAGE_IMPORT_DESCRIPTOR` / ILT / IAT / `IMAGE_IMPORT_BY_NAME` + `DataDirectory[IMPORT]/[IAT]`, and cleanly patch verified packer-redirected indirect `call`/`jmp` API wrappers back to real IAT slots (auditable patch record, zero fabrication). Register it as a child artifact (into `ARTEX_EXTRACT_DIR` inside `/re/solve`, or `POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack`), then run an integrated analyzer (`ida`/`ghidra`/`rizin`/`jadx`/`llvm-objdump`) on that rebuilt child artifact so Byte viewer, Strings, Functions & annotations, Call Map (`API / Import`), handoffs, and client PoCs all show real resolved API names. If any imports genuinely cannot be resolved statically, explicitly record the artifact as `partial_unpack` with the exact unresolved IAT VA range.
    - **Complete symbol + xref imports**: When calling `POST /api/tasks/{id}/re/artifacts/{aid}/import` (isolated to the current task by default; `va`/`rva`/`file_offset`/`from_va`/`to_va` accept **either** `"0x..."` hex strings or `uint64` integers), always include caller→callee `xrefs[]`, function `size`, and `disasm`/`pseudocode` when available, and resolve any returned `warnings` — importing function names with 0 `xrefs` leaves Call Map as disconnected cards.
    - Annotate key addresses (`POST /api/tasks/{id}/re/annotations`).
    - Record facts (`POST /api/tasks/{id}/brain/facts`, append-only) at each major milestone (after unpacking, after solving/verifying each stage) rather than holding all progress only in local scripts until the very end:
-     - Always pass `activity_id` from `/re/solve` or `/analyze` for `backend_executed` tier.
+     - For a backend observation, cite the matching completed `activity_id` from `/re/solve` or `/analyze`. Check its status and limits before attributing a result.
      - Always pass `structured` JSON + `model_ref` on `fact_type="math_model"`.
-     - Always pass `scope` JSON with exact tested bounds/variants on `fact_type="dead_end"`.
+     - Use `milestone` for a verified refutation, including the prediction and observation. Use `dead_end` with `scope` JSON (`--scope-file`) for bounded negative results. When only time ran out, state what is still unknown.
 7. **Publish a rich, strict Execution Flow (`PUT /api/tasks/{id}/re/flow?strict=1`)**:
    - Do **not** collapse distinct mechanisms into 4–6 vague cards; give each verified stage its own card with `step`, `phase`, `title`, canonical `kind`, `action`, `technique`, 2–3 `details[]` bullets, `artifact_id`, `va`, `symbol_name`, and `evidence_refs`, plus top-level `summary_bar`.
    - Always inspect the returned `warnings` array and resolve any warnings.

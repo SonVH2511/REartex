@@ -1609,6 +1609,7 @@ export interface LLMPoolMember {
   cooldown_secs: number;
   last_error?: string;
   last_at?: string;
+  last_ok_at?: string;
 }
 
 export interface LLMPoolStatus {
@@ -2241,6 +2242,20 @@ export interface TamperDryRunResult extends TamperDryRunIO {
 
 // ---- Malware Analysis Dossier & Client Reporting ----
 
+export interface REIOCHistoryEntry {
+  at: string;
+  action: string;
+  actor?: string;
+  reason?: string;
+  changed_fields?: string[];
+  previous_stage?: string;
+  previous_role?: string;
+  previous_condition?: string;
+  previous_evidence_ref?: string;
+  previous_artifact_id?: number;
+  previous_verified: boolean;
+}
+
 export interface REIOC {
   id: number;
   task_id: number;
@@ -2254,6 +2269,13 @@ export interface REIOC {
   evidence_ref?: string;
   verified: boolean;
   created_at: string;
+  updated_at?: string;
+  verified_at?: string;
+  verified_by?: string;
+  verification_scope?: string;
+  review_reason?: string;
+  history?: REIOCHistoryEntry[];
+  needs_review?: boolean;
 }
 
 export interface REC2Command {
@@ -2373,6 +2395,7 @@ export interface REPoCMedia {
   width?: number;
   height?: number;
   evidence_ref?: string;
+  client_approved?: boolean;
   created_at: string;
 }
 
@@ -2383,6 +2406,26 @@ export interface REClientReport {
   markdown: string;
   updated_by: string;
   updated_at: string;
+  content_hash?: string;
+  approved_assets?: Record<string, string>;
+  bundle_hash?: string;
+}
+
+export interface REReportSourceStatus {
+  findings_count: number;
+  findings_limit: number;
+  findings_truncated: boolean;
+  facts_count: number;
+  facts_limit: number;
+  facts_truncated: boolean;
+  source_errors?: string[];
+  complete: boolean;
+  warnings?: string[];
+}
+
+export interface REReportReviewNotice {
+  needs_review: boolean;
+  reasons?: string[];
 }
 
 export interface REMalwareDossier {
@@ -2391,4 +2434,6 @@ export interface REMalwareDossier {
   flow_graph?: REFlowGraph | null;
   pocs: REPoCMedia[];
   client_report?: REClientReport | null;
+  source_status?: REReportSourceStatus | null;
+  review_notice?: REReportReviewNotice | null;
 }

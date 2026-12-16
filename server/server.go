@@ -67,6 +67,10 @@ type Server struct {
 
 	setupMu    sync.Mutex
 	setupToken string // one-time token POST /api/auth/init requires; empty when none is active
+
+	// Optional unexported hooks for deterministic concurrency/TOCTOU tests during report export.
+	testHookBeforeStageAssets func()
+	testHookAfterStageAssets  func()
 	// pwdVersion is auth.password_version, a counter. Zero means no password
 	// change is stored yet, and any valid token is accepted. pwdState is
 	// pwdUnreadable when that counter could not be read; every session is
@@ -1777,26 +1781,26 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string     `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
-	CategoryID           *int64     `json:"category_id,omitempty"`
-	Description          string     `json:"description"`
-	Goal                 string     `json:"goal"`
-	LLMProfileID         *int64     `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64    `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string   `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
-	CompanyIDs           []int64    `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
+	Name                 string                `json:"name,omitempty"` // optional task name; omitted/empty = unnamed
+	CategoryID           *int64                `json:"category_id,omitempty"`
+	Description          string                `json:"description"`
+	Goal                 string                `json:"goal"`
+	LLMProfileID         *int64                `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs        []int64               `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
+	SourceTaskIDs        []string              `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	CompanyIDs           []int64               `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
 	Domain               string                `json:"domain,omitempty"`          // "pentest" (default) | "re"
 	REProfile            re.Profile            `json:"re_profile,omitempty"`
 	ArtifactIDs          []int64               `json:"artifact_ids,omitempty"`
 	Artifacts            []db.TaskArtifactSpec `json:"artifacts,omitempty"`
-	TimeoutSeconds       int        `json:"timeout_seconds"`
-	LLMRotate            *bool      `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
-	PlanHeartbeatSeconds int        `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
-	PlanQuietMode        *bool      `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
-	TargetGate           *bool      `json:"target_gate,omitempty"`       // approval gate for asset targets, opt-in; omitted/null = off
-	Paused               bool       `json:"paused,omitempty"`            // start in paused state without launching internal planner/workers (e.g. external-brain / MCP driven tasks)
-	SeedFirstIntent      *bool      `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
-	CoverageEnabled      *bool      `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
+	TimeoutSeconds       int                   `json:"timeout_seconds"`
+	LLMRotate            *bool                 `json:"llm_rotate"`                  // distribute worker intents across the ordered profiles
+	PlanHeartbeatSeconds int                   `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
+	PlanQuietMode        *bool                 `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
+	TargetGate           *bool                 `json:"target_gate,omitempty"`       // approval gate for asset targets, opt-in; omitted/null = off
+	Paused               bool                  `json:"paused,omitempty"`            // start in paused state without launching internal planner/workers (e.g. external-brain / MCP driven tasks)
+	SeedFirstIntent      *bool                 `json:"seed_first_intent,omitempty"` // issue one seed intent at creation (content = description + goal) so a worker can start right away without waiting for the first planner round; omitted/null = default off, the standard plan-then-execute flow. Pass true explicitly to enable (for CTF tasks often solved in one work, this skips the pre-start planner round).
+	CoverageEnabled      *bool                 `json:"coverage_enabled,omitempty"`  // asset coverage feature; omitted/null = default on (true). false = disables coverage calculation/display/auto-accumulated scope + hides add_task_scope/list_untested_assets. company links are unaffected.
 	// InterceptRules: task-level asset interception/allow rules (entered at creation, stored in task_intercept_rules, never the global table).
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 	// Credentials: test accounts declared at creation (#3). An empty password means
@@ -4628,7 +4632,16 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // pure vulnerabilities (facts are a separate KindFact and never enter the report)
+	findingsCap := 1000
+	if re.NormalizeDomain(t.Domain) == re.DomainRE {
+		findingsCap = reportFindingsLimit
+	}
+	findings, findingsTrunc, findErr := t.Store.ListActiveByKindPage(db.KindFinding, findingsCap)
+	if findErr != nil {
+		log.Printf("[report] task=%s findings lookup: %v", t.ID, findErr)
+		writeErr(w, 500, "report unavailable: findings lookup failed, retry")
+		return
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -4671,7 +4684,13 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		if tmplOverride := strings.TrimSpace(r.URL.Query().Get("template")); tmplOverride != "" {
 			repIn.REProfile.ReportTemplate = tmplOverride
 		}
-		facts, _ := t.Store.ListByKind(db.KindFact, 500)
+		facts, factsTrunc, factErr := t.Store.ListActiveByKindPage(db.KindFact, reportFactsLimit)
+		if factErr != nil {
+			log.Printf("[report] task=%s facts lookup: %v", t.ID, factErr)
+			writeErr(w, 500, "report unavailable: exploration facts lookup failed, retry")
+			return
+		}
+		repIn.SourceStatus = buildReportSourceStatus(len(findings), findingsTrunc, len(facts), factsTrunc)
 		for _, fn := range facts {
 			if fn.State == "origin" || fn.State == "dismissed" {
 				continue
@@ -4682,16 +4701,26 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if s.m.pg != nil {
-			repIn.Artifacts, _ = s.m.pg.ListTaskArtifacts(taskID)
-			repIn.Annotations, _ = s.m.pg.ListREAnnotations(taskID, 0)
-			repIn.Dossier, _ = s.m.pg.LoadREMalwareDossier(taskID)
-			repIn.ArtifactBindings = map[int64][]re.FindingArtifactBinding{}
-			for nodeID, q := range quality {
-				if q.ID > 0 {
-					if bds, err := s.m.pg.ListFindingArtifactBindings(q.ID); err == nil && len(bds) > 0 {
-						repIn.ArtifactBindings[nodeID] = bds
-					}
-				}
+			var err error
+			if repIn.Artifacts, err = s.m.pg.ListTaskArtifacts(taskID); err != nil {
+				log.Printf("[report] task=%s artifacts lookup: %v", t.ID, err)
+				writeErr(w, 500, "report unavailable: artifacts lookup failed, retry")
+				return
+			}
+			if repIn.Annotations, err = s.m.pg.ListREAnnotations(taskID, 0); err != nil {
+				log.Printf("[report] task=%s annotations lookup: %v", t.ID, err)
+				writeErr(w, 500, "report unavailable: annotations lookup failed, retry")
+				return
+			}
+			if repIn.Dossier, err = s.m.pg.LoadREMalwareDossier(taskID); err != nil {
+				log.Printf("[report] task=%s malware dossier lookup: %v", t.ID, err)
+				writeErr(w, 500, "report unavailable: malware dossier lookup failed, retry")
+				return
+			}
+			if repIn.ArtifactBindings, err = s.m.pg.ListFindingArtifactBindingsByNodeID(taskID); err != nil {
+				log.Printf("[report] task=%s finding artifact bindings lookup: %v", t.ID, err)
+				writeErr(w, 500, "report unavailable: finding artifact bindings lookup failed, retry")
+				return
 			}
 		}
 	}

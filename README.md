@@ -34,20 +34,24 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 ## Latest Release
 
-**v1.1.0** · 15 December 2026
+**v1.2.0** · 16 December 2026
 
-- **Call Map & symbol colors**: separated **Native / Lib** (`Violet`) and **API / Import** (`Pink`) from **User Fn** (`Blue`) consistently across Call Map, minimap, legend, and Code Viewer; fixed `size=0` and annotated small-helper (`<= 36 B`) attribution; stopped multi-function facts/findings from smearing summaries across unrelated function cards; and deduplicated overlapping parent-packed vs. child-unpacked functions in **All Stages** while preserving outer packer stubs and finding badges.
-- **Byte viewer & monospace typography**: fixed root CSS custom-property scoping (`--font-mono` / `.font-fira-ida`) so hexdumps and code coordinates render in crisp monospace Fira Code without column jitter, disabled ligatures in Byte viewer, and preserved fixed hex-column padding on short trailing rows.
-- **Windows silent subprocesses & live task status**: hid child console windows (`CREATE_NO_WINDOW`) across static analyzers, Python/WSL solvers, archive extraction, and report exporters on Windows; kept task status `running` while external-brain workflows or background solver jobs execute; and added `paused: true` support on task creation.
-- **Archive extraction, unpacked child lineage & import diagnostics**: exposed `POST /api/tasks/{id}/re/artifacts/{aid}/extract` + MCP tool `reartex_extract_archive` (30 MCP tools), added `parent_artifact_id`/`provenance` support on `POST /api/re/artifacts/upload`, added completeness `warnings[]` on `POST /api/tasks/{id}/re/artifacts/{aid}/import` (missing `xrefs`, `size=0`, or missing `disasm`/`pseudocode`), and updated RE API docs/skills for unpacked child workflows.
+- **Report data safety & export integrity**: preserved live Report drafts across saves, Preview switches, and task switches (`re-report-draft-store`) with base-version conflict detection; added non-destructive `Draft from Dossier` previews; pinned report text, approved PoC image hashes, and Flow hashes on save/export (`409` conflict guard); gated PoC images behind explicit report-approval (`422` unapproved-asset guard, default internal-only) so unapproved images never leak into `.docx`/`.zip` deliverables; and separated current document language (`Doc: VI/EN`) from `Draft language`.
+- **Report accuracy & IOC verification lifecycle**: stopped auto-draft summaries from falling back to the raw investigation `Goal` or generating keyword/category-guessed recommendations; preserved opening and terminal observations per source in Executive Summary while omitting empty boilerplate sections; added explicit `Verified` lifecycle and history for IOCs (default unverified on manual entry, re-verification required on substantive edits); and improved source-status/truncation warnings.
+- **Desktop UX, Lightbox zoom & LLM pool clarity**: canceled pending startup route restoration on manual navigation/logout and preserved saved routes across transient network/timeout errors; fixed Report Lightbox zoom clipping on the left edge at `125%–250%` and parallelized PoC thumbnail loading; removed the redundant header `Search` trigger; and distinguished `Not tested` and `Status unavailable` from verified `Healthy` on `System → LLM` cards.
+- **RE reasoning, handoff & skill references**: preserved per-item milestone verification tiers, provenance, and scope in `/api/tasks/{id}/brain/handoff` and internal RE overviews with batched `yields` queries (`500`-ID chunks); refined RE evidence/solver/checkpoint guidance; split large crypto runnable examples into `skills/re-solvers-and-crypto/references/`; and fixed Windows skill path normalization (`skillRelPath`).
 
 ## Quick start
 
-**Want the Windows app?** Go to [Windows desktop](#windows-desktop). **Already running REartex?** [Create your first task](#first-task).
+| What you want to do | Start here |
+| --- | --- |
+| Explore the interface without installing anything | Browse the [screenshot gallery](#screenshots) below for the full RE workspace, topology, and report workbench views. |
+| Find the Windows app | [Windows desktop](#windows-desktop) builds a single `REartex.exe` containing both the desktop window and the embedded server (`REartex.exe --server`). |
+| Check a result in an existing workspace | Follow the [sample task](#first-task) below to inspect a synthetic PE binary without needing a database or model. |
 
 ### Try the sample without a server
 
-The following example inspects a [synthetic DLL](re/fixtures.go) with Go 1.26.11 or later. It runs in a terminal and needs no database or model. It does not build the desktop app.
+The following example inspects a [synthetic DLL](re/fixtures.go) with Go 1.26.11 or later. It runs in a terminal and needs no database or model. The expected result is a file and a printed address.
 
 ```sh
 git clone https://github.com/SonVH2511/REartex.git
@@ -252,12 +256,13 @@ Look for `REartex.exe` beside `build-desktop.ps1`. The script generates the icon
 
 #### Before opening the window
 
-1. **If the local web UI already works** at [127.0.0.1:8787](http://127.0.0.1:8787), `REartex.exe` reuses that running service without starting a second backend.
-2. **On a fresh machine**, check the [installation options](#installation) first. Building `REartex.exe` does not install PostgreSQL or create a database. For local startup, `REartex.exe` checks port `5433`, then looks for PostgreSQL binaries and an initialized `data\pgdata` cluster. An empty folder cannot substitute for a cluster. If the server is already running, startup skips this step.
+1. **If a local REartex service already responds** at [127.0.0.1:8787](http://127.0.0.1:8787), `REartex.exe` reuses it. Exiting the desktop window later shows **Exit desktop** and leaves that service and any open browser tabs running.
+2. **If no service is running yet**, `REartex.exe` launches itself as `REartex.exe --server` in an independent child process (logs go to `data\logs\desktop-backend.log`; keep that log private, as first-time setup prints the setup token there). Exiting later shows **Exit REartex** and warns that stopping the local service disconnects open web sessions and active jobs.
+3. **On a fresh machine**, check the [installation options](#installation) first. Building `REartex.exe` does not install PostgreSQL or create a database. For local startup it checks port `5433`, then looks for PostgreSQL binaries and an initialized `data\pgdata` cluster.
 
-Once the service is ready, double-click **REartex.exe**. The first visit uses the [setup page](http://127.0.0.1:8787/setup). When `REartex.exe` starts the embedded `--server` child process, its console output goes to `data\logs\desktop-backend.log`. Keep that log private, as it can contain the setup token.
+Once ready, double-click **REartex.exe**. The first visit uses the [setup page](http://127.0.0.1:8787/setup).
 
-**Window controls, tray & Preferences** · By default, closing the window (`X` / `Alt+F4`) hides it to the system tray (or minimizes to the taskbar if no tray is available) without interrupting web sessions or background tasks. Configure close behavior under **Settings → Preferences** (`Hide to tray` or `Ask before exiting`), or quit via the tray menu (**Open REartex**, **Open in browser**, **Settings**, **Exit REartex** / **Exit desktop**). Exiting shows an impact dialog listing active tasks, solver jobs, chats, and unsaved drafts before stopping the local service. Windows may place the tray icon under **Show hidden icons**.
+**Window controls, tray & Preferences** · By default, `X` and `Alt+F4` hide the window to the Windows system tray (falling back to minimizing to the taskbar if the tray icon is unavailable) without affecting open web sessions. Right-click the tray icon for **Open REartex**, **Open in browser**, **Settings** (`Preferences → Application`), and **Exit REartex** / **Exit desktop**. Configure close behavior (`Hide to tray` vs `Ask before exiting`) in **Preferences → Application** on desktop; Windows-only controls are not shown in web browsers.
 
 ## First task
 
@@ -279,7 +284,7 @@ Once the service is ready, double-click **REartex.exe**. The first visit uses th
 
 **Strings** finds the name `fixture_add` at offset `0x650` in `.rdata`. The export table points to RVA `0x1000`. In **Sections**, choose **Hex** on the `.text` row to open the code at offset `0x400`.
 
-The first three bytes encode `lea eax, [rcx + rdx]`. The last byte is `ret`. The caller receives the low 32 bits of the sum. You can walk through the step-by-step screenshots for `fixture.dll` in [docs/start.html](docs/start.html).
+The first three bytes encode `lea eax, [rcx + rdx]`. The last byte is `ret`. The caller receives the low 32 bits of the sum.
 
 </details>
 
@@ -409,18 +414,27 @@ The export lands in `web/out/`. The running embedded UI changes after the backen
 
 | Symptom | What to check |
 | --- | --- |
-| Double-clicking the file in `dist` opens a console or the window disappears | That file is the service. Check its terminal output for errors. Use [Windows desktop](#windows-desktop) for the window with the app icon. |
+| Double-clicking a headless backend binary opens a console or exits quickly | Headless builds (`cmd/artex` or `REartex.exe --server`) are the HTTP service — check terminal output or `data\logs\desktop-backend.log`. Use [Windows desktop](#windows-desktop) (`REartex.exe`) for the native desktop window with system tray. |
 | PowerShell says `go` is not recognized | Run `Get-Command go.exe` in Windows PowerShell. Install the Windows toolchain if missing and reopen PowerShell. |
 | Bash reports `invalid option name` near `pipefail` | Check `git ls-files --eol build.sh`. Bash expects LF. A fresh checkout with the repository attributes uses LF for shell scripts. |
-| The window reports a missing backend or database | Run `.\build-desktop.ps1 -Check`. Check the two filenames, the active service and the initialized database separately. |
-| The client shows an old UI | The launcher displays the service's frontend. Rebuilding only the window leaves the served UI unchanged. |
-| The window disappears after clicking Close | Check the Windows notification area, including hidden icons. Use the tray menu to reopen or exit. |
+| The window reports a missing database or startup failure | Run `.\build-desktop.ps1 -Check` and inspect the scrollable error details or `data\logs\desktop-backend.log`. Ensure PostgreSQL is reachable on port `5433` or `data\pgdata` is initialized. |
+| The client shows an old UI | Rebuild with `.\build-desktop.ps1 -BuildUI` after exiting REartex so the new static frontend is embedded inside `REartex.exe`. |
+| The window disappears after clicking Close | Check the Windows notification area, including hidden icons, or change close behavior under **Preferences → Application** (`Hide to tray` vs `Ask before exiting`). |
 | The setup page asks for a token | Check the console of the current backend process. After setup, use the login page. |
 | The database connection fails | Compare the configured host and port with the running database. Check whether an environment variable overrides the file. |
 | An analyzer is detected but returns no functions | Test the exact executable in **Tool Manager** and inspect the task's **Analysis log**. Verify format support and any required license. |
 | An import succeeds locally but fails in a job | Compare the selected runtime, WSL distribution, and module location with **Last successful check**. Retest after changing packages. |
 | The agent reports a result that is missing from the task | Read the activity list. An external client's local terminal output stays with that client until it is recorded. |
 | A UI change is missing | Compare the UI and backend revisions in **Tool Manager**. For embedded builds, check which static export was packaged. |
+
+### Check version labels
+
+[`VERSION`](VERSION) holds the default version. A revision ID identifies the source snapshot. Two snapshots can share a version number.
+
+- `node scripts/sync-version.mjs --check` checks the README, web package and lockfile, Windows resources and backend version label.
+- `node scripts/sync-version.mjs --check-public` also compares those labels with the local Git reference `origin/main`. It does not contact GitHub or check a running app.
+
+After editing `VERSION`, run `node scripts/sync-version.mjs` to update the labels. Review the release notes, date and draft status separately. An explicit version override still takes priority.
 
 ## Project references
 

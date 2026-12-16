@@ -545,7 +545,7 @@ func (t *ToolSet) reListSymbols() actool.CoreTool {
 
 func (t *ToolSet) reGetSymbol() actool.CoreTool {
 	return roTool("re_get_symbol",
-		"Retrieve full details of one symbol/function (including disassembly, Hex-Rays decompiler pseudocode reconstruction, signature, and VA/RVA/file_offset) by symbol_id OR by va (including any instruction VA inside the function!). If IDA's whole-binary .i64 cache exists and pseudocode has not been hydrated yet, Hex-Rays automatically decompiles the function in ~2s and caches it.",
+		"Retrieve full details of one symbol/function (including disassembly, Hex-Rays decompiler pseudocode reconstruction, signature, and VA/RVA/file_offset) by symbol_id OR by va (including any instruction VA inside the function!). If IDA's whole-binary .i64 cache exists and pseudocode has not been hydrated yet, Hex-Rays automatically decompiles the function and caches it.",
 		obj(map[string]any{
 			"artifact_id": idp("task-authorized artifact_id"),
 			"symbol_id":   idp("symbol_id from re_list_symbols (optional if va is provided)"),
@@ -583,7 +583,7 @@ func (t *ToolSet) reGetSymbol() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 
-			// Lazy Hex-Rays hydration from task-private (or baseline) whole-binary .i64 cache (~2s, like pressing F5 in IDA!)
+			// Lazy Hex-Rays hydration from task-private (or baseline) whole-binary .i64 cache
 			if sym.VA != nil && t.reBlobs != nil {
 				if art, am, aErr := t.reDB.GetTaskArtifact(t.taskID, artID); aErr == nil {
 					if blobPath, bErr := t.reBlobs.BlobPath(art.SHA256); bErr == nil {
@@ -904,11 +904,11 @@ func (t *ToolSet) reImportAnalysis() actool.CoreTool {
 
 func (t *ToolSet) reRunStaticProvider() actool.CoreTool {
 	return rwTool("re_run_static_provider",
-		"Run an installed read-only static analysis engine against an authorized artifact. Choose by artifact format, installed providers (check re_diagnose_providers), existing indexed symbols/decompilation (check re_inspect_artifact first so you do not needlessly re-index), and the question: (1) Triage/Unpack: 'die' + 'upx'; (2) Quick Localized Disassembly (~50ms, use FIRST when you don't need full decompilation yet): 'llvm-objdump' (Intel syntax, pass start_address..stop_address or target_addresses='0x...'); (3) Whole-Binary Native Decompilation: 'ida' (caches .i64, Hex-Rays, lazy re_get_symbol) or 'ghidra' (valid both for standard PE/ELF/Mach-O binaries when IDA is unavailable or Ghidra is already indexed, and for game ROMs / exotic MCU/DSP architectures); (4) Managed/Mobile: 'jadx' for APK/DEX, 'dnspy' for .NET, 'rizin' as lightweight fallback. Never run disassemblers/decompilers directly on compressed archive containers (.rar/.zip/.7z/.tar/.gz) — extract first or inspect extracted child artifacts / existing imported symbols.",
+		"Run an installed read-only static analysis engine against an authorized artifact. Choose by artifact format, installed providers (check re_diagnose_providers), existing indexed symbols/decompilation (check re_inspect_artifact first so you do not needlessly re-index), and the question: (1) Triage/Unpack: 'die' + 'upx'; (2) Quick Localized Disassembly (when you don't need full decompilation yet): 'llvm-objdump' (Intel syntax, pass start_address..stop_address or target_addresses='0x...'); (3) Whole-Binary Native Decompilation: 'ida' (caches .i64, Hex-Rays, lazy re_get_symbol) or 'ghidra' (valid both for standard PE/ELF/Mach-O binaries when IDA is unavailable or Ghidra is already indexed, and for game ROMs / exotic MCU/DSP architectures); (4) Managed/Mobile: 'jadx' for APK/DEX, 'dnspy' for .NET, 'rizin' as lightweight fallback. Never run disassemblers/decompilers directly on compressed archive containers (.rar/.zip/.7z/.tar/.gz) — extract first or inspect extracted child artifacts / existing imported symbols.",
 		obj(map[string]any{
 			"artifact_id":      idp("task-authorized artifact_id from re_list_artifacts"),
-			"provider":         str("static analyzer ID: llvm-objdump (FAST 50ms Intel-syntax slice) | ida (whole-binary .i64 + Hex-Rays) | ghidra (whole-binary PE/ELF/Mach-O when IDA is unavailable/already indexed, plus ROMs/exotic ISAs) | die | upx | jadx | dnspy | rizin"),
-			"target_addresses": str("optional comma-separated hex VAs/RVAs (e.g. '0x6af65c,0x5cba30') — slices exact VAs in ~50ms for 'llvm-objdump', or prioritizes/hydrates specific functions in 'ida'"),
+			"provider":         str("static analyzer ID: llvm-objdump (Intel-syntax slice) | ida (whole-binary .i64 + Hex-Rays) | ghidra (whole-binary PE/ELF/Mach-O when IDA is unavailable/already indexed, plus ROMs/exotic ISAs) | die | upx | jadx | dnspy | rizin"),
+			"target_addresses": str("optional comma-separated hex VAs/RVAs (e.g. '0x6af65c,0x5cba30') — requests specific VAs for 'llvm-objdump', or prioritizes/hydrates specific functions in 'ida'"),
 			"start_address":    str("optional hex start VA for 'llvm-objdump' (defaults stop_address to start + 0x400 if omitted)"),
 			"stop_address":     str("optional hex stop VA for 'llvm-objdump'"),
 			"type_filter":      str("optional .NET type name filter (for dnspy)"),
@@ -1015,7 +1015,7 @@ func (t *ToolSet) reExtractArchive() actool.CoreTool {
 		"Unpack a .7z/.zip/.rar/.tar/.gz archive (including password-protected CTF/malware archives like password='infected') OR ingest a local file/directory path mentioned in the task description directly into this task's read-only RE artifact store without executing anything.",
 		obj(map[string]any{
 			"artifact_id": idp("optional uploaded archive artifact_id from re_list_artifacts"),
-			"path":        str("optional local host file or archive path stated in the task description"),
+			"path":        str("optional local host file or archive path stated in the task description (e.g. D:\\test\\challenge.7z)"),
 			"password":    str("optional archive password (e.g. infected, flare, malware)"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1061,14 +1061,14 @@ func (t *ToolSet) reExtractArchive() actool.CoreTool {
 
 func (t *ToolSet) rePythonSolve() actool.CoreTool {
 	return rwTool("re_python_solve",
-		"Execute an analytical Python 3 script against authorized task artifact blobs with automatic background promotion (check probed backend packages & alternate runtimes in task context or GET /api/tasks/{id}/re/solver-env: native python includes python-flint/galois/gmpy2/sympy/z3/scipy/unicorn/capstone when installed; pass runtime='sage' for sage --python with SageMath+fpylll BKZ/Coppersmith/Groebner or runtime='wsl_python' for WSL fpylll when available). Fast scripts finishing within wait_seconds (default 30s) return stdout/stderr/extracted_artifacts directly; longer scripts are NOT killed — they automatically promote to a live background solver job (returning promoted=true + job_id, running up to timeout_seconds default 600s / max 3600s) with persistent ARTEX_CHECKPOINT_DIR / ARTEX_CHECKPOINT_FILE. Poll promoted jobs via re_python_solve_status or stop cleanly via re_python_solve_cancel. Target binaries are never executed as host OS processes and payloads are never auto-loaded into memory. Env vars provided: ARTEX_ARTIFACT_PATH, ARTEX_ARTIFACTS_JSON, ARTEX_EXTRACT_DIR, ARTEX_CHECKPOINT_DIR, ARTEX_CHECKPOINT_FILE, ARTEX_SOLVER_RUNTIME, ARTEX_SOLVER_JOB_ID, and ARTEX_NETWORK_POLICY.",
+		"Execute an analytical Python 3 script against authorized task artifact blobs with automatic background promotion (check probed backend packages & alternate runtimes in task context or GET /api/tasks/{id}/re/solver-env: native python includes python-flint/galois/gmpy2/sympy/z3/scipy/unicorn/capstone when installed; pass runtime='sage' for sage --python with SageMath+fpylll BKZ/Coppersmith/Groebner or runtime='wsl_python' for WSL fpylll when available). With auto_promote enabled, a job still running after wait_seconds (default 30s) returns promoted=true and job_id. The execution timeout still applies. The script must save and restore its own state using ARTEX_CHECKPOINT_FILE. Poll promoted jobs via re_python_solve_status or stop cleanly via re_python_solve_cancel. Target binaries are never executed as host OS processes and payloads are never auto-loaded into memory. Env vars provided: ARTEX_ARTIFACT_PATH, ARTEX_ARTIFACTS_JSON, ARTEX_EXTRACT_DIR, ARTEX_CHECKPOINT_DIR, ARTEX_CHECKPOINT_FILE, ARTEX_SOLVER_RUNTIME, ARTEX_SOLVER_JOB_ID, and ARTEX_NETWORK_POLICY.",
 		obj(map[string]any{
 			"script":          str("complete Python 3 solver / bounded Unicorn emulator / custom VM lifter / header-repair / decryptor script (when runtime='sage', runs under sage --python with standard Python 3 syntax)"),
 			"runtime":         str("optional solver runtime: 'python' (default) | 'sage' (SageMath + fpylll via sage --python) | 'wsl_python' (WSL Python with fpylll); check solver-env first"),
 			"artifact_id":     idp("optional primary task-authorized artifact_id (sets ARTEX_ARTIFACT_PATH)"),
 			"wait_seconds":    intp("optional sync wait window in seconds before auto-promoting to a background job (default 30, max 180)"),
 			"timeout_seconds": intp("optional total execution timeout in seconds (default 600, max 3600)"),
-			"auto_promote":    boolp("default true: seamlessly promote scripts exceeding wait_seconds into a background job instead of killing them"),
+			"auto_promote":    boolp("default true. Continue in background after the wait window, subject to the execution timeout"),
 			"checkpoint_key":  str("optional persistent checkpoint namespace (exposes ARTEX_CHECKPOINT_DIR and ARTEX_CHECKPOINT_FILE across calls)"),
 		}, "script"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1471,7 +1471,7 @@ func (t *ToolSet) reDiagnoseProviders() actool.CoreTool {
 
 func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 	return rwTool("re_idb_apply_ops",
-		"Apply a batch of real IDA Pro (.i64) edits directly to the cached database and undoable ledger: rename_symbol, rename_lvar, retype_symbol, retype_lvar, set_comment, patch_bytes, undefine, make_code, make_func. Batch multiple renames/types/comments in a single call (~2s total) so the human analyst can export the updated .i64 or patched binary for live debugging in IDA Pro GUI.",
+		"Apply a batch of real IDA Pro (.i64) edits directly to the cached database and undoable ledger: rename_symbol, rename_lvar, retype_symbol, retype_lvar, set_comment, patch_bytes, undefine, make_code, make_func. Batch multiple renames/types/comments in a single call so the human analyst can export the updated .i64 or patched binary for live debugging in IDA Pro GUI.",
 		obj(map[string]any{
 			"artifact_id": idp("task-authorized artifact_id"),
 			"ops": map[string]any{

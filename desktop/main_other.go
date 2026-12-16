@@ -9,7 +9,7 @@ import (
 	"github.com/Autumn-27/artex/server"
 )
 
-var version = "1.0.0"
+var version = "1.2.0"
 
 func main() {
 	server.RunExecShimIfRequested(os.Args)

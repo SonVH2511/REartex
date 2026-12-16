@@ -1,6 +1,6 @@
 ---
 name: re-packers-and-obfuscation
-description: "Tactical playbook for packed, protected, and obfuscated binaries: DIE/entropy triage, UPX & tampered-UPX repair, Unicorn stub unpacking to child artifacts, IAT & API-hash resolution, OLLVM/Hikari/Polaris/CFF/MBA handling, and Windows/Linux anti-analysis."
+description: "Tactical playbook for packed, protected, and obfuscated binaries: DIE/entropy triage, UPX & tampered-UPX repair, complete static/Unicorn unpacking with IAT rebuild and packer API-wrapper de-redirection, API-hash resolution, OLLVM/Hikari/Polaris/CFF/MBA handling, and Windows/Linux anti-analysis."
 ---
 
 # Packers, Unpacking, Deobfuscation & Anti-Analysis Playbook
@@ -101,9 +101,27 @@ dumped = bytes(mu.mem_read(sec0_lo, sec0_hi - sec0_lo))
 open(os.path.join(out_dir, "unpacked_sec0.bin"), "wb").write(dumped)
 ```
 
-> **Reconstruct & Register the Unpacked Executable (Do Not Stop at Raw Section Dumps):**
-> Whenever static unpacking recovers the original PE/ELF/DEX sections (and optionally OEP/IAT), **rebuild a loadable unpacked image** (e.g., rewrite the PE headers with each unpacked section's `PointerToRawData = VirtualAddress`, `SizeOfRawData = len(sec)`, updated `AddressOfEntryPoint`, and stripped/preserved extra sections) and register it as a child artifact of the packed binary — either by writing the rebuilt `.exe`/`.dll`/`.elf` into `ARTEX_EXTRACT_DIR` inside `/re/solve` or uploading via `POST /api/re/artifacts/upload?task_id=<id>&role=extracted&parent_artifact_id=<packed_aid>&provenance=static_unpack`.
-> Then run an integrated static analyzer (`ida` / `ghidra` / `rizin` / `llvm-objdump`) — or import symbols **with caller->callee `xrefs[]`, `size`, and `disasm`** — on that unpacked child artifact. Stopping at loose `.bin` files on local disk leaves REartex's Byte viewer unmapped, `Functions & annotations` empty, and `Call Map` disconnected.
+### Step 2C.1: Complete Unpacked Image Reconstruction (IAT Rebuild + De-Wrapping Redirected Calls)
+
+**Do NOT stop at decrypted `.text` sections + OEP ("barely readable bytes") or loose `.bin` dumps.** A half-unpacked binary with wiped `.idata`, zeroed `DataDirectory[IMPORT]/[IAT]`, and raw `call qword ptr [0x140063BD8]` calls breaks handoff continuity (forcing the next analyst or session to redo unpacking from scratch), hides `API / Import` nodes in Call Map, and produces messy, unusable code PoCs (`((__int64(*)())qword_...)()` instead of `VirtualAlloc(...)` / `CreateProcessW(...)`) in malware reports.
+
+Treat static unpacking of a packed PE/ELF as complete **only after** finishing all four steps below (whenever statically recoverable — **zero guessing / zero fabrication**):
+
+1. **Recover Full `IAT_slot -> DLL!FuncName` Mapping Statically**:
+   - Continue Unicorn emulation (`re_python_solve`) through the packer's import-resolution pass up to OEP, hooking `LoadLibraryA/W`, `LoadLibraryExA/W`, `GetModuleHandleA/W`, `GetProcAddress`, `LdrGetProcedureAddress`, and PEB/Export-Directory walks (serving lightweight synthetic/real export stubs in Unicorn memory) to log every resolved `(iat_slot_va, dll_name, api_name_or_ordinal)`.
+   - Alternatively, decrypt/parse the packer's embedded import descriptor or API-hash table directly in pure Python (§3).
+2. **De-Wrap & Patch Packer API Wrappers / Redirected Indirect Calls (Patch Freely — Never Fabricate!)**:
+   - Commercial protectors (Themida/WinLicense, VMProtect, Enigma, ASProtect) routinely **redirect API calls**: instead of storing real API pointers directly in the IAT (or calling IAT directly), they fill IAT slots with pointers into **packer-owned wrapper stubs / obfuscated trampolines**, or rewrite `.text` `call [iat]` / `jmp [iat]` sites into `call/jmp packer_wrapper` or indirect calls/jumps through wrapper tables.
+   - **Clean-image patching is explicitly encouraged**: trace each wrapper stub statically or via bounded Unicorn emulation to confirm its exact underlying `(DLL, API)` target, restore the real IAT slot, and **patch redirected `call`/`jmp` sites or wrapper thunks cleanly back to the true IAT slots** (e.g., restoring `FF 15 <rel32>` / `FF 25 <rel32>` to the rebuilt IAT entry) so IDA/Hex-Rays decompiles direct API names cleanly.
+   - **Strict Zero-Fabrication & Audit Rule**: ONLY patch call sites and IAT entries whose target API is **verified by tracing the resolver/wrapper**. Never guess API names to make code look pretty. Record a concise patch summary (`original -> patched`, count, VA range, `activity_id`) in a Fact/Annotation so every byte change stays 100% auditable; explicitly list any genuinely unresolved or virtualized stubs.
+3. **Rebuild Clean PE Headers & Import Tables**:
+   - Rewrite valid `IMAGE_IMPORT_DESCRIPTOR[]`, `OriginalFirstThunk` (ILT), `FirstThunk` (IAT), `IMAGE_IMPORT_BY_NAME[]`, and DLL name strings — reusing wiped original `.idata` slack space when it fits cleanly or appending a dedicated aligned `.idata2` section.
+   - Set `AddressOfEntryPoint = OEP_RVA`, populate `DataDirectory[IMPORT]` and `DataDirectory[IAT]` (preserving valid `EXCEPTION`/`.pdata`, `RESOURCE`, `TLS`), fix section `PointerToRawData`/`SizeOfRawData`/`VirtualSize` and `SizeOfImage`.
+4. **Verify, Register & Index the Rebuilt Child Artifact**:
+   - Verify with `pefile` before uploading: `Imports > 0`, valid OEP, clean section mapping.
+   - Register the rebuilt `.exe`/`.dll`/`.elf` as a child artifact of the packed binary — either by writing it into `ARTEX_EXTRACT_DIR` inside `/re/solve` or uploading via `POST /api/re/artifacts/upload?task_id=<id>&role=extracted&parent_artifact_id=<packed_aid>&provenance=static_unpack`.
+   - Run an integrated static analyzer (`ida` / `ghidra` / `rizin` / `llvm-objdump`) — or import symbols **with caller->callee `xrefs[]`, `size`, and `disasm`** — on that unpacked child artifact, and confirm IDA resolves real `API / Import` (`__imp_*`) symbols and clean pseudocode **before** capturing any malware report PoCs.
+   - *Honest partial-unpack boundary*: If a binary's import table or specific VM-wrapped APIs truly cannot be resolved statically (e.g., missing external runtime key), explicitly mark the artifact/fact as `partial_unpack` naming the unresolved IAT VA range rather than claiming a complete unpack.
 
 ### Step 2D: Remote Stagers & Droppers — Safe Passive Stage-N Re-Implementation (NEVER Execute the Dropper!)
 When static analysis of a dropper/stager (`.apk`, `.exe`, `.dll`, `.js`, `.ps1`, `.vbs`, `.hta`, Office macro, or shellcode) reveals that **Stage-N is fetched from a remote staging server** (HTTP/HTTPS, WebSocket, raw TCP, DNS, Telegram, cloud storage) and then decrypted, unzipped, or reflectively loaded into memory:

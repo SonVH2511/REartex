@@ -152,6 +152,7 @@ type handoffFact struct {
 	Provenance           string `json:"provenance,omitempty"`
 	ExecutionOrigin      string `json:"execution_origin,omitempty"`
 	ProvenanceActivityID int64  `json:"provenance_activity_id,omitempty"`
+	FromIntent           int64  `json:"from_intent,omitempty"`
 	Summary              string `json:"summary"`
 	Detail               string `json:"detail,omitempty"`
 	Evidence             string `json:"evidence,omitempty"`
@@ -270,6 +271,7 @@ type handoffPayload struct {
 	DoneIntents     []handoffIntent        `json:"done_intents"`
 	InactiveIntents []handoffIntent        `json:"inactive_intents"`
 	MathModels      []handoffFact          `json:"math_models"`
+	Milestones      []handoffFact          `json:"milestones"`
 	DeadEnds        []handoffFact          `json:"dead_ends"`
 	Facts           []handoffFact          `json:"facts"`
 	Findings        []handoffFinding       `json:"findings"`
@@ -292,6 +294,7 @@ type handoffNodeBuckets struct {
 	DoneIntents     []handoffIntent
 	InactiveIntents []handoffIntent
 	MathModels      []handoffFact
+	Milestones      []handoffFact
 	DeadEnds        []handoffFact
 	Facts           []handoffFact
 	Findings        []handoffFinding
@@ -318,6 +321,7 @@ type handoffBucketInput struct {
 	FindingsLimit       int
 	ActByID             map[int64]db.Activity
 	FindingIDByNodeID   map[int64]int64
+	FactFrom            map[int64]int64
 }
 
 func oldestPagedID(nodes []*db.Node, excludeID int64) int64 {
@@ -450,6 +454,7 @@ func buildHandoffNodeBuckets(in handoffBucketInput) handoffNodeBuckets {
 			Provenance:           fc.Provenance,
 			ExecutionOrigin:      origin,
 			ProvenanceActivityID: fc.ProvenanceActivityID,
+			FromIntent:           in.FactFrom[n.ID],
 			Summary:              summ,
 			Detail:               strField(p, "detail"),
 			Evidence:             truncateText(fc.Evidence, 600),
@@ -462,6 +467,8 @@ func buildHandoffNodeBuckets(in handoffBucketInput) handoffNodeBuckets {
 		switch ft {
 		case "math_model":
 			out.MathModels = append(out.MathModels, hf)
+		case "milestone":
+			out.Milestones = append(out.Milestones, hf)
 		case "dead_end":
 			out.DeadEnds = append(out.DeadEnds, hf)
 		}
@@ -630,7 +637,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 	}
 	pinnedOpenGoals, _ := t.Store.ListByKindAndStates(db.KindGoal, []string{"open"}, 200)
 	pinnedActiveIntents, _ := t.Store.ListByKindAndStates(db.KindIntent, []string{"open", "running"}, 200)
-	pinnedTypedFacts, _ := t.Store.ListFactsByTypes([]string{"math_model", "dead_end"}, 100)
+	pinnedTypedFacts, _ := t.Store.ListFactsByTypes([]string{"math_model", "milestone", "dead_end"}, 150)
 
 	goalNodes, hasMoreGoals, _ := t.Store.ListByKindPage(db.KindGoal, beforeGoalID, goalsLimit)
 	intentNodes, hasMoreIntents, _ := t.Store.ListByKindPage(db.KindIntent, beforeIntentID, intentsLimit)
@@ -686,6 +693,21 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 
 	}
 
+	factFrom := map[int64]int64{}
+	factIDs := make([]int64, 0, len(factNodes)+len(pinnedTypedFacts))
+	seenFact := map[int64]bool{}
+	for _, nodes := range [][]*db.Node{factNodes, pinnedTypedFacts} {
+		for _, node := range nodes {
+			if node != nil && !seenFact[node.ID] {
+				seenFact[node.ID] = true
+				factIDs = append(factIDs, node.ID)
+			}
+		}
+	}
+	if sources, err := t.Store.YieldSourcesForFacts(factIDs); err == nil {
+		factFrom = sources
+	}
+
 	buckets := buildHandoffNodeBuckets(handoffBucketInput{
 		OriginID:            originID,
 		OriginNode:          originNode,
@@ -706,6 +728,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		FindingsLimit:       findingsLimit,
 		ActByID:             actByID,
 		FindingIDByNodeID:   findingIDByNodeID,
+		FactFrom:            factFrom,
 	})
 	if coverageOnly {
 		writeJSON(w, http.StatusOK, coverageHandoff(taskID, originID, s.resolvedTaskStatus(t), arts, buckets))
@@ -719,6 +742,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 	inactiveIntents := buckets.InactiveIntents
 	facts := buckets.Facts
 	mathModels := buckets.MathModels
+	milestones := buckets.Milestones
 	deadEnds := buckets.DeadEnds
 	findings := buckets.Findings
 
@@ -843,10 +867,10 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		ResumeRules: []string{
 			"Do NOT re-read raw files already captured by backend_executed facts unless testing a concrete contradiction or boundary vector.",
 			"Load matching RE skills via GET /api/skills/<name>/files/SKILL.md (especially re-methodology and re-solvers-and-crypto before big-int/crypto solving).",
-			"Before expensive crypto sweeps, record a fact_type='math_model' with raw-byte domain, observe/update order, >=2 independent static test vectors (0x00/0xFF, P-1/P), and an explicit equation linking unknown input to target.",
-			"Record every negative result with fact_type='dead_end' and exact numeric bounds/variants in scope JSON and summary; stream updates every ~10-15 turns.",
-			"Distinguish execution_origin: run critical verification through POST /api/tasks/{id}/re/solve to earn backend_executed provenance instead of external_reported.",
-			"When statically unpacking or decrypting an executable, reconstruct a loadable unpacked binary when feasible and register it as a child artifact (via ARTEX_EXTRACT_DIR or POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}) so Byte viewer, static analyzers, Functions & annotations, and Call Map operate on the unpacked image.",
+			"For a math_model, record the input domain, observation order, equation and source of each expected value. Count tested inputs and independent sources separately. State which assumptions remain unverified.",
+			"A verified refutation is a milestone for its own intent. Reserve dead_end for a bounded negative result and preserve tested bounds in scope and summary. If no available observation distinguishes the remaining predictions, leave the question open and record the missing evidence once.",
+			"execution_origin identifies where a computation ran. Check the data and assumptions separately before relying on the result.",
+			"When statically unpacking or decrypting an executable, do not stop at a broken-IAT dump: reconstruct a complete, handoff-ready unpacked binary per re-packers-and-obfuscation §2C.1 (restore OEP, rebuild Import Directory/IAT, and patch verified packer-redirected indirect API wrappers back to real IAT slots with zero fabrication and an auditable patch record; mark genuinely unrecoverable imports explicitly as partial_unpack), register it as a child artifact (ARTEX_EXTRACT_DIR or POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack), and index it with a static analyzer before shooting PoCs.",
 			"When importing symbols via POST /api/tasks/{id}/re/artifacts/{aid}/import, include caller->callee xrefs[], function size, and disasm/pseudocode when available (or run an integrated analyzer on the unpacked child artifact), and resolve any returned warnings.",
 			"Publish Execution Flow via reartex_cli.py set-flow --strict (or PUT /api/tasks/{id}/re/flow?strict=1) using canonical FlowStage fields (id, step, phase, title, kind=entry|stage|decision|hook|transform|data|real|decoy|sink, action, technique, details[], va, symbol_name, evidence_refs) and FlowEdge kinds (flow|branch_real|decoy|hook|data_mutate|unpack|ipc) plus summary_bar; check any response warnings.",
 		},
@@ -855,6 +879,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		DoneIntents:     doneIntents,
 		InactiveIntents: inactiveIntents,
 		MathModels:      mathModels,
+		Milestones:      milestones,
 		DeadEnds:        deadEnds,
 		Facts:           facts,
 		Findings:        findings,
@@ -875,6 +900,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 			"inactive_intents": len(inactiveIntents),
 			"facts":            len(facts),
 			"math_models":      len(mathModels),
+			"milestones":       len(milestones),
 			"dead_ends":        len(deadEnds),
 			"findings":         len(findings),
 			"artifacts":        len(hArts),
@@ -923,9 +949,9 @@ func renderHandoffMarkdown(h handoffPayload) string {
 			}
 		}
 		if len(pages) > 0 {
-			fmt.Fprintf(&b, "- **History Window**: active goals/intents, origin fact, and latest math_models/dead_ends are pinned; older history truncated (%s)\n", strings.Join(pages, ", "))
+			fmt.Fprintf(&b, "- **History Window**: active goals/intents, origin fact, and latest math_models/milestones/dead_ends are pinned; older history truncated (%s)\n", strings.Join(pages, ", "))
 		} else {
-			fmt.Fprintf(&b, "- **History Window**: active goals/intents, origin fact, and latest math_models/dead_ends are pinned; older history truncated\n")
+			fmt.Fprintf(&b, "- **History Window**: active goals/intents, origin fact, and latest math_models/milestones/dead_ends are pinned; older history truncated\n")
 		}
 	}
 	b.WriteString("\n")
@@ -967,9 +993,20 @@ func renderHandoffMarkdown(h handoffPayload) string {
 	if len(h.MathModels) > 0 {
 		b.WriteString("\n## Math Models (Structured)\n")
 		for _, m := range h.MathModels {
-			fmt.Fprintf(&b, "- Fact #%d [%s/%s]: %s\n", m.ID, m.Tier, m.ExecutionOrigin, m.Summary)
+			fmt.Fprintf(&b, "- Fact #%d (%s): %s\n", m.ID, formatHandoffFactMeta(m), m.Summary)
 			if m.ModelRef != "" {
 				fmt.Fprintf(&b, "  - model_ref: `%s`\n", m.ModelRef)
+			}
+			if m.Evidence != "" {
+				fmt.Fprintf(&b, "  - evidence: %s\n", truncateText(m.Evidence, 300))
+			}
+			if m.ProvenanceNote != "" {
+				fmt.Fprintf(&b, "  - provenance_note: %s\n", truncateText(m.ProvenanceNote, 240))
+			}
+			if m.Scope != nil {
+				if raw, err := json.Marshal(m.Scope); err == nil {
+					fmt.Fprintf(&b, "  - scope: `%s`\n", truncateText(string(raw), 400))
+				}
 			}
 			if m.Structured != nil {
 				if raw, err := json.Marshal(m.Structured); err == nil {
@@ -979,10 +1016,39 @@ func renderHandoffMarkdown(h handoffPayload) string {
 		}
 	}
 
+	if len(h.Milestones) > 0 {
+		b.WriteString("\n## Milestones & Refutations\n")
+		for _, ms := range h.Milestones {
+			fmt.Fprintf(&b, "- Fact #%d (%s): %s\n", ms.ID, formatHandoffFactMeta(ms), ms.Summary)
+			if ms.Evidence != "" {
+				fmt.Fprintf(&b, "  - evidence: %s\n", truncateText(ms.Evidence, 300))
+			}
+			if ms.ProvenanceNote != "" {
+				fmt.Fprintf(&b, "  - provenance_note: %s\n", truncateText(ms.ProvenanceNote, 240))
+			}
+			if ms.Scope != nil {
+				if raw, err := json.Marshal(ms.Scope); err == nil {
+					fmt.Fprintf(&b, "  - scope: `%s`\n", truncateText(string(raw), 400))
+				}
+			}
+			if ms.Structured != nil {
+				if raw, err := json.Marshal(ms.Structured); err == nil {
+					fmt.Fprintf(&b, "  - structured: `%s`\n", truncateText(string(raw), 400))
+				}
+			}
+		}
+	}
+
 	if len(h.DeadEnds) > 0 {
 		b.WriteString("\n## Scoped Dead-Ends (Do Not Repeat Within Tested Bounds)\n")
 		for _, d := range h.DeadEnds {
-			fmt.Fprintf(&b, "- Fact #%d [%s]: %s\n", d.ID, d.ExecutionOrigin, d.Summary)
+			fmt.Fprintf(&b, "- Fact #%d (%s): %s\n", d.ID, formatHandoffFactMeta(d), d.Summary)
+			if d.Evidence != "" {
+				fmt.Fprintf(&b, "  - evidence: %s\n", truncateText(d.Evidence, 300))
+			}
+			if d.ProvenanceNote != "" {
+				fmt.Fprintf(&b, "  - provenance_note: %s\n", truncateText(d.ProvenanceNote, 240))
+			}
 			if d.Scope != nil {
 				if raw, err := json.Marshal(d.Scope); err == nil {
 					fmt.Fprintf(&b, "  - scope: `%s`\n", truncateText(string(raw), 400))
@@ -1066,4 +1132,34 @@ func renderHandoffMarkdown(h handoffPayload) string {
 		}
 	}
 	return b.String()
+}
+
+func formatHandoffFactMeta(f handoffFact) string {
+	parts := make([]string, 0, 7)
+	tier := f.Tier
+	if tier == "" {
+		tier = "unverified"
+	}
+	parts = append(parts, "tier="+tier)
+	if f.Confidence != "" {
+		parts = append(parts, "confidence="+f.Confidence)
+	}
+	if f.Source != "" {
+		parts = append(parts, "source="+f.Source)
+	}
+	if f.Provenance != "" {
+		parts = append(parts, "provenance="+f.Provenance)
+	}
+	origin := f.ExecutionOrigin
+	if origin == "" {
+		origin = "unspecified"
+	}
+	parts = append(parts, "origin="+origin)
+	if f.FromIntent > 0 {
+		parts = append(parts, fmt.Sprintf("intent=#%d", f.FromIntent))
+	}
+	if f.ProvenanceActivityID > 0 {
+		parts = append(parts, fmt.Sprintf("activity=#%d", f.ProvenanceActivityID))
+	}
+	return strings.Join(parts, ", ")
 }

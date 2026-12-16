@@ -62,7 +62,7 @@ var (
 
 // SanitizeJADXLocalPaths strips leaked absolute host filesystem paths from JADX
 // `/* JADX INFO: loaded from: ... */` comments (e.g. local blob cache paths like
-// `X:\fixture\data\artifacts\blobs\06\...bin` or `/tmp/...`), keeping clean relative
+// `C:\work\data\artifacts\blobs\06\...bin` or `/tmp/...`), keeping clean relative
 // archive member names such as `classes.dex` intact.
 func SanitizeJADXLocalPaths(src string) string {
 	if !strings.Contains(src, "JADX INFO: loaded from:") {

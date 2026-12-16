@@ -128,7 +128,7 @@ func runDIE(ctx context.Context, blobPath string) (*ImportedAnalysisBundle, erro
 
 func runRizin(ctx context.Context, blobPath string, am *AddressMap) (*ImportedAnalysisBundle, error) {
 	if sz, err := BlobLogicalSize(blobPath); err == nil && sz > MaxWholeBinaryDecompileBytes {
-		return nil, fmt.Errorf("artifact is %.1f MiB (> 5 MiB whole-binary limit); skip blind rizin 'aa' and instead slice exact VAs in ~50ms via re_run_static_provider(provider='llvm-objdump', target_addresses='0x...') / re_python_solve(capstone), or decompile complex functions via provider='ida' with target_addresses='0x...'", float64(sz)/(1<<20))
+		return nil, fmt.Errorf("artifact is %.1f MiB (> 5 MiB whole-binary limit); skip blind rizin 'aa' and instead request specific VAs via re_run_static_provider(provider='llvm-objdump', target_addresses='0x...') / re_python_solve(capstone), or decompile complex functions via provider='ida' with target_addresses='0x...'", float64(sz)/(1<<20))
 	}
 	bin, ok := FindProviderBinary("rizin")
 	if !ok {
@@ -173,7 +173,7 @@ func runLLVMObjdump(ctx context.Context, blobPath string, am *AddressMap, opts S
 
 	if startAddr == "" && targetCSV == "" {
 		if sz, err := BlobLogicalSize(blobPath); err == nil && sz > (1<<20) {
-			return nil, fmt.Errorf("artifact is %.1f MiB (> 1 MiB); pass start_address + stop_address (or target_addresses='0x401000,0x402000') to llvm-objdump so it disassembles exact code slices in ~50ms instead of dumping library headers", float64(sz)/(1<<20))
+			return nil, fmt.Errorf("artifact is %.1f MiB (> 1 MiB); pass start_address + stop_address (or target_addresses='0x401000,0x402000') to llvm-objdump so it disassembles the requested ranges instead of dumping library headers", float64(sz)/(1<<20))
 		}
 	}
 	toolPath, cleanup, err := PrepareReadableBlobForTool(blobPath, ".bin")
@@ -892,7 +892,7 @@ func HasCachedIDADatabaseForTask(blobPath string, taskID int64) bool {
 }
 
 // HydrateIDASymbol opens the persistent whole-binary .i64 database for blobPath (building
-// it first if needed) and runs Hex-Rays decompilation on targetVA (~2s when cached).
+// it first if needed) and runs Hex-Rays decompilation on targetVA.
 func HydrateIDASymbol(ctx context.Context, blobPath string, am *AddressMap, targetVA uint64) (*ImportedAnalysisBundle, error) {
 	return HydrateIDASymbolForTask(ctx, blobPath, 0, am, targetVA)
 }

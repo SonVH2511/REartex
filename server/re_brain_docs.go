@@ -309,11 +309,11 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Group:          "Discovery & Handoff",
 			Method:         "GET",
 			Path:           "/api/skills/{name}/files/{file}",
-			Summary:        "Read a skill file (default file: SKILL.md)",
+			Summary:        "Read a skill file or nested reference file (e.g. SKILL.md, references/z3-example.md)",
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{
-				"name":    oaStr("Skill name", "re-artex-api"),
-				"file":    oaStr("Relative path", "SKILL.md"),
+				"name":    oaStr("Skill name", "re-solvers-and-crypto"),
+				"file":    oaStr("Relative path (supports nested references/...)", "references/z3-example.md"),
 				"content": oaStr("File UTF-8 text content"),
 			}, "content"),
 		},
@@ -552,7 +552,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Group:   "Backend Python Solver & Async Jobs",
 			Method:  "POST",
 			Path:    "/api/tasks/{id}/re/solve",
-			Summary: "Run a Python script on the REartex backend with automatic background promotion (returns 200 if completed within wait_seconds, or 202 with live job_id if still running — never kills long runs at 180s; returns 409 on checkpoint_key conflict)",
+			Summary: "Run a Python script on the REartex backend (200 on completion, 202 with job_id for a running job when auto_promote is enabled, 409 on checkpoint_key conflict). The execution timeout still applies.",
 			RequestSchema: oaObj(map[string]any{
 				"script":          oaStr("Python source code to execute on backend", "import os; print('bytes=' + str(os.path.getsize(os.environ['ARTEX_ARTIFACT_PATH'])))"),
 				"runtime":         oaStr("Optional solver runtime: python (default, native with flint/galois/gmpy2/z3) | sage (sage --python with SageMath+fpylll) | wsl_python (Linux Python with fpylll)", "python"),
@@ -560,7 +560,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"artifact_id":     oaInt("Optional artifact ID (exposes ARTEX_ARTIFACT_PATH)", 43),
 				"wait_seconds":    oaInt("Sync wait window before auto-promoting to a background job (default 30, max 180)", 30),
 				"timeout_seconds": oaInt("Total job timeout in seconds (default 600, max 3600)", 600),
-				"auto_promote":    oaBool("Default true: keep long-running scripts alive in background instead of killing them", true),
+				"auto_promote":    oaBool("Default true. Continue in background after wait_seconds within the execution budget. Disabling promotion caps the timeout at 180s.", true),
 				"checkpoint_key":  oaStr("Optional checkpoint key (exclusive writer lock shared with async jobs)", "verify_run"),
 				"worker":          oaStr("Worker label", "external-brain"),
 			}, "script"),
@@ -921,13 +921,13 @@ func renderBrainDocsMarkdown() string {
 ## 2. Standard RE Workflow (8 Steps)
 1. **Resume / Orient**: ` + "`GET /api/tasks/{id}/brain/handoff?format=markdown`" + ` (or JSON) — 1 call returns pinned open goals, active intents, latest ` + "`math_model`" + `/` + "`dead_end`" + ` facts, findings (with ` + "`finding_id`" + ` & ` + "`evidence_ref`" + `), artifacts, symbol counts, annotations, flow summary, solver jobs, ` + "`solver_env`" + `, and skill list.
    - To inspect the exact original output (` + "`detail`" + `, ` + "`metadata`" + `, ` + "`execution_origin`" + `) of any prior ` + "`provenance_activity_id`" + `, call ` + "`reartex_get_activity`" + ` (or ` + "`GET /api/tasks/{id}/brain/activity/{aid}`" + `) — strictly read-only, creates no new activity.
-2. **Load Matching Skills**: ` + "`GET /api/skills/re-methodology/files/SKILL.md`" + ` (and ` + "`re-solvers-and-crypto`" + `, ` + "`re-vm-and-bytecode`" + `, ` + "`re-packers-and-obfuscation`" + ` as needed).
+2. **Load Matching Skills**: ` + "`GET /api/skills/re-methodology/files/SKILL.md`" + ` (and ` + "`re-solvers-and-crypto`" + `, ` + "`re-vm-and-bytecode`" + `, ` + "`re-packers-and-obfuscation`" + ` as needed). List/read bundled reference files via ` + "`GET /api/skills/<name>/files`" + `, ` + "`GET /api/skills/<name>/files/references/z3-example.md`" + `, or MCP ` + "`reartex_get_skill(name=\"re-solvers-and-crypto\", file=\"references/z3-example.md\")`" + `.
 3. **Open an Intent**: ` + "`POST /api/tasks/{id}/brain/intents`" + ` (` + "`state: \"running\"`" + `). When finished or blocked, ` + "`PATCH /api/tasks/{id}/brain/intents/{iid}`" + ` with ` + "`done`" + ` or ` + "`blocked`" + ` + ` + "`blocked_reason`" + `.
 4. **Analyze, Unpack & Verify on Backend**:
    - Inspect artifacts/bytes/strings/symbols/xrefs via ` + "`GET /api/tasks/{id}/re/artifacts/...`" + ` or run static providers via ` + "`POST .../analyze`" + `.
-   - After statically unpacking/decrypting a packed executable, reconstruct a loadable unpacked binary (PE/ELF/DEX) when feasible and register it as a child artifact (either via ` + "`ARTEX_EXTRACT_DIR`" + ` inside ` + "`/re/solve`" + ` or ` + "`POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}`" + `), then run an integrated analyzer (` + "`ida`" + `/` + "`ghidra`" + `/` + "`rizin`" + `/` + "`jadx`" + `/` + "`llvm-objdump`" + `) on that unpacked child artifact so Byte viewer, Functions & annotations, and Call Map work on real unpacked code/data.
+   - After statically unpacking/decrypting a packed executable, do not stop at raw decrypted bytes with a wiped ` + "`.idata`" + `: reconstruct a **complete, handoff-ready** unpacked binary (` + "`re-packers-and-obfuscation`" + ` §2C.1 — restore OEP, rebuild valid Import Directory/IAT + ` + "`IMAGE_IMPORT_BY_NAME`" + `, and patch verified packer-redirected indirect ` + "`call`" + `/` + "`jmp`" + ` API wrappers back to real IAT slots with an auditable patch note and zero fabrication) and register it as a child artifact (either via ` + "`ARTEX_EXTRACT_DIR`" + ` inside ` + "`/re/solve`" + ` or ` + "`POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack`" + `), then run an integrated analyzer (` + "`ida`" + `/` + "`ghidra`" + `/` + "`rizin`" + `/` + "`jadx`" + `/` + "`llvm-objdump`" + `) on that unpacked child artifact so Byte viewer, Functions & annotations, Call Map (` + "`API / Import`" + `), and report PoCs work on cleanly resolved code/data. Mark genuinely unrecoverable imports explicitly as ` + "`partial_unpack`" + `.
    - When importing external static analysis via ` + "`POST .../import`" + ` (isolated to this task by default; ` + "`va`" + `/` + "`from_va`" + `/` + "`to_va`" + ` accept hex strings or ` + "`uint64`" + `), always include caller->callee ` + "`xrefs[]`" + `, function byte ` + "`size`" + `, and ` + "`disasm`" + `/` + "`pseudocode`" + ` when available, and check the returned ` + "`warnings`" + ` array.
-   - Run critical verification / solver scripts on backend via ` + "`POST /api/tasks/{id}/re/solve`" + ` (sync) or ` + "`POST /api/tasks/{id}/re/solve/jobs`" + ` (async checkpointed) to earn ` + "`backend_executed`" + ` provenance + ` + "`activity_id`" + `.
+   - Run critical verification / solver scripts on backend via ` + "`POST /api/tasks/{id}/re/solve`" + ` (may return HTTP 202) or ` + "`POST /api/tasks/{id}/re/solve/jobs`" + ` (async, script-managed checkpoints) to record ` + "`backend_executed`" + ` provenance + ` + "`activity_id`" + `.
    - Checkpoint verified milestones incrementally onto REartex (after unpacking, after each solved/verified stage) rather than holding all state locally until the end.
 5. **Annotate Coordinates**: ` + "`POST /api/tasks/{id}/re/annotations`" + ` (` + "`va`" + ` accepts hex string or ` + "`uint64`" + `; returns ` + "`id`" + ` for ` + "`annotation:<id>`" + `).
 6. **Record Structured Facts** (append-only): ` + "`POST /api/tasks/{id}/brain/facts`" + `
@@ -1095,7 +1095,7 @@ func buildBrainOpenAPISpec() map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "REartex External Brain & RE API",
-			"version":     "1.1.0",
+			"version":     "1.2.0",
 			"description": "Authenticated HTTP API for external AI brains, CLI helpers (scripts/reartex_cli.py), and the REartex MCP server (cmd/reartex-mcp).",
 		},
 		"security": []map[string]any{{"bearerAuth": []string{}}},

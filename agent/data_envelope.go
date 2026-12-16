@@ -73,7 +73,7 @@ var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_diges
 
 // reOverviewDerivedFields are RE-domain derived handoff blocks rendered first
 // inside the nonce data envelope whenever present (omitted on Pentest tasks).
-var reOverviewDerivedFields = []string{"re_flow_graph", "re_artifacts", "re_math_models", "re_dead_ends"}
+var reOverviewDerivedFields = []string{"re_flow_graph", "re_artifacts", "re_math_models", "re_milestones", "re_dead_ends"}
 
 // intentSummaryKeys are the graph_overview intent lists whose summary is written
 // by a planner: the structured fields stay in the plain JSON, every summary goes

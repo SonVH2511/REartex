@@ -13,8 +13,11 @@ import (
 
 const (
 	reMathModelSummaryMax  = 1200
+	reMilestoneSummaryMax  = 600
 	reDeadEndSummaryMax    = 600
+	reEvidenceSummaryMax   = 400
 	rePinnedMathModelsCap  = 8
+	rePinnedMilestonesCap  = 12
 	rePinnedDeadEndsCap    = 12
 	reFlowStagesCap        = 32
 	reFlowEdgesCap         = 48
@@ -135,9 +138,12 @@ func compactJSONField(v any, maxBytes int) (any, bool) {
 func buildREOverviewBlocks(t *ToolSet, factNodes []*db.Node, factFrom map[int64]int64) map[string]any {
 	blocks := map[string]any{}
 
-	// 1. Pinned math_model and dead_end facts (full structured bounds & longer summaries,
-	// avoiding the 160-rune truncation applied to flat recent_facts).
+	// 1. Pinned math_model, milestone (refutations & stage milestones, preserving each
+	// item's verification tier/source/scope without elevating unverified items), and
+	// dead_end facts (full structured bounds & longer summaries, avoiding the 160-rune
+	// truncation applied to flat recent_facts).
 	mathModels := make([]map[string]any, 0, rePinnedMathModelsCap)
+	milestones := make([]map[string]any, 0, rePinnedMilestonesCap)
 	deadEnds := make([]map[string]any, 0, rePinnedDeadEndsCap)
 	for _, n := range factNodes {
 		if n == nil {
@@ -148,6 +154,21 @@ func buildREOverviewBlocks(t *ToolSet, factNodes []*db.Node, factFrom map[int64]
 			continue
 		}
 		fc := re.ClassifyFactPayload(n.Payload)
+		attachEvidenceMeta := func(entry map[string]any) {
+			if fc.Source != "" {
+				entry["source"] = fc.Source
+			}
+			if fc.Evidence != "" {
+				ev, evTrunc := runeCap(fc.Evidence, reEvidenceSummaryMax)
+				entry["evidence"] = ev
+				if evTrunc {
+					entry["evidence_truncated"] = true
+				}
+			}
+			if fc.ProvenanceNote != "" {
+				entry["provenance_note"] = fc.ProvenanceNote
+			}
+		}
 		switch fc.FactType {
 		case "math_model":
 			if len(mathModels) >= rePinnedMathModelsCap {
@@ -162,6 +183,7 @@ func buildREOverviewBlocks(t *ToolSet, factNodes []*db.Node, factFrom map[int64]
 				"provenance":       fc.Provenance,
 				"execution_origin": fc.ExecutionOrigin,
 			}
+			attachEvidenceMeta(entry)
 			if trunc {
 				entry["summary_truncated"] = true
 			}
@@ -185,6 +207,40 @@ func buildREOverviewBlocks(t *ToolSet, factNodes []*db.Node, factFrom map[int64]
 				}
 			}
 			mathModels = append(mathModels, entry)
+		case "milestone":
+			if len(milestones) >= rePinnedMilestonesCap {
+				continue
+			}
+			summ, trunc := runeCap(fc.Summary, reMilestoneSummaryMax)
+			entry := map[string]any{
+				"id":               n.ID,
+				"summary":          summ,
+				"tier":             fc.Tier,
+				"confidence":       fc.Confidence,
+				"provenance":       fc.Provenance,
+				"execution_origin": fc.ExecutionOrigin,
+			}
+			attachEvidenceMeta(entry)
+			if trunc {
+				entry["summary_truncated"] = true
+			}
+			if from := factFrom[n.ID]; from > 0 {
+				entry["from_intent"] = from
+			}
+			if fc.ProvenanceActivityID > 0 {
+				entry["provenance_activity_id"] = fc.ProvenanceActivityID
+			}
+			if sc, ok := fp["scope"]; ok && sc != nil {
+				if val, _ := compactJSONField(sc, reScopeFieldLimit); val != nil {
+					entry["scope"] = val
+				}
+			}
+			if st, ok := fp["structured"]; ok && st != nil {
+				if val, _ := compactJSONField(st, reStructuredFieldLimit); val != nil {
+					entry["structured"] = val
+				}
+			}
+			milestones = append(milestones, entry)
 		case "dead_end":
 			if len(deadEnds) >= rePinnedDeadEndsCap {
 				continue
@@ -198,6 +254,7 @@ func buildREOverviewBlocks(t *ToolSet, factNodes []*db.Node, factFrom map[int64]
 				"provenance":       fc.Provenance,
 				"execution_origin": fc.ExecutionOrigin,
 			}
+			attachEvidenceMeta(entry)
 			if trunc {
 				entry["summary_truncated"] = true
 			}
@@ -217,6 +274,9 @@ func buildREOverviewBlocks(t *ToolSet, factNodes []*db.Node, factFrom map[int64]
 	}
 	if len(mathModels) > 0 {
 		blocks["re_math_models"] = mathModels
+	}
+	if len(milestones) > 0 {
+		blocks["re_milestones"] = milestones
 	}
 	if len(deadEnds) > 0 {
 		blocks["re_dead_ends"] = deadEnds
@@ -370,6 +430,9 @@ func hasPriorREProgress(overview map[string]any) bool {
 		return true
 	}
 	if mm, ok := overview["re_math_models"].([]map[string]any); ok && len(mm) > 0 {
+		return true
+	}
+	if ms, ok := overview["re_milestones"].([]map[string]any); ok && len(ms) > 0 {
 		return true
 	}
 	if de, ok := overview["re_dead_ends"].([]map[string]any); ok && len(de) > 0 {

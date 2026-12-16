@@ -30,7 +30,7 @@ import (
 var logoMarkSVG string
 
 // Source version from VERSION. build-desktop.ps1 overrides via -ldflags -X main.version=...
-var version = "1.1.0"
+var version = "1.2.0"
 
 const (
 	appTitle          = "REartex"
@@ -530,6 +530,9 @@ func findPostgresBinDir(rootDir string) string {
 	candidates := []string{
 		os.Getenv("ARTEX_PG_BIN"),
 		filepath.Join(rootDir, "pgsql", "bin"),
+		`D:\Tools\pgsql\bin`,
+		`C:\Program Files\PostgreSQL\16\bin`,
+		`C:\Program Files\PostgreSQL\17\bin`,
 	}
 	for _, dir := range candidates {
 		if dir == "" {
@@ -660,7 +663,7 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 
 		cmd := exec.Command(selfExe, "--server", "-addr", backendAddr, "-proxy", proxyAddr)
 		cmd.Dir = sm.rootDir
-		cmd.Env = os.Environ()
+		cmd.Env = buildBackendEnv()
 		if logFile != nil {
 			cmd.Stdout = logFile
 			cmd.Stderr = logFile
@@ -703,6 +706,39 @@ func (sm *serviceManager) ensureStarted(ctx context.Context, onStatus func(strin
 
 	onStatus("Opening REartex workspace…")
 	return nil
+}
+
+func buildBackendEnv() []string {
+	env := os.Environ()
+	hasKey := func(k string) bool {
+		prefix := strings.ToUpper(k) + "="
+		for _, kv := range env {
+			if strings.HasPrefix(strings.ToUpper(kv), prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	addDirIfExists := func(k string, paths ...string) {
+		if hasKey(k) {
+			return
+		}
+		var found []string
+		for _, p := range paths {
+			if _, err := os.Stat(p); err == nil {
+				found = append(found, p)
+			}
+		}
+		if len(found) > 0 {
+			env = append(env, k+"="+strings.Join(found, ";"))
+		}
+	}
+	addDirIfExists("ARTEX_TOOLS_DIR", `D:\Tools`, `C:\Program Files\LLVM\bin`)
+	addDirIfExists("GHIDRA_INSTALL_DIR", `D:\Tools\ghidra_11.2.1_PUBLIC`)
+	addDirIfExists("IDA_DIR", `D:\Tools\ida94`)
+	addDirIfExists("DNSPY_DIR", `D:\Tools\dnSpy`)
+	addDirIfExists("JADX_DIR", `D:\Tools\jadx`)
+	return env
 }
 
 func desktopKeepBackendOnClose() bool {

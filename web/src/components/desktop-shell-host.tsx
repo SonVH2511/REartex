@@ -59,16 +59,31 @@ function extractTaskDetailId(path: string): string | null {
   }
 }
 
+function isPermanentTaskUnavailableError(err: unknown): boolean {
+  if (err && typeof err === "object" && "status" in err) {
+    const status = Number((err as { status?: unknown }).status);
+    return status === 404 || status === 403 || status === 410;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b(404|403|410)\b/.test(msg);
+}
+
 function DesktopRoutePersistence() {
   const pathname = usePathname();
   const router = useRouter();
   const routerRef = React.useRef(router);
   routerRef.current = router;
+  const pathnameRef = React.useRef(pathname);
+  pathnameRef.current = pathname;
 
   const mountedRef = React.useRef(true);
   // Explicit restore phase prevents startup persistence from overwriting the saved
   // lastRoute while an async task existence check is still in flight.
   const restorePhaseRef = React.useRef<"pending" | "restoring" | "done">("pending");
+  const restoreGenRef = React.useRef(0);
+  const restoreStartPathRef = React.useRef<string>("");
+  const restoreStartLocRef = React.useRef<string>("");
+  const preserveLastRouteOnLocRef = React.useRef<string | null>(null);
   const pendingNavTargetRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
@@ -88,6 +103,29 @@ function DesktopRoutePersistence() {
     const user = auth.getCurrentUser();
     if (!user?.username) return;
 
+    const finishRestore = (markSessionDone: boolean) => {
+      if (markSessionDone) {
+        try {
+          window.sessionStorage.setItem(SESSION_RESTORED_KEY, "1");
+        } catch {
+          /* ignore */
+        }
+      }
+      restorePhaseRef.current = "done";
+    };
+
+    // If startup restore is currently in-flight and the user manually navigates away,
+    // abort the pending restore immediately so a late api.task(id) response can NEVER
+    // yank the user back to the old task (U03).
+    if (restorePhaseRef.current === "restoring") {
+      const liveLoc = `${window.location.pathname}${window.location.search}`;
+      if (pathname !== restoreStartPathRef.current || liveLoc !== restoreStartLocRef.current) {
+        restoreGenRef.current += 1;
+        finishRestore(true);
+      }
+      return;
+    }
+
     if (restorePhaseRef.current !== "pending") return;
 
     try {
@@ -99,17 +137,21 @@ function DesktopRoutePersistence() {
       /* sessionStorage unavailable */
     }
 
+    const startPathname = pathname;
+    const startLocation = `${window.location.pathname}${window.location.search}`;
+    const startUsername = user.username;
+    const myGen = ++restoreGenRef.current;
+    restoreStartPathRef.current = startPathname;
+    restoreStartLocRef.current = startLocation;
     restorePhaseRef.current = "restoring";
 
-    const finishRestore = (markSessionDone: boolean) => {
-      if (markSessionDone) {
-        try {
-          window.sessionStorage.setItem(SESSION_RESTORED_KEY, "1");
-        } catch {
-          /* ignore */
-        }
-      }
-      restorePhaseRef.current = "done";
+    const isRestoreStale = (): boolean => {
+      if (!mountedRef.current || myGen !== restoreGenRef.current) return true;
+      const liveUser = auth.getCurrentUser();
+      if (!liveUser?.username || liveUser.username !== startUsername) return true;
+      const liveLoc = `${window.location.pathname}${window.location.search}`;
+      if (liveLoc !== startLocation || pathnameRef.current !== startPathname) return true;
+      return false;
     };
 
     const runRestore = async () => {
@@ -138,7 +180,12 @@ function DesktopRoutePersistence() {
           window.addEventListener("reartex-desktop-state", onState, { once: true });
         });
       }
-      if (!mountedRef.current) return;
+      if (isRestoreStale()) {
+        if (mountedRef.current && myGen === restoreGenRef.current) {
+          finishRestore(true);
+        }
+        return;
+      }
 
       if (!saved) {
         finishRestore(true);
@@ -146,7 +193,7 @@ function DesktopRoutePersistence() {
       }
 
       // Never restore another account's location.
-      if (saved.user !== user.username) {
+      if (saved.user !== startUsername) {
         clearDesktopLastRoute();
         finishRestore(true);
         return;
@@ -159,8 +206,7 @@ function DesktopRoutePersistence() {
         return;
       }
 
-      const current = `${window.location.pathname}${window.location.search}`;
-      if (target === current || target.replace(/\/+$/, "") === "/function/tasks") {
+      if (target === startLocation || target.replace(/\/+$/, "") === "/function/tasks") {
         finishRestore(true);
         return;
       }
@@ -170,19 +216,36 @@ function DesktopRoutePersistence() {
       if (taskId) {
         try {
           await api.task(taskId);
-        } catch {
-          if (!mountedRef.current) return;
-          clearDesktopLastRoute();
-          toast.info(t("Previous task #{id} is no longer available. Returned to task list.", { id: taskId }));
-          finishRestore(true);
-          if (norm !== "/function/tasks") {
-            routerRef.current.replace("/function/tasks");
+        } catch (err) {
+          if (isRestoreStale()) {
+            if (mountedRef.current && myGen === restoreGenRef.current) {
+              finishRestore(true);
+            }
+            return;
           }
+          if (isPermanentTaskUnavailableError(err)) {
+            clearDesktopLastRoute();
+            toast.info(t("Previous task #{id} is no longer available. Returned to task list.", { id: taskId }));
+            finishRestore(true);
+            if (norm !== "/function/tasks") {
+              routerRef.current.replace("/function/tasks");
+            }
+            return;
+          }
+          // Transient timeout / network / 5xx error: preserve saved lastRoute without
+          // falsely treating the task as deleted or clobbering lastRoute with landing page.
+          preserveLastRouteOnLocRef.current = startLocation;
+          finishRestore(true);
           return;
         }
       }
 
-      if (!mountedRef.current) return;
+      if (isRestoreStale()) {
+        if (mountedRef.current && myGen === restoreGenRef.current) {
+          finishRestore(true);
+        }
+        return;
+      }
       pendingNavTargetRef.current = target;
       finishRestore(true);
       routerRef.current.replace(target);
@@ -200,6 +263,12 @@ function DesktopRoutePersistence() {
       const user = auth.getCurrentUser();
       if (!user?.username) return;
       const full = `${window.location.pathname}${window.location.search}`;
+      // If startup restore failed transiently on the landing route, keep the previously
+      // saved lastRoute intact until the user actively navigates elsewhere.
+      if (preserveLastRouteOnLocRef.current !== null) {
+        if (full === preserveLastRouteOnLocRef.current) return;
+        preserveLastRouteOnLocRef.current = null;
+      }
       const pending = pendingNavTargetRef.current;
       if (pending) {
         const curPathOnly = window.location.pathname.replace(/\/+$/, "");

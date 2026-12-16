@@ -222,8 +222,8 @@ function markFieldInteraction(el: HTMLElement): void {
   }
 }
 
-function clearFormDirtyTracking(form: Element): void {
-  const fields = form.querySelectorAll("textarea, input, [contenteditable='true']");
+function clearFormDirtyTracking(root: Element | Document): void {
+  const fields = root.querySelectorAll("textarea, input, [contenteditable='true']");
   for (const field of fields) {
     userEditedElements.delete(field);
     baselineValues.set(field, readFieldValue(field as HTMLElement));
@@ -231,9 +231,24 @@ function clearFormDirtyTracking(form: Element): void {
 }
 
 /**
+ * Explicitly clears DOM-level dirty tracking for a form, container, or document
+ * ONLY after a verified save completes or the user explicitly discards changes.
+ */
+export function clearDesktopDraftTracking(root?: Element | Document | null): void {
+  const target = root ?? (typeof document !== "undefined" ? document : null);
+  if (!target) return;
+  clearFormDirtyTracking(target);
+}
+
+/**
  * Installs capture-phase listeners on a document so edits in React controlled
  * inputs/textareas are tracked accurately even when React keeps DOM defaultValue
  * equal to value. Idempotent per Document.
+ *
+ * NOTE: Form `submit` events intentionally do NOT clear dirty state because a
+ * submit handler may preventDefault(), fail client validation, or fail over the
+ * network. Only explicit `reset` or post-save `clearDesktopDraftTracking()`
+ * clears tracked baselines.
  */
 export function installDesktopDraftTracker(doc?: Document): void {
   const targetDoc = doc ?? (typeof document !== "undefined" ? document : undefined);
@@ -258,13 +273,12 @@ export function installDesktopDraftTracker(doc?: Document): void {
   targetDoc.addEventListener("input", onEdit, true);
   targetDoc.addEventListener("change", onEdit, true);
 
-  const onFormDone = (e: Event) => {
+  const onFormReset = (e: Event) => {
     if (e.target instanceof Element) {
       clearFormDirtyTracking(e.target);
     }
   };
-  targetDoc.addEventListener("submit", onFormDone, true);
-  targetDoc.addEventListener("reset", onFormDone, true);
+  targetDoc.addEventListener("reset", onFormReset, true);
 }
 
 if (typeof document !== "undefined") {

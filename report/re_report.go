@@ -39,6 +39,16 @@ func renderREMarkdown(in Input) string {
 	fmt.Fprintf(&b, "- **Task goal**: %s\n", nz(in.Goal, "(unspecified)"))
 	fmt.Fprintf(&b, "- **Generated at**: %s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
+	if in.SourceStatus != nil && !in.SourceStatus.Complete {
+		b.WriteString("> **Incomplete source data warning:** ")
+		if len(in.SourceStatus.Warnings) > 0 {
+			b.WriteString(strings.Join(in.SourceStatus.Warnings, " "))
+		} else {
+			b.WriteString("One or more source tables were truncated or unreadable; do not treat this report as complete.")
+		}
+		b.WriteString("\n\n")
+	}
+
 	// 1. Artifact Inventory & Provenance
 	b.WriteString("## 1. Artifact Provenance & Static Identity\n\n")
 	if len(in.Artifacts) == 0 {

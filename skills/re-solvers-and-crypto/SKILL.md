@@ -26,7 +26,7 @@ Scan artifact bytes in `re_python_solve` or `re_read_bytes` before reading 500 l
 | **RC4 (ARC4)** | No magic constant! Loop 1: `for i in 0..255: S[i] = i`; Loop 2 (KSA): `j = (j + S[i] + key[i % klen]) & 0xff; swap(S[i], S[j])`; Loop 3 (PRGA): `i=(i+1)&0xff; j=(j+S[i])&0xff; swap; out ^= S[(S[i]+S[j])&0xff]` | **Trap**: custom RC4 variants often add `+ i` or `^ const` to the PRGA byte, or keep `S[]` state **un-reset across multiple calls**! |
 | **DES / 3DES** | Initial Permutation table or S1 table (`14, 4, 13, 1, 2, 15, 11, 8...`) | Look for 56/64-bit bit-slice tables |
 | **SHA-256 / MD5 / SHA-1** | SHA-256 IV: `0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a`; K[0]=`0x428a2f98`. MD5 IV: `0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476` | **NEVER put SHA-256/MD5 into Z3 over full flag!** Check if it hashes **1–3 bytes at a time** (prefix/chunk hash -> table lookup!), or if a customized IV/round count makes it non-standard, or trace what generates the key from the digest |
-| **CRC32 / CRC64** | `0xEDB88320` (reflected IEEE), `0x04C11DB7` (normal), `0x82F63B78` (Castagnoli / `crc32` insn), `0xC96C5795D7870F42` (CRC64) | **CRC is 100% GF(2)-linear** (up to init/final XOR)! Any 4-byte / 8-byte unknown block satisfying a target CRC32/CRC64 is **directly invertible** via GF(2) linear algebra (`§3`), zero brute-force needed! |
+| **CRC32 / CRC64** | `0xEDB88320` (reflected IEEE), `0x04C11DB7` (normal), `0x82F63B78` (Castagnoli / `crc32` insn), `0xC96C5795D7870F42` (CRC64) | For fixed parameters, length and bit positions, the CRC is affine over `GF(2)`. The rank and input constraints determine whether a given result has zero, one or multiple preimages. |
 | **PRNGs (Xorshift / MT19937 / LCG)** | Xorshift32 shifts `(13, 17, 5)`; Xorshift64* mult `0x2545F4914F6CDD1D`; SplitMix64 `0x9E3779B97F4A7C15`, `0xBF58476D1CE4E5B9`; MSVC `rand()` `s = s * 214013 + 2531011; (s >> 16) & 0x7fff`; glibc `s * 1103515245 + 12345`; MT19937 `0x9908B0DF` (`624` state words) | Time-seeded PRNG (`srand(time(0))`) encrypting a known header (PNG `89 50 4e 47`, ZIP `50 4b 03 04`, `flag{`) -> test timestamp window or invert Xorshift state algebraically! |
 | **Custom Base64 / Base85 / Base58** | 64-char (`A-Za-z0-9+/` shuffled) or 85-char printable string in `.rodata`, plus 6-bit (`>> 18, >> 12, >> 6, & 0x3f`) pack/unpack loop | Always extract the **exact 64-byte alphabet at its VA** via `re_read_bytes`; check if a runtime constructor shuffles the alphabet before `main`! |
 
@@ -84,7 +84,7 @@ Cheap 2-second exploratory probes (`re_python_solve`) are fine *while discoverin
 2. **State Layout & Representation**:
    - Exact byte/limb endianness (`big` vs `little`), limb count & width (`k x w-bit limbs`), modulus `M`, and any representation transform (e.g. Montgomery form `x * R mod M` where `R = 2^(kw) mod M`, Barrett/Karatsuba reduction, signed vs unsigned limbs). Verify whether stored constants are encoded in the transformed representation or standard form!
 3. **State and observations.** Record what is observed, at which step, and which values or history reach subsequent steps. Include a branch when it changes the set of admissible inputs, the observations, or the verdict.
-4. **Discriminating inputs.** Choose vectors on which plausible translations disagree. An asymmetric byte pattern distinguishes endianness; values on opposite sides of a comparison distinguish its boundary. Record the artifact location or independent static reference for the expected result.
+4. **Discriminating inputs.** Choose vectors on which plausible translations disagree, including a boundary when relevant. Record where each expected value came from. Count test inputs and independent sources separately. Changing the implementation while reusing the same parsed table tests the calculation conditional on that table.
 5. **Report three distinct fidelity layers separately**:
    1. *Forward state or observation.* Compare predictions at the earliest point where a modeling mistake would change the value being analyzed.
    2. *Inputs to the model.* Check the extraction of constants and observations against artifact bytes or listing coordinates. Models sharing a parser can also share its mistakes.
@@ -95,9 +95,9 @@ Cheap 2-second exploratory probes (`re_python_solve`) are fine *while discoverin
 
 ---
 
-## 3. GF(2) & GF(2^8) Linear Algebra Solver (Beats Z3 by 1000x on Linear Mixers!)
+## 3. GF(2) & GF(2^8) Linear Algebra Solver
 
-Whenever a checker mixes bits/bytes using ONLY `XOR`, **constant-count** bit shifts (`<< k`, `>> k`), **constant-count** rotations (`rol(x, k)`, `ror(x, k)`), fixed bit permutations, CRC steps, fixed-tap LFSR steps, or `GF(2^8)` constant multiplication (`xtime`), **it is affine over `GF(2)`: `F(x) = M * x ^ F(0)`**!
+For a fixed input width, fixed initial state and fixed operation sequence, XOR, constant shifts and rotations, bit permutations, fixed-tap LFSR steps and multiplication by a field constant compose to an affine map `F(x) = M * x ^ F(0)` over `GF(2)`. Account for any data-dependent selection separately.
 
 > **Precondition check (Input-Dependent Shift/Rotate & Epistemic Boundary):** Check which parameters depend on the unknown input *before* building the matrix, and keep the epistemic claim honest:
 > - **Treat input-dependent shift/rotate counts as an OPEN question — neither automatically affine NOR automatically non-affine**:
@@ -106,156 +106,29 @@ Whenever a checker mixes bits/bytes using ONLY `XOR`, **constant-count** bit shi
 > - **Why 2–3 random pairs NEVER prove global affineness (Sparse-Defect Trap)**: a function with a single-point defect such as `G(x) = (x ^ 1) if x == 0xAB else x` violates `G(a ^ b) ^ G(0) == G(a) ^ G(b)` on only `762 / 65,536` byte pairs (`~1.16%`), so 3 independent random pairs have a **`~96.55%` chance of missing the defect**.
 > - **Decision rule**: Use 1 failing pair to **reject** global affineness. To **claim** global affineness over the full domain, justify it from the exact operations/algebra or exhaustively test the relevant domain. Conversely, when the goal only requires recovering **one valid input**, running the candidate returned by `solve_gf2_blackbox` back through the unmodified checker is sufficient to confirm that candidate even without proving global affineness.
 
-Instead of manual algebra or slow SAT solving, treat the forward function (either ported to Python or emulated via Unicorn) as a black box, probe `0` and each single-bit unit vector `1 << bit`, and solve in 5 milliseconds in `re_python_solve`:
+The zero input and one unit vector per bit define a provisional affine model. Many other functions agree at those points. A replay through the original function checks one candidate. A mismatch leaves existence of other solutions open unless the model is independently established.
 
-```python
-def solve_gf2_blackbox(forward_bytes_fn, n_in_bytes: int, target_out: bytes) -> bytes:
-    """Solves F(x) == target_out for any GF(2)-affine byte->byte function F."""
-    n_in_bits = n_in_bytes * 8
-    y0 = forward_bytes_fn(bytes(n_in_bytes))
-    n_out_bits = len(y0) * 8
-
-    def to_bits(b: bytes) -> int:
-        return int.from_bytes(b, "little")
-
-    base = to_bits(y0)
-    rhs = to_bits(target_out) ^ base
-
-    # Build augmented matrix rows: one row per output bit, columns = n_in_bits + 1 (RHS)
-    cols = []
-    for bit in range(n_in_bits):
-        inp = bytearray(n_in_bytes)
-        inp[bit // 8] |= 1 << (bit % 8)
-        cols.append(to_bits(forward_bytes_fn(bytes(inp))) ^ base)
-
-    rows = []
-    for out_bit in range(n_out_bits):
-        row = 0
-        for in_bit in range(n_in_bits):
-            if (cols[in_bit] >> out_bit) & 1:
-                row |= 1 << in_bit
-        if (rhs >> out_bit) & 1:
-            row |= 1 << n_in_bits
-        rows.append(row)
-
-    # Gaussian elimination over GF(2)
-    pivot_col_to_row = {}
-    r = 0
-    for c in range(n_in_bits):
-        piv = next((i for i in range(r, len(rows)) if (rows[i] >> c) & 1), None)
-        if piv is None:
-            continue
-        rows[r], rows[piv] = rows[piv], rows[r]
-        for i in range(len(rows)):
-            if i != r and ((rows[i] >> c) & 1):
-                rows[i] ^= rows[r]
-        pivot_col_to_row[c] = r
-        r += 1
-
-    sol_bits = 0
-    for c, row_idx in pivot_col_to_row.items():
-        if (rows[row_idx] >> n_in_bits) & 1:
-            sol_bits |= 1 << c
-    cand = sol_bits.to_bytes(n_in_bytes, "little")
-    assert forward_bytes_fn(cand) == target_out, "Not purely GF(2)-affine or inconsistent target!"
-    return cand
-```
+Runnable example and edge cases are in [references/gf2-example.md](references/gf2-example.md).
 
 ---
 
 ## 4. Production Z3 `BitVec` Discipline
 
-Use `z3` in `re_python_solve` when mixing combines **addition/multiplication carries with XOR/shifts** (ARX, custom hashes with 1–4 rounds, polynomial/matrix constraints, boolean circuits):
+For a bit-vector model, state which input variables define a distinct answer. Blocking just that input leaves auxiliary variables free. A second `sat` gives an alternative input, `unsat` establishes uniqueness within the encoded domain, and `unknown` leaves uniqueness undecided. Keep the first witness in the last case. A different encoding of the same value may be a different answer for one goal and equivalent for another.
 
-```python
-import z3
-
-# Self-contained runnable example: 4-byte raw checker with a non-ASCII byte (0xFE)
-# and an unconstrained/multi-solution check.
-TARGET = bytes([0x39, 0x7E, 0x00, 0xA5])  # matches raw secret b"\xfe\x10\x00\x7f"
-
-def forward_check(raw: bytes) -> bytes:
-    assert len(raw) == 4
-    b0, b1, b2, b3 = raw
-    return bytes([
-        ((b0 + 0x3B) & 0xFF),           # non-ASCII 0xFE wraps cleanly to 0x39
-        ((b1 ^ 0x6E) & 0xFF),           # 0x10 ^ 0x6E = 0x7E
-        ((b2 >> 1) & 0xFF),             # unsigned shift: 0x00 and 0x01 BOTH give 0x00!
-        ((b3 + b0 + 0x28) & 0xFF),      # (0x7F + 0xFE + 0x28) & 0xFF = 0xA5
-    ])
-
-def solve_example(constrain_b2_lsb: bool = False) -> tuple[bytes, bool]:
-    s = z3.Solver()
-    flag = [z3.BitVec(f"b_{i}", 8) for i in range(4)]
-
-    # 1. DEFAULT TO RAW BYTES (0x00..0xFF)!
-    # NEVER constrain printable ASCII unless the binary explicitly checks/requires it
-    # AFTER parsing (e.g. hex/base64 decoding yields RAW bytes `0x00..0xFF`, NOT printable ASCII!).
-    CONFIRMED_PRINTABLE_ASCII = False
-    if CONFIRMED_PRINTABLE_ASCII:
-        for b in flag:
-            s.add(b >= 0x20, b <= 0x7E)
-
-    # 1b. Before modeling multi-limb / >64-bit nonlinear arithmetic in Z3:
-    #     Run a small reduced-scale probe (e.g. 16-bit or 1-round slice), log
-    #     variable count, nonlinear mul count, and solve time. "Encodable" != "solvable"!
-
-    # 2. CRITICAL Z3 BitVec rules:
-    #    - Widening before 32/64-bit math: z3.ZeroExt(24, flag[i]) vs z3.SignExt(24, flag[i])
-    #    - Unsigned right shift (`shr` in asm / `uint32_t >>` in C): MUST use z3.LShR(x, k)! (`x >> k` is signed `sar`!)
-    #    - Unsigned comparisons (`jb`/`ja`/`jbe`/`jae`): MUST use z3.ULT, z3.UGT, z3.ULE, z3.UGE!
-    s.add(flag[0] + z3.BitVecVal(0x3B, 8) == TARGET[0])
-    s.add(flag[1] ^ z3.BitVecVal(0x6E, 8) == TARGET[1])
-    s.add(z3.LShR(flag[2], 1) == TARGET[2])
-    s.add(flag[3] + flag[0] + z3.BitVecVal(0x28, 8) == TARGET[3])
-    if constrain_b2_lsb:
-        s.add((flag[2] & z3.BitVecVal(1, 8)) == 0)
-
-    assert s.check() == z3.sat
-    m = s.model()
-    # Always use model_completion=True so unconstrained BitVecs never return None!
-    sol = bytes(m.eval(b, model_completion=True).as_long() for b in flag)
-    assert forward_check(sol) == TARGET
-
-    # 3. ALWAYS check solution uniqueness to catch missing constraints!
-    s.add(z3.Or([flag[i] != sol[i] for i in range(4)]))
-    has_alt = (s.check() == z3.sat)
-    return sol, has_alt
-
-sol_multi, has_alt_multi = solve_example(constrain_b2_lsb=False)
-sol_uniq, has_alt_uniq = solve_example(constrain_b2_lsb=True)
-assert sol_multi[0] == 0xFE and has_alt_multi is True
-assert sol_uniq == b"\xfe\x10\x00\x7f" and has_alt_uniq is False
-```
+Keep `CONFIRMED_PRINTABLE_ASCII = False` unless the original checker proves that restriction. Runnable example and edge cases are in [references/z3-example.md](references/z3-example.md).
 
 ---
 
 ## 4B. Auto-Promoted Solver Runs & Atomic Checkpoints
 
-You do **NOT** need to guess whether a script will take `<60s` or `>180s`: **`re_python_solve` / `run-solve`** (`POST /api/tasks/{id}/re/solve`) automatically waits up to `wait_seconds` (default `30s`) and, if the script is still running, **auto-promotes it seamlessly to a live background solver job (HTTP `202` + `job_id`, running up to `timeout_seconds` default `600s` / max `3600s` — NEVER killing it at `180s`!)** with persistent `ARTEX_CHECKPOINT_DIR` / `ARTEX_CHECKPOINT_FILE`. Poll promoted jobs via `re_python_solve_status` / `job-status`, cancel cleanly via `re_python_solve_cancel` / `job-cancel`, and resume via `resume_from_job_id` / `job-resume`. (You can still call `re_python_solve_start` / `job-start` directly when you want immediate non-blocking launch without waiting `30s`.)
+`run-solve` (`POST /api/tasks/{id}/re/solve`) normally waits up to `wait_seconds` (default 30 s). With `auto_promote` enabled, a still-running job returns HTTP `202` and a `job_id`. The same job continues within its execution budget (`timeout_seconds`, default 600 s). With promotion disabled the timeout is capped at 180 s. Check `job-status` for the actual outcome. `job-resume` starts a new execution using the saved directory.
 
-```python
-import json, os, pathlib, time
+Runnable example and edge cases are in [references/checkpoint-example.md](references/checkpoint-example.md).
 
-cp_path = pathlib.Path(os.environ["ARTEX_CHECKPOINT_FILE"])  # inside ARTEX_CHECKPOINT_DIR
-state = json.loads(cp_path.read_text()) if cp_path.exists() else {"cursor": 0, "best": None}
+Atomic replacement in the same directory protects readers from partial writes. Work since the last successful save may repeat. Equivalent results also require compatible code, inputs, order, accumulator and random state. Include an input digest when processing external data. Reconcile side effects separately. A checkpoint preview only shows what was saved.
 
-def save_checkpoint(st: dict) -> None:
-    tmp = cp_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st))
-    tmp.replace(cp_path)  # atomic swap so cancel/timeout never corrupts checkpoint.json
-
-last_flush = time.monotonic()
-for idx in range(state["cursor"], TARGET_LIMIT):
-    # ... evaluate candidate idx ...
-    if time.monotonic() - last_flush >= 5.0:
-        state["cursor"] = idx + 1
-        save_checkpoint(state)
-        print(f"progress cursor={idx + 1}", flush=True)
-        last_flush = time.monotonic()
-```
-
-- Always write checkpoints **atomically** (`tmp` + `replace`) into `ARTEX_CHECKPOINT_FILE` so `re_python_solve_status` and `/brain/handoff` surface live `checkpoint_preview` and resuming produces the **exact same result** as an uninterrupted run.
+To check recovery, compare a continuous run with a restart from a saved prefix in a separate directory. Compare the result and final state, then change the seed to check that incompatible state is rejected.
 
 ---
 
@@ -284,7 +157,7 @@ Before an expensive solve, use the following questions to decide whether it can 
 
 ## 5A. Unknown & Hybrid Crypto — Choosing a Discriminating Experiment
 
-Start from the decision the caller makes. What reaches the comparison, what did it discard, and which quantities can be read, chosen, or changed independently? Distinguish a request for *any accepted input* from a request for *the original input*. Two distinct inputs producing the same retained observations can settle the second question without a search.
+Start from the decision the caller makes. What reaches the comparison, what did it discard, and which quantities can be read, chosen, or changed independently? Distinguish *any accepted input* from *the original input*. A collision somewhere disproves global injectivity. Ambiguity for a specific observation requires two distinct admissible inputs that match **that target** and all the other retained evidence under the same conditions. Reassess if the domain or side information changes.
 
 **Domain-Crossing Map & Obstruction Isolation.** Trace just the operations between the unknown and a retained observation. Mark widths, arithmetic domains, truncations and state carried across calls. Work backwards through reversible steps even when their implementations look nonlinear. For a lossy step, describe the set of possible predecessors and which other observation could split it. A long output can contain repeated or dependent constraints.
 
@@ -304,7 +177,7 @@ Carry forward what the observation established: an inverse, a reduced candidate 
 
 ## 5B. Lattice Reduction & Algebraic Solver Cookbook (Runtime-Aware)
 
-Always check `GET /api/tasks/{id}/re/solver-env` (or `handoff.solver_env`) **first** to pick the fastest available backend runtime — **NEVER hand-write slow pure-Python `fractions.Fraction` LLL for dimension > 6** when C/C++ engines are available:
+Check `GET /api/tasks/{id}/re/solver-env` or `handoff.solver_env` for available runtimes and packages. The following are examples. Confirm availability on this host and measure any performance claim on a representative input.
 
 - **`runtime="python"` (default)**:
   - **`flint` (`python-flint`)**: C-speed integer lattice reduction (`flint.fmpz_mat.lll()`), fast modular/integer polynomial factoring & roots (`fmpz_mod_poly`, `fmpz_poly`), Smith/Hermite Normal Form (`snf`, `hnf`), and fast integer factorization (`fmpz.factor()`).
@@ -324,7 +197,7 @@ Always check `GET /api/tasks/{id}/re/solver-env` (or `handoff.solver_env`) **fir
 - **Timing budget for comparing equivalent backends**:
   - Verify your exact algebraic/basis invariants on a synthetic witness first (e.g., assert every basis polynomial evaluates to `0 mod M` at the witness root *before* tuning LLL!).
   - Run **at most ONE short timing probe (`<= 20s`)** across 1–2 candidate dimensions when the remaining question is backend speed. A test that distinguishes different mathematical assumptions serves a separate purpose.
-  - Launch the full checkpointed solve right away (`run-solve` auto-promotes after `wait_seconds=30s` with zero lost work, or use `job-start` for immediate non-blocking launch); write atomic checkpoints to `ARTEX_CHECKPOINT_FILE` (`§4B`) so long runs survive pauses, cancels, or resumes cleanly.
+  - Estimate the cost from measured work and the remaining budget. For jobs that may be interrupted, check resume equivalence on a small example first (§4B).
 - **Practical `sage --python` / multiprocessing hygiene**:
   - Keep plain Python `int` (not Sage `Integer`) when calling `.bit_length()`, `pow(..., -1, mod)`, or populating `fpylll.IntegerMatrix` (Sage `Integer` has `.nbits()`, not `.bit_length()`).
   - Under `multiprocessing.Pool`, cap workers near physical cores (e.g. `min(8..12, os.cpu_count())`) rather than oversubscribing hyperthreads so concurrent LLL reductions do not thrash cache.
@@ -339,61 +212,15 @@ To recover a bounded secret `x` (`|x| < X`) from modular linear relations `a_i *
    - Estimate the target norm from the weighted bounds (at most about sqrt(d) * W when K is near W). A gap below the heuristic length motivates trying reduction. Uniqueness and recovery still require verification.
 3. **Escalate Reduction Methodically**: Run `LLL` first (`flint.fmpz_mat.lll()` or `fpylll.LLL`), then escalate to `BKZ(block_size=15 -> 25 -> 35)` in `runtime="sage"` / `runtime="wsl_python"` only when the heuristic is satisfied and `LLL` falls short. Always check both `+row` and `-row` signs and verify recovered candidates against the original forward equation!
 
-```python
-import flint
-
-# Self-contained runnable lattice HNP toy example (C-speed LLL via python-flint):
-# Recover a 64-bit secret x from m=6 linear congruences mod a 64-bit prime M
-# where each step leaks the top 16 bits (unknown error 0 <= e_i < 2^48).
-M = (1 << 64) - 59  # 64-bit prime
-SECRET_X = 0x51A2B3C4D5E6F708
-E_BOUND = 1 << 48
-A_COEFFS = [pow(0x5851F42D4C957F2D, i + 1, M) for i in range(6)]
-B_CONSTS = [pow(0x9E3779B97F4A7C15, i + 1, M) for i in range(6)]
-
-# Simulate top-16-bit observations: s_i = (a_i * x + b_i) mod M = hi_i * E_BOUND + e_i
-obs_hi = [((a * SECRET_X + b) % M) // E_BOUND for a, b in zip(A_COEFFS, B_CONSTS)]
-# Rewrite as: a_i * x + d_i ≡ e_i (mod M), with d_i = (b_i - hi_i * E_BOUND) mod M and 0 <= e_i < E_BOUND
-d_vec = [(b - hi * E_BOUND) % M for b, hi in zip(B_CONSTS, obs_hi)]
-
-# Center errors around 0: e'_i = e_i - E_BOUND//2 in [-E_BOUND//2, E_BOUND//2)
-# The secret coordinate is uncentered and bounded by M.
-m = len(A_COEFFS)
-dim = m + 2
-# Leave the secret column unscaled and enlarge the shorter error coordinates.
-# Here X = M (~2^64) > E_BOUND (2^48), so scale error & embedding cols by 2^16 to match X!
-SCALE = 1 << 16
-rows = [[0] * dim for _ in range(dim)]
-for i in range(m):
-    rows[i][i] = M * SCALE
-for i in range(m):
-    rows[m][i] = A_COEFFS[i] * SCALE
-rows[m][m] = 1
-for i in range(m):
-    rows[m + 1][i] = ((d_vec[i] - E_BOUND // 2) % M) * SCALE
-rows[m + 1][m + 1] = (E_BOUND // 2) * SCALE
-
-red = flint.fmpz_mat(rows).lll()
-recovered = None
-for r_idx in range(dim):
-    emb = int(red[r_idx, m + 1])
-    if abs(emb) == (E_BOUND // 2) * SCALE:
-        sign = 1 if emb > 0 else -1
-        cand = (sign * int(red[r_idx, m])) % M
-        if all(((a * cand + b) % M) // E_BOUND == hi for a, b, hi in zip(A_COEFFS, B_CONSTS, obs_hi)):
-            recovered = cand
-            break
-
-assert recovered == SECRET_X, f"lattice HNP failed: got {recovered}"
-```
+Runnable example and edge cases are in [references/lattice-example.md](references/lattice-example.md).
 
 ---
 
 ## 6. STOP & PIVOT — One-Way Verifier & Lateral-Thinking Gate
 
-When current hypotheses fail to explain how the available observations constrain the input, revisit a specific unresolved assumption in the artifact or the model. Use the following prompts only when they could change the next decision.
+A repetition warning describes visible records. Check whether the work answered the question, ruled out an explanation or simply repeated a measurement. For an open question, identify a prediction that differs between explanations and what each outcome would change. If no available measurement can distinguish them, give the missing evidence once and leave the question open. The prompts below are optional.
 
-- **Time-box** every single hypothesis axis (max ~10–15 steps with zero reduction in candidate space). When the budget expires, record a scoped `dead_end` fact (naming the **reopen condition** that would bring the branch back into play) and **pivot or stop cleanly** — NEVER grind hundreds of random XOR/add/mul/curve combos!
+- **Review progress** after roughly 10–15 steps on one question. A verified counterexample can refute an explanation without shrinking the input set. Record that once as a `milestone` linked to the relevant intent, with the prediction, observation and scope. Repeating an unchanged measurement adds no new conclusion. Reserve `dead_end` for a bounded negative result with its tested limits and reopen condition. If only the budget expired, report what remains unknown and where work stopped.
 - **Candidate pivot axes (heuristic menu — NOT a mandatory checklist!)**: Select **only** the axes where a concrete check can plausibly change your decision about the requested deliverable; before launching any pivot probe or sweep, explicitly state **what outcome would change your decision**. You may skip any axis already eliminated by control-flow/complexity or unlinked to the deliverable:
   1. **One-Way Verifier vs Hidden Secret**: Is `F(x)` merely verifying an input whose secret/hint is embedded elsewhere (companion files, archive metadata/comments, HTML/CSS/whitespace/tags in exported listings, unreferenced `.rdata` tables, padding/alignment bytes, dead `black_box(...)` values)?
   2. **Reversed Assumption in Reversing**: Could an anti-debug/environment branch be **inverted** (non-clean path is real, or a mask/token differs from `0xFFFFFFFF`), or did a `.init_array` / `.CRT$XCU` / TLS callback / SEH handler / folded listing line mutate a global before `main`?

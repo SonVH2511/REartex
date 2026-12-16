@@ -157,10 +157,12 @@ function getToken(): string | null {
 // failures apart.
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  payload?: unknown;
+  constructor(message: string, status: number, payload?: unknown) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -186,15 +188,22 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
+    let payload: unknown;
     try {
-      const payload = (await r.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
+      payload = await r.json();
+      if (
+        payload &&
+        typeof payload === "object" &&
+        "error" in payload &&
+        typeof (payload as { error?: unknown }).error === "string" &&
+        (payload as { error: string }).error.trim()
+      ) {
+        message = (payload as { error: string }).error.trim();
       }
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new ApiError(message, r.status);
+    throw new ApiError(message, r.status, payload);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -1775,6 +1784,8 @@ export const api = {
       flow_graph: d.flow_graph ?? null,
       pocs: arr(d.pocs),
       client_report: d.client_report ?? null,
+      source_status: d.source_status ?? null,
+      review_notice: d.review_notice ?? null,
     })),
   reUpsertIOC: (
     taskId: string,
@@ -1787,9 +1798,24 @@ export const api = {
       role?: string;
       condition?: string;
       evidence_ref?: string;
+      verification_scope?: string;
       verified?: boolean;
     },
   ) => post<REIOC>(`/tasks/${encodeURIComponent(taskId)}/re/iocs`, body),
+  reUpdateIOC: (
+    taskId: string,
+    iocId: number,
+    body: {
+      artifact_id?: number | null;
+      stage?: string;
+      role?: string;
+      condition?: string;
+      evidence_ref?: string;
+      verification_scope?: string;
+      verified?: boolean;
+      actor?: string;
+    },
+  ) => patch<REIOC>(`/tasks/${encodeURIComponent(taskId)}/re/iocs/${iocId}`, body),
   reDeleteIOC: (taskId: string, iocId: number) =>
     del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/iocs/${iocId}`),
   reUpsertC2Command: (
@@ -1922,6 +1948,10 @@ export const api = {
       image_base64: string;
     },
   ) => post<REPoCMedia>(`/tasks/${encodeURIComponent(taskId)}/re/pocs`, body),
+  reSetPoCApproval: (taskId: string, pocId: number, clientApproved: boolean) =>
+    patch<REPoCMedia>(`/tasks/${encodeURIComponent(taskId)}/re/pocs/${pocId}`, {
+      client_approved: clientApproved,
+    }),
   reDeletePoC: (taskId: string, pocId: number) =>
     del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/pocs/${pocId}`),
   reGetClientReport: (taskId: string) =>
@@ -1930,16 +1960,53 @@ export const api = {
     ),
   reSaveClientReport: (
     taskId: string,
-    body: { language: string; title: string; markdown: string; updated_by?: string },
+    body: {
+      language: string;
+      title: string;
+      markdown: string;
+      updated_by?: string;
+      expected_content_hash?: string;
+      expected_bundle_hash?: string;
+      expected_asset_hashes?: Record<string, string>;
+      reapprove_assets?: boolean;
+      force?: boolean;
+    },
   ) =>
     put<{ client_report: REClientReport }>(`/tasks/${encodeURIComponent(taskId)}/re/client-report`, body).then(
       (r) => r.client_report,
     ),
-  reDraftClientReport: (taskId: string, language: "vi" | "en" = "vi", save = false) =>
-    post<{ client_report: REClientReport }>(`/tasks/${encodeURIComponent(taskId)}/re/client-report/draft`, {
+  reDraftClientReport: (
+    taskId: string,
+    language: "vi" | "en" = "vi",
+    save = false,
+    opts?: { title?: string; expected_content_hash?: string; expected_bundle_hash?: string },
+  ) =>
+    post<{
+      client_report: REClientReport;
+      saved?: boolean;
+      excluded_unapproved_pocs?: Array<{ id: number; title: string; filename: string; behavior_group?: string }>;
+      excluded_unverified_iocs?: Array<{
+        id: number;
+        kind: string;
+        defanged: string;
+        role?: string;
+        verified: boolean;
+        needs_review: boolean;
+        review_reason?: string;
+      }>;
+      source_status?: import("./types").REReportSourceStatus | null;
+    }>(`/tasks/${encodeURIComponent(taskId)}/re/client-report/draft`, {
       language,
       save,
-    }).then((r) => r.client_report),
+      ...(opts?.title ? { title: opts.title } : {}),
+      ...(opts?.expected_content_hash ? { expected_content_hash: opts.expected_content_hash } : {}),
+      ...(opts?.expected_bundle_hash ? { expected_bundle_hash: opts.expected_bundle_hash } : {}),
+    }).then((r) => ({
+      ...r.client_report,
+      excluded_unapproved_pocs: r.excluded_unapproved_pocs ?? [],
+      excluded_unverified_iocs: r.excluded_unverified_iocs ?? [],
+      source_status: r.source_status ?? null,
+    })),
   desktopExitImpact: () =>
     get<{
       running_tasks: number;

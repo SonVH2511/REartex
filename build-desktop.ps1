@@ -70,7 +70,7 @@ if (-not (Test-Path -LiteralPath $embeddedDist -PathType Leaf)) {
     throw 'server\webui\dist\index.html is missing. Re-run with -BuildUI to export and embed the frontend.'
 }
 
-$version = '1.1.0'
+$version = '1.2.0'
 if (Test-Path -LiteralPath $versionFile -PathType Leaf) {
     $rawVer = (Get-Content -LiteralPath $versionFile -Raw).Trim()
     if ($rawVer) { $version = $rawVer }

@@ -1791,18 +1791,24 @@ CREATE INDEX IF NOT EXISTS idx_finding_artifact_bindings_finding ON finding_arti
 -- ---- Malware Analysis Dossier & Client Reporting (malware-report / malware-report-flow) ----
 
 CREATE TABLE IF NOT EXISTS re_iocs (
-    id           BIGSERIAL PRIMARY KEY,
-    task_id      BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    artifact_id  BIGINT REFERENCES re_artifacts(id) ON DELETE SET NULL,
-    kind         TEXT NOT NULL DEFAULT 'other',
-    value        TEXT NOT NULL,
-    defanged     TEXT NOT NULL DEFAULT '',
-    stage        TEXT NOT NULL DEFAULT '',
-    role         TEXT NOT NULL DEFAULT '',
-    condition    TEXT NOT NULL DEFAULT '',
-    evidence_ref TEXT NOT NULL DEFAULT '',
-    verified     BOOLEAN NOT NULL DEFAULT false,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    artifact_id        BIGINT REFERENCES re_artifacts(id) ON DELETE SET NULL,
+    kind               TEXT NOT NULL DEFAULT 'other',
+    value              TEXT NOT NULL,
+    defanged           TEXT NOT NULL DEFAULT '',
+    stage              TEXT NOT NULL DEFAULT '',
+    role               TEXT NOT NULL DEFAULT '',
+    condition          TEXT NOT NULL DEFAULT '',
+    evidence_ref       TEXT NOT NULL DEFAULT '',
+    verified           BOOLEAN NOT NULL DEFAULT false,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    verified_at        TIMESTAMPTZ,
+    verified_by        TEXT NOT NULL DEFAULT '',
+    verification_scope TEXT NOT NULL DEFAULT '',
+    review_reason      TEXT NOT NULL DEFAULT '',
+    history_json       JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 CREATE INDEX IF NOT EXISTS idx_re_iocs_task ON re_iocs(task_id, kind, id);
 
@@ -1849,6 +1855,7 @@ CREATE TABLE IF NOT EXISTS re_poc_media (
     width          INTEGER NOT NULL DEFAULT 0,
     height         INTEGER NOT NULL DEFAULT 0,
     evidence_ref   TEXT NOT NULL DEFAULT '',
+    client_approved BOOLEAN NOT NULL DEFAULT false,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_re_poc_media_task ON re_poc_media(task_id, id);
@@ -1858,6 +1865,7 @@ CREATE TABLE IF NOT EXISTS re_client_reports (
     language   TEXT NOT NULL DEFAULT 'vi',
     title      TEXT NOT NULL DEFAULT '',
     markdown   TEXT NOT NULL DEFAULT '',
+    approved_assets JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_by TEXT NOT NULL DEFAULT 'analyst',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
