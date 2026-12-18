@@ -34,17 +34,10 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 
 ## Latest Release
 
-**v1.3.0** · 16 December 2026
-
-- **Structured intelligence sources, scoped claims & mandatory citation integrity (migration `0023`)**: added `/api/tasks/{id}/re/sources` (no blanket source-level `verified` flag) and `/api/tasks/{id}/re/claims` with unified secondary-chain deduplication (`AnalyzeSupportingObservations`, excluding unknown origins and `contradicts`/`limits` from independent counts); converted internal `fact:<id>`/`finding:<id>`/`src:<id>`/`claim:<id>` tokens into readable `[1]`, `[2]` citations with a backward-traceable reference table; and enforced pre-export & post-export citation verification (reading back `report.md` from generated `.zip` and structured XML from `.docx`) on all final exports (`422` line-numbered UI alert, `?mode=draft` warning path for WIP drafts).
-- **Decoupled Report Flow & branched / swimlane SVG renderer (`reartex-flow-svg:v3`, migration `0024`)**: separated client-report diagrams (`re_report_flow_graphs`, `/api/tasks/{id}/re/report-flow`) from Binary Topology's `Execution Flow` with one-way `Seed from Execution Flow` (`409` overwrite guard) and non-destructive `source_changed` drift warnings; added `InspectFlowGraphTopology` diagnostics (`linear_chain` / `branched_dag` / `multi_zone_swimlane`); upgraded `re/flow_svg.go` with horizontal multi-zone swimlanes (`stage.zone`), left-to-right fork/join DAG columns with orthogonal elbows, inline `stage.substeps`, and visible `evidence_refs` provenance badges (`src:`/`claim:` resolution); and pinned `assets/report_flow.png|svg` in `approved_assets` and `bundle_hash`.
-- **Research methodology, Vietnamese editorial workflow & MCP/API parity (37 MCP tools)**: added `skills/malware-report/references/campaign-intel.md`, `editorial-examples.md`, and `full-report-example-vi.md` (complete synthetic Vietnamese client report with editorial commentary); aligned RE prompts, `writing.md`, `coverage.md`, and `/api/brain/docs` around a 4-pass Researcher → Analyst → Writer → Reviewer workflow; and added 7 new MCP tools (`reartex_record_intel_source`, `reartex_record_intel_claim`, `reartex_render_report_citations`, `reartex_validate_report_citations`, `reartex_get_report_flow`, `reartex_set_report_flow`, `reartex_seed_report_flow`).
-- **Confined scratch & staging inside `dataDir`**: routed temporary archive extraction, tool scratch, and solver staging into `data/staging` and `data/artifacts/.staging` (`re/scratch.go`) with explicit `TEMP`/`TMP`/`TMPDIR` overrides instead of host `%TEMP%`.
-
-### Since v1.3.0 (on `main`)
+**v1.4.0** · 18 December 2026
 
 - **IDB sync integrity & richer IDA mutations (migration `0025`)**: validates staged, baseline, and task-private `.i64` files (quarantining corrupt task overlays separately from healthy baselines), reports honest batch sync counts and warnings (including the 50-caller refresh cap), and expands `re_idb_ops` with `define_type`, `set_num_format`, and Hex-Rays `L<n>` comments.
-- **Evidence-verified report visuals & cleaner client deliverables**: separates client-facing prose from internal audit tables, hides internal evidence badges on exported Report Flow SVGs, removes decorative PoC header bars, adds offline `reartex_render_snippet` and `reartex_render_world_map` (Natural Earth 1:110m) MCP tools, fixes DOCX nested inline formatting and escaped table pipes, and warns when recorded intelligence sources exist with zero citations and no external reference URLs.
+- **Evidence-verified report visuals & cleaner client deliverables**: separates client-facing prose from internal audit tables, hides internal evidence badges on exported Report Flow SVGs, removes decorative PoC header bars, adds offline `reartex_render_snippet` and `reartex_render_world_map` (Natural Earth 1:110m) MCP tools (39 MCP tools total), fixes DOCX nested inline formatting and escaped table pipes, and warns when recorded intelligence sources exist with zero citations and no external reference URLs.
 - **Split `threat-intelligence` skill & lean `malware-report`**: extracted OSINT source evaluation and synthesis into a peer `skills/threat-intelligence/` skill (registered in default `builtinSkillVisibility`), replacing the older `campaign-intel.md`, `editorial-examples.md`, and `full-report-example-vi.md` references under `skills/malware-report/`, and streamlined `malware-report/` into Vietnamese docs focused on one-image-one-behavior PoCs and explicit scheme + domain defanging.
 - **15 sanitized showcase tasks ([`examples/showcase/`](examples/showcase/))**: added a portable, binary-free snapshot of 13 CTF RE tasks and 2 malware analyses (36 PoC PNGs) with a zero-dependency Python 3 loader (`load_showcase.py`).
 
@@ -144,9 +137,9 @@ On Windows PowerShell, use `python .\examples\showcase\load_showcase.py --config
 
 ### Comparing harness evolution: Task `#14` (APK) vs Task `#15` (IIS)
 
-Importing the showcase also lets you compare two real malware analyses side by side to see how REartex's harness, visual evidence pipeline, and reporting skills evolved across four releases (`v1.0.0` → `v1.3.0`) plus the latest `main` update. Because the two tasks differ in platform and scope (a single Android dropper vs. a Windows/IIS campaign), this comparison illustrates workflow and harness maturity rather than a controlled benchmark on the same sample:
+Importing the showcase also lets you compare two real malware analyses side by side to see how REartex's harness, visual evidence pipeline, and reporting skills evolved from pre-`v1.0.0` to `v1.4.0` (across `v1.0.0` → `v1.4.0`). Because the two tasks differ in platform and scope (a single Android dropper vs. a Windows/IIS campaign), this comparison illustrates workflow and harness maturity rather than a controlled benchmark on the same sample:
 
-| Dimension | `#14` Android Dropper (`sample.apk`) · pre-`v1.0.0` | `#15` NemesIIS Autohunt (`CVE-2026-142748`) · post-`v1.3.0` (`main`) |
+| Dimension | `#14` Android Dropper (`sample.apk`) · pre-`v1.0.0` | `#15` NemesIIS Autohunt (`CVE-2026-142748`) · `v1.4.0` |
 | --- | --- | --- |
 | PoC & visuals | 6 long `jadx` captures combining multiple behaviors per image | 30 focused, headerless visuals (`reartex_viewer`, `report_snippet` with highlights/callouts, `report_world-map`) |
 | Symbol renaming & sync | 0 `re_task_symbol_overrides` (18 annotations) | 108 `re_task_symbol_overrides` synced with IDA/viewer (19 annotations) |
@@ -154,7 +147,7 @@ Importing the showcase also lets you compare two real malware analyses side by s
 | Flow diagrams | `Execution Flow` only (8 stages) | Decoupled `Execution Flow` (13 stages) + `Report Flow` (10 stages, 3 swimlane zones) |
 | Asset pinning & delivery | Originally empty `approved_assets` *(7 digests pinned on export)* | 31 pre-pinned `approved_assets` (`report_flow.png` + 30 PoCs); audit tables kept out of client prose |
 
-| `#14` Flow (pre-`v1.0.0`, single-zone linear) | `#15` Report Flow (post-`v1.3.0`, 3-zone swimlane) |
+| `#14` Flow (pre-`v1.0.0`, single-zone linear) | `#15` Report Flow (`v1.4.0`, 3-zone swimlane) |
 | :---: | :---: |
 | [<img src="docs/images/reartex/report-flow.png" width="460" alt="Task 14 single-zone linear Android Dropper infection flow">](docs/images/reartex/report-flow.png) | [<img src="docs/images/reartex/report-flow-nemesiis.png" width="460" alt="Task 15 three-zone swimlane NemesIIS Autohunt report flow">](docs/images/reartex/report-flow-nemesiis.png) |
 

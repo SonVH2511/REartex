@@ -33,9 +33,9 @@ This folder contains **15 sanitized, read-only reverse engineering tasks** you c
 
 ## Comparing Harness Evolution: Task `#14` vs Task `#15`
 
-You can open Task `#14` (`Android Dropper`) and Task `#15` (`NemesIIS Autohunt`) side by side to see how REartex's agent harness, visual PoC pipeline, and reporting skills progressed across four releases (`v1.0.0` → `v1.3.0`) plus the latest `main` update. Because the two tasks differ in platform and scope (single Android sample vs. Windows/IIS campaign), this is an illustration of harness and workflow maturity rather than a controlled benchmark on the same binary:
+You can open Task `#14` (`Android Dropper`) and Task `#15` (`NemesIIS Autohunt`) side by side to see how REartex's agent harness, visual PoC pipeline, and reporting skills progressed from pre-`v1.0.0` to `v1.4.0` (across `v1.0.0` → `v1.4.0`). Because the two tasks differ in platform and scope (single Android sample vs. Windows/IIS campaign), this is an illustration of harness and workflow maturity rather than a controlled benchmark on the same binary:
 
-| Dimension | `#14` Android Dropper (`sample.apk`) · `2026-12-05..07` (pre-`v1.0.0`) | `#15` NemesIIS Autohunt (`CVE-2026-142748`) · `2026-12-18` (post-`v1.3.0` / `main`) |
+| Dimension | `#14` Android Dropper (`sample.apk`) · `2026-12-05..07` (pre-`v1.0.0`) | `#15` NemesIIS Autohunt (`CVE-2026-142748`) · `2026-12-18` (`v1.4.0`) |
 | --- | --- | --- |
 | PoC & visuals | 6 long `jadx` captures combining multiple behaviors | 30 focused, headerless visuals (`reartex_viewer`, `report_snippet` with highlights/callouts, `report_world-map`) |
 | Symbol renaming & sync | 0 `re_task_symbol_overrides` (18 annotations) | 108 `re_task_symbol_overrides` synced with IDA/viewer (19 annotations) |
@@ -43,7 +43,7 @@ You can open Task `#14` (`Android Dropper`) and Task `#15` (`NemesIIS Autohunt`)
 | Flow diagrams | `Execution Flow` only (8 stages) | Decoupled `Execution Flow` (13 stages) + `Report Flow` (10 stages, 3 swimlane zones) |
 | Asset pinning & delivery | Originally empty `approved_assets` *(7 digests pinned when packaging)* | 31 pre-pinned `approved_assets` (`report_flow.png` + 30 PoCs); audit tables kept out of client prose |
 
-| `#14` Flow (pre-`v1.0.0`, single-zone linear) | `#15` Report Flow (post-`v1.3.0`, 3-zone swimlane) |
+| `#14` Flow (pre-`v1.0.0`, single-zone linear) | `#15` Report Flow (`v1.4.0`, 3-zone swimlane) |
 | :---: | :---: |
 | [<img src="../../docs/images/reartex/report-flow.png" width="460" alt="Task 14 single-zone linear Android Dropper infection flow">](../../docs/images/reartex/report-flow.png) | [<img src="../../docs/images/reartex/report-flow-nemesiis.png" width="460" alt="Task 15 three-zone swimlane NemesIIS Autohunt report flow">](../../docs/images/reartex/report-flow-nemesiis.png) |
 
