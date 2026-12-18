@@ -354,6 +354,7 @@ type AnalysisRecord struct {
 
 // Symbol represents an extracted function, symbol, string, import/export, or unwind entry.
 type Symbol struct {
+	UnsyncedIDBOpsCount int `json:"unsynced_idb_ops_count,omitempty"` // Display only, never persisted.
 	ID            int64          `json:"id"`
 	ArtifactID    int64          `json:"artifact_id"`
 	AnalysisID    *int64         `json:"analysis_id,omitempty"`
@@ -548,7 +549,7 @@ type IDBOp struct {
 	ID            int64     `json:"id"`
 	TaskID        int64     `json:"task_id"`
 	ArtifactID    int64     `json:"artifact_id"`
-	OpKind        string    `json:"op_kind"` // rename_symbol | rename_lvar | retype_symbol | retype_lvar | set_comment | patch_bytes | undefine | make_code | make_func | make_data | make_offset | make_string
+	OpKind        string    `json:"op_kind"` // rename_symbol | rename_lvar | retype_symbol | retype_lvar | set_comment | patch_bytes | undefine | make_code | make_func | make_data | make_offset | make_string | define_type | set_num_format
 	VA            uint64    `json:"va"`
 	FuncVA        *uint64   `json:"func_va,omitempty"`
 	SymbolID      *int64    `json:"symbol_id,omitempty"`
@@ -578,12 +579,16 @@ type IDBOpInput struct {
 	Note       string `json:"note,omitempty"`
 }
 
-// IDBMutateResponse returns persisted ops, IDB sync status, and refreshed symbol state.
+// IDBMutateResponse returns persisted ops, honest IDB sync status, and refreshed symbol state.
+// SyncedToIDB is true only when the .i64 saved AND every op succeeded AND refreshed symbols persisted.
 type IDBMutateResponse struct {
 	Ops           []IDBOp   `json:"ops"`
 	LedgerUpdated bool      `json:"ledger_updated,omitempty"`
 	SyncedToIDB   bool      `json:"synced_to_idb"`
+	SyncedCount   int       `json:"synced_count"`
+	TotalCount    int       `json:"total_count"`
 	IDBWarning    string    `json:"idb_warning,omitempty"`
+	Warnings      []string  `json:"warnings,omitempty"`
 	Symbols       []*Symbol `json:"symbols,omitempty"`
 	LinearWindow  string    `json:"linear_window,omitempty"`
 }

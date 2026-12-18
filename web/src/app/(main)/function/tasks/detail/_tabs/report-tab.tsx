@@ -261,6 +261,12 @@ export function ReportTab({
     message: string;
     issues: Array<{ kind: string; line?: number; ref?: string; message: string }>;
   } | null>(null);
+  const citationAlertRef = React.useRef<HTMLDivElement | null>(null);
+  React.useEffect(() => {
+    if (citationAlert && typeof citationAlertRef.current?.scrollIntoView === "function") {
+      citationAlertRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [citationAlert]);
   const [draftPreview, setDraftPreview] = React.useState<{
     taskId: string;
     language: "vi" | "en";
@@ -808,23 +814,23 @@ export function ReportTab({
     });
   }, []);
 
-  const previewClientMd = React.useMemo(() => {
-    if (!clientMd) return "";
-    return clientMd.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (full, alt, target) => {
-      const clean = String(target).trim();
-      const base = clean.split("/").pop() || clean;
-      if (
-        (base === "flow.png" || base === "flow.svg" || base === "report_flow.png" || base === "report_flow.svg") &&
-        flowSvgBlobUrl
-      ) {
-        return `![${alt}](${flowSvgBlobUrl})`;
+  const previewImageUrls = React.useMemo(() => {
+    const urls = new Map<string, string>();
+    const add = (name: string, url: string) => {
+      urls.set("assets/" + name, url);
+      urls.set(name, url); // Older drafts used bare filenames.
+    };
+    for (const [name, url] of Object.entries(pocUrls)) add(name, url);
+    if (flowSvgBlobUrl) {
+      add("flow.svg", flowSvgBlobUrl);
+      add("flow.png", flowSvgBlobUrl);
+      if (hasReportFlow) {
+        add("report_flow.svg", flowSvgBlobUrl);
+        add("report_flow.png", flowSvgBlobUrl);
       }
-      if (pocUrls[base]) {
-        return `![${alt}](${pocUrls[base]})`;
-      }
-      return full;
-    });
-  }, [clientMd, flowSvgBlobUrl, pocUrls]);
+    }
+    return urls;
+  }, [flowSvgBlobUrl, hasReportFlow, pocUrls]);
 
   async function copy(text: string) {
     if (!text) return;
@@ -1892,7 +1898,7 @@ export function ReportTab({
             )}
 
             {citationAlert && (
-              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+              <div ref={citationAlertRef} className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="space-y-1">
                     <div className="flex items-center gap-1.5 font-semibold text-destructive">
@@ -1923,7 +1929,7 @@ export function ReportTab({
                   </div>
                 </div>
                 {citationAlert.issues.length > 0 && (
-                  <ul className="mt-2 space-y-1 font-mono text-[11px] text-foreground">
+                  <ul className="mt-2 max-h-44 space-y-1 overflow-y-auto rounded bg-background/60 p-2 font-mono text-[11px] text-foreground">
                     {citationAlert.issues.map((iss, idx) => (
                       <li key={`${iss.kind}-${iss.line ?? 0}-${idx}`} className="flex flex-wrap items-center gap-1.5">
                         {iss.line ? (
@@ -2080,8 +2086,8 @@ export function ReportTab({
               )}
               {clientView !== "edit" && (
                 <div className="max-h-[58vh] overflow-auto rounded-md border bg-background p-4">
-                  {previewClientMd ? (
-                    <Markdown text={previewClientMd} />
+                  {clientMd ? (
+                    <Markdown text={clientMd} imageUrls={previewImageUrls} />
                   ) : (
                     <div className="py-12 text-center text-xs text-muted-foreground">
                       {t("No client report draft yet. Populate IOCs / C2 / Flow / PoCs and click 'Draft from Dossier'.")}

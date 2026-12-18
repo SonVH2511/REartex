@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -47,10 +48,24 @@ const components: Components = {
   td: ({ node, ...p }) => <td className="border border-border px-2 py-1 align-top" {...p} />,
 };
 
-export function Markdown({ text }: { text: string }) {
+export function Markdown({ text, imageUrls }: { text: string; imageUrls?: ReadonlyMap<string, string> }) {
+  // Resolve local images after Markdown's URL filtering. Only the caller can
+  // supply object URLs, never the Markdown itself.
+  const renderers = useMemo<Components>(() => {
+    if (!imageUrls) return components;
+    const img: Components["img"] = ({ node, src, alt, ...props }) => {
+      const path = typeof src === "string" ? src.replace(/^\.\//, "") : "";
+      const localUrl = imageUrls.get(path);
+      if (!localUrl && (!path || path.startsWith("assets/"))) {
+        return <span className="text-muted-foreground">{alt || path}</span>;
+      }
+      return <img {...props} src={localUrl || src} alt={alt ?? ""} />;
+    };
+    return { ...components, img };
+  }, [imageUrls]);
   return (
     <div className="min-w-0 space-y-1.5 text-sm [&>*:first-child]:mt-0">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={renderers}>
         {text}
       </ReactMarkdown>
     </div>

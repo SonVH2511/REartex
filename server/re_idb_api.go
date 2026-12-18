@@ -49,6 +49,10 @@ func shouldMarkIDBOpSynced(idbSaved, opOK bool) bool {
 	return idbSaved && opOK
 }
 
+func shouldMarkBatchSynced(idbSaved bool, total, syncedCount, upsertErrors int) bool {
+	return idbSaved && total > 0 && syncedCount == total && upsertErrors == 0
+}
+
 func invalidateRESymbolNameCache(taskID, aid int64) {
 	reSymNameCache.Delete(symNameCacheKey{taskID: taskID, artifactID: aid})
 }
@@ -266,7 +270,8 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 		switch kind {
 		case "rename_symbol", "rename_lvar", "retype_symbol", "retype_lvar",
 			"set_comment", "patch_bytes", "undefine", "make_code", "make_func",
-			"make_data", "make_offset", "make_string":
+			"make_data", "make_offset", "make_string",
+			"define_type", "set_num_format":
 		default:
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("ops[%d]: unsupported op_kind: %s", idx, in.OpKind))
 			return
@@ -284,6 +289,8 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 			if symObj, sErr := pg.GetRESymbol(taskID, aid, in.SymbolID); sErr == nil && symObj != nil && symObj.VA != nil {
 				va = *symObj.VA
 			}
+		} else if kind == "define_type" {
+			va = 0
 		} else {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("ops[%d]: va or symbol_id is required", idx))
 			return
@@ -440,6 +447,20 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 			if op.NewValue == "" {
 				op.NewValue = "ascii"
 			}
+		case "define_type":
+			if op.NewValue == "" {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("ops[%d]: new_value (C type declaration) is required for define_type", idx))
+				return
+			}
+		case "set_num_format":
+			fmtKind := strings.ToLower(strings.TrimSpace(op.NewValue))
+			switch fmtKind {
+			case "char", "hex", "dec", "bin", "oct", "default":
+				op.NewValue = fmtKind
+			default:
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("ops[%d]: new_value must be one of char|hex|dec|bin|oct|default", idx))
+				return
+			}
 		}
 
 		toInsert = append(toInsert, op)
@@ -456,6 +477,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 	resp := re.IDBMutateResponse{
 		Ops:           persisted,
 		LedgerUpdated: true,
+		TotalCount:    len(persisted),
 	}
 
 	var managedTargets []*re.Symbol
@@ -478,6 +500,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	idbSaved := false
 	if isManagedArtifact {
 		// Instant task-scoped managed source overlay (~1ms, zero external decompiler relaunch).
 		allActive, _ := pg.ListActiveREIDBOpsAsc(taskID, aid)
@@ -486,6 +509,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 			persisted[idx].SyncedToIDB = true
 		}
 		resp.SyncedToIDB = true
+		resp.SyncedCount = len(persisted)
 		for _, symObj := range managedTargets {
 			re.ApplyManagedSourceOverlay(symObj, allActive)
 			pg.EnrichRESymbol(taskID, art, symObj)
@@ -499,31 +523,66 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 		mutRes, mErr := re.ApplyIDBOpsForTask(r.Context(), blobPath, taskID, persisted, "")
 		if mErr != nil {
 			resp.IDBWarning = mErr.Error()
+			resp.Warnings = []string{mErr.Error()}
 		} else {
-			resp.SyncedToIDB = mutRes.Saved
+			idbSaved = mutRes.Saved
+			var allWarnings []string
 			if mutRes.SaveError != "" {
-				resp.IDBWarning = mutRes.SaveError
+				allWarnings = append(allWarnings, mutRes.SaveError)
 			} else if !mutRes.Saved {
-				resp.IDBWarning = "IDA database was not saved; operations remain pending sync"
+				allWarnings = append(allWarnings, "IDA database was not saved; operations remain pending sync")
 			}
-			var opWarnings []string
+			allWarnings = append(allWarnings, mutRes.Warnings...)
+			resByID := make(map[int64]int, len(mutRes.Results))
 			for idx, rItem := range mutRes.Results {
-				if shouldMarkIDBOpSynced(mutRes.Saved, rItem.OK) && idx < len(persisted) {
-					_ = pg.MarkREIDBOpSynced(persisted[idx].ID, true)
-					persisted[idx].SyncedToIDB = true
-				} else if rItem.Error != "" {
-					opWarnings = append(opWarnings, fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error))
+				if rItem.ID != 0 {
+					resByID[rItem.ID] = idx
 				}
 			}
-			if len(opWarnings) > 0 && resp.IDBWarning == "" {
-				resp.IDBWarning = strings.Join(opWarnings, "; ")
+			syncedCount := 0
+			for idx := range persisted {
+				op := &persisted[idx]
+				rIdx := -1
+				if mapped, ok := resByID[op.ID]; ok {
+					rIdx = mapped
+				} else if idx < len(mutRes.Results) {
+					rIdx = idx
+				}
+				if rIdx < 0 {
+					allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: missing IDA result", op.OpKind, op.VA))
+					continue
+				}
+				rItem := mutRes.Results[rIdx]
+				if shouldMarkIDBOpSynced(mutRes.Saved, rItem.OK) {
+					if mErr := pg.MarkREIDBOpSynced(op.ID, true); mErr != nil {
+						allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: mark synced failed: %v", op.OpKind, op.VA, mErr))
+					} else {
+						op.SyncedToIDB = true
+						syncedCount++
+					}
+				} else if rItem.Error != "" {
+					allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error))
+				} else if mutRes.Saved {
+					allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: operation rejected by IDA", rItem.OpKind, rItem.VA))
+				}
 			}
 
 			// Persist refreshed Hex-Rays pseudocode + disasm + name + signature into task-scoped overrides
 			// (never mutate shared baseline re_symbols across tasks sharing the same binary SHA-256).
+			upsertErrors := 0
 			if mutRes.Saved {
 				for _, refreshed := range mutRes.Symbols {
-					if up, uErr := pg.UpsertRESymbolOverrideForTask(taskID, aid, refreshed); uErr == nil && up != nil {
+					up, uErr := pg.UpsertRESymbolOverrideForTask(taskID, aid, refreshed)
+					if uErr != nil {
+						upsertErrors++
+						vaHex := uint64(0)
+						if refreshed.VA != nil {
+							vaHex = *refreshed.VA
+						}
+						allWarnings = append(allWarnings, fmt.Sprintf("refresh symbol 0x%x failed: %v", vaHex, uErr))
+						continue
+					}
+					if up != nil {
 						pg.EnrichRESymbol(taskID, art, up)
 						if compact {
 							// DB already persisted full refreshed pseudocode/disasm; omit bulky bodies from HTTP response.
@@ -536,12 +595,18 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			resp.SyncedCount = syncedCount
+			resp.SyncedToIDB = shouldMarkBatchSynced(mutRes.Saved, len(persisted), syncedCount, upsertErrors)
+			if len(allWarnings) > 0 {
+				resp.Warnings = allWarnings
+				resp.IDBWarning = strings.Join(allWarnings, "; ")
+			}
 		}
 	}
 
 	// Even when .i64 didn't exist or failed to save (native only — managed uses overlay on read),
 	// persist rename/retype strictly into task-scoped overrides so sibling tasks stay isolated.
-	if !resp.SyncedToIDB && !isManagedArtifact {
+	if !idbSaved && !isManagedArtifact {
 		for _, op := range persisted {
 			if op.OpKind == "rename_symbol" && op.NewValue != "" {
 				_ = pg.UpsertRESymbolFieldOverrideForTask(taskID, aid, op.VA, op.NewValue, "")
@@ -667,12 +732,12 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 	case "set_comment":
 		restoreCmt := ""
 		for i := len(remainingOps) - 1; i >= 0; i-- {
-			if remainingOps[i].OpKind == "set_comment" && remainingOps[i].VA == op.VA {
+			if remainingOps[i].OpKind == "set_comment" && remainingOps[i].VA == op.VA && remainingOps[i].TargetName == op.TargetName {
 				restoreCmt = remainingOps[i].NewValue
 				break
 			}
 		}
-		inverse = &re.IDBOp{OpKind: "set_comment", VA: op.VA, FuncVA: op.FuncVA, NewValue: restoreCmt}
+		inverse = &re.IDBOp{OpKind: "set_comment", VA: op.VA, FuncVA: op.FuncVA, TargetName: op.TargetName, NewValue: restoreCmt}
 	case "undefine":
 		inverse = &re.IDBOp{OpKind: "make_code", VA: op.VA, FuncVA: op.FuncVA}
 	case "make_code":
@@ -699,6 +764,8 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 	}
 	if managedSym != nil && re.IsManagedSource(managedSym.Source) {
 		resp.SyncedToIDB = true
+		resp.TotalCount = 1
+		resp.SyncedCount = 1
 		re.ApplyManagedSourceOverlay(managedSym, remainingOps)
 		pg.EnrichRESymbol(taskID, art, managedSym)
 		if compact {
@@ -706,23 +773,45 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 			managedSym.Pseudocode = ""
 		}
 		resp.Symbols = append(resp.Symbols, managedSym)
+	} else if !op.SyncedToIDB {
+		// Never synced to IDA; ledger revert alone is complete (still refresh field overrides below).
+		resp.SyncedToIDB = true
+		resp.TotalCount = 1
+		resp.SyncedCount = 1
 	} else if inverse != nil && s.m.REBlobs() != nil {
 		if bp, bErr := s.m.REBlobs().BlobPath(art.SHA256); bErr == nil {
 			if mutRes, mErr := re.ApplyIDBOpsForTask(r.Context(), bp, taskID, []re.IDBOp{*inverse}, ""); mErr != nil {
 				resp.IDBWarning = mErr.Error()
+				resp.Warnings = []string{mErr.Error()}
+				resp.TotalCount = 1
 			} else {
-				resp.SyncedToIDB = mutRes.Saved
+				var allWarnings []string
 				if mutRes.SaveError != "" {
-					resp.IDBWarning = mutRes.SaveError
+					allWarnings = append(allWarnings, mutRes.SaveError)
+				} else if !mutRes.Saved {
+					allWarnings = append(allWarnings, "IDA database was not saved; revert remains pending sync")
 				}
+				allWarnings = append(allWarnings, mutRes.Warnings...)
+				okCount := 0
 				for _, rItem := range mutRes.Results {
-					if !rItem.OK && rItem.Error != "" && resp.IDBWarning == "" {
-						resp.IDBWarning = fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error)
+					if rItem.OK {
+						okCount++
+					} else if rItem.Error != "" {
+						allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error))
+					} else {
+						allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: revert rejected by IDA", rItem.OpKind, rItem.VA))
 					}
 				}
+				upsertErrors := 0
 				if mutRes.Saved {
 					for _, refreshed := range mutRes.Symbols {
-						if up, uErr := pg.UpsertRESymbolOverrideForTask(taskID, aid, refreshed); uErr == nil && up != nil {
+						up, uErr := pg.UpsertRESymbolOverrideForTask(taskID, aid, refreshed)
+						if uErr != nil {
+							upsertErrors++
+							allWarnings = append(allWarnings, fmt.Sprintf("refresh symbol failed: %v", uErr))
+							continue
+						}
+						if up != nil {
 							pg.EnrichRESymbol(taskID, art, up)
 							if compact {
 								up.Disasm = ""
@@ -734,10 +823,20 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+				resp.TotalCount = 1
+				resp.SyncedCount = 0
+				if mutRes.Saved && okCount == 1 {
+					resp.SyncedCount = 1
+				}
+				resp.SyncedToIDB = shouldMarkBatchSynced(mutRes.Saved, 1, resp.SyncedCount, upsertErrors)
+				if len(allWarnings) > 0 {
+					resp.Warnings = allWarnings
+					resp.IDBWarning = strings.Join(allWarnings, "; ")
+				}
 			}
 		}
 	}
-	if !resp.SyncedToIDB && (managedSym == nil || !re.IsManagedSource(managedSym.Source)) {
+	if (!resp.SyncedToIDB || !op.SyncedToIDB) && (managedSym == nil || !re.IsManagedSource(managedSym.Source)) {
 		switch op.OpKind {
 		case "rename_symbol":
 			prevName := ""

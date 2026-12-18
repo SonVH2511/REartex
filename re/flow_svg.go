@@ -18,11 +18,28 @@ import (
 
 // FlowSVGRenderVersion stamps rendered SVG output so cached DB SVGs from older
 // renderer builds automatically refresh without manual re-save.
-const FlowSVGRenderVersion = "reartex-flow-svg:v3"
+const FlowSVGRenderVersion = "reartex-flow-svg:v4"
+
+// FlowSVGClientRenderVersion stamps client-facing SVGs rendered without internal evidence badges.
+const FlowSVGClientRenderVersion = FlowSVGRenderVersion + ":client"
+
+// FlowRenderOptions controls optional visual presentation settings when rendering a FlowGraph.
+type FlowRenderOptions struct {
+	HideEvidenceBadges bool
+}
 
 // IsCurrentFlowSVG reports whether svg was produced by the current renderer version.
 func IsCurrentFlowSVG(svg string) bool {
-	return strings.Contains(svg, FlowSVGRenderVersion)
+	return IsCurrentFlowSVGWithOptions(svg, FlowRenderOptions{})
+}
+
+// IsCurrentFlowSVGWithOptions reports whether svg matches the current renderer version for opts.
+func IsCurrentFlowSVGWithOptions(svg string, opts FlowRenderOptions) bool {
+	ver := FlowSVGRenderVersion
+	if opts.HideEvidenceBadges {
+		ver = FlowSVGClientRenderVersion
+	}
+	return strings.Contains(svg, "<!-- "+ver+" -->")
 }
 
 // Canonical malware-report-flow style tokens (skills/malware-report-flow/assets/style-tokens.json).
@@ -243,6 +260,12 @@ func buildRoundedPolylinePath(pts [][2]float64, radius float64) string {
 // 1920x1080 SVG strictly adhering to the malware-report-flow visual contract
 // (white/mint/black palette with tiny red accents, English concise labels, no dark theme).
 func RenderFlowGraphSVG(fg FlowGraph) string {
+	return RenderFlowGraphSVGWithOptions(fg, FlowRenderOptions{})
+}
+
+// RenderFlowGraphSVGWithOptions renders fg into SVG with optional presentation controls
+// (such as hiding internal evidence_refs badges on client-facing Report Flow diagrams).
+func RenderFlowGraphSVGWithOptions(fg FlowGraph, opts FlowRenderOptions) string {
 	title := strings.TrimSpace(fg.Title)
 	if title == "" {
 		title = "Infection Flow"
@@ -273,6 +296,10 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		if st.Step > maxStep {
 			maxStep = st.Step
 		}
+		var evRefs []string
+		if !opts.HideEvidenceBadges {
+			evRefs = st.EvidenceRefs
+		}
 		cards = append(cards, cardItem{
 			id:           st.ID,
 			step:         st.Step,
@@ -284,7 +311,7 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			technique:    st.Technique,
 			details:      st.Details,
 			substeps:     st.Substeps,
-			evidenceRefs: st.EvidenceRefs,
+			evidenceRefs: evRefs,
 			status:       st.Status,
 			rowHint:      st.Row,
 		})
@@ -299,9 +326,13 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 				capZone = topo.Zones[len(topo.Zones)-1]
 			}
 		}
+		capStep := 0
+		if maxStep > 0 {
+			capStep = maxStep + 1
+		}
 		cards = append(cards, cardItem{
 			id:           capCardID,
-			step:         maxStep + 1,
+			step:         capStep,
 			title:        "Capabilities",
 			zone:         capZone,
 			isCapCard:    true,
@@ -467,30 +498,39 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 				continue
 			}
 			gx := 56.0
-			if cnt <= 2 {
-				gx = 84.0
-			} else if cnt == 3 {
-				gx = 66.0
+			if cnt <= 3 {
+				// Leave enough room for two lines of readable connector text.
+				gx = 122.0
 			}
 			usableW := contentW - float64(cnt-1)*gx
 			cardW := math.Min(usableW/float64(cnt), 460.0)
 			if cnt == 1 {
 				cardW = math.Min(usableW, 560.0)
 			}
-			// Position cards inside the lane proportionally to their DAG depth when sparse.
+			// Position cards inside the lane proportionally to their DAG depth when sparse,
+			// reserving space for all remaining cards to the right so cards NEVER overlap.
 			cy := ly + (laneH-cardH)/2
 			if maxCardDepth > 0 && cnt < maxCardDepth+1 && cnt <= 3 {
 				slotW := (contentW - cardW) / float64(maxCardDepth)
 				prevRight := contentLeft - gx
-				for _, cardIdx := range rw {
+				for i, cardIdx := range rw {
 					cid := cards[cardIdx].id
 					d := depthOf[cid]
-					x := contentLeft + float64(d)*slotW
-					if x < prevRight+gx {
-						x = prevRight + gx
+					minX := contentLeft
+					if i > 0 {
+						minX = prevRight + gx
 					}
-					if x+cardW > contentLeft+contentW {
-						x = contentLeft + contentW - cardW
+					rem := cnt - i
+					maxX := contentLeft + contentW - float64(rem)*cardW - float64(rem-1)*gx
+					if maxX < minX {
+						maxX = minX
+					}
+					x := contentLeft + float64(d)*slotW
+					if x < minX {
+						x = minX
+					}
+					if x > maxX {
+						x = maxX
 					}
 					rects[cid] = svgRect{x: x, y: cy, w: cardW, h: cardH}
 					prevRight = x + cardW
@@ -751,7 +791,11 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
-	fmt.Fprintf(&b, "<!-- %s -->\n", FlowSVGRenderVersion)
+	renderVer := FlowSVGRenderVersion
+	if opts.HideEvidenceBadges {
+		renderVer = FlowSVGClientRenderVersion
+	}
+	fmt.Fprintf(&b, "<!-- %s -->\n", renderVer)
 	fmt.Fprintf(&b, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">`+"\n")
 	b.WriteString(`<defs>
   <style>
@@ -766,8 +810,7 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
     .body-txt-sm { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 500; font-size: 16px; fill: #202124; }
     .mono-txt { font-family: "Consolas", "Cascadia Mono", "Courier New", monospace; font-weight: 600; font-size: 15.5px; fill: #202124; }
     .mono-txt-sm { font-family: "Consolas", "Cascadia Mono", "Courier New", monospace; font-weight: 600; font-size: 14px; fill: #202124; }
-    .edge-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 13.5px; fill: #202124; }
-    .edge-lbl-sm { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 11px; fill: #202124; }
+    .edge-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; fill: #202124; }
     .cap-lbl { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 600; font-size: 15.5px; fill: #202124; }
     .pill-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 700; font-size: 19px; fill: #202124; }
     .note-txt { font-family: "Segoe UI", "Inter", Arial, sans-serif; font-weight: 500; font-size: 14px; fill: #5F6670; }
@@ -848,7 +891,7 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			minCardW = rc.w
 		}
 	}
-	diagramCompact := minCardW < 460 || cardH < 195
+	diagramCompact := minCardW < 430 || cardH < 195
 
 	allCardRects := make([]svgRect, 0, len(cards))
 	for i, c := range cards {
@@ -919,12 +962,15 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		// Card body: Left crisp vector icon + Right structured rows strictly inside rc.w & rc.h
 		bodyTop := headerBottom + 10
 		bodyBottom := rc.y + rc.h - 14
+		if len(c.evidenceRefs) > 0 {
+			bodyBottom = rc.y + rc.h - 40
+		}
 		bodyH := math.Max(bodyBottom-bodyTop, 40)
 
 		iconScale := 0.94
 		iconX := rc.x + 26
 		contentX := rc.x + 116
-		if compact {
+		if compact || rc.w < 460 {
 			iconScale = 0.66
 			iconX = rc.x + 18
 			contentX = rc.x + 78
@@ -950,14 +996,33 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			bodyClass, bodyFS, bodyStepY = "body-txt-sm", 16.0, 22.5
 		}
 
-		curY := bodyTop + artFS
+		// Center short stacks next to the icon, leaving long stacks the full body.
+		maxDetails := 3
+		if rc.h < 185 {
+			maxDetails = 2
+		}
+		hasAction := strings.TrimSpace(c.action) != "" || strings.TrimSpace(c.technique) != ""
+		stackH := 0.0
+		if len(c.artifacts) > 0 {
+			stackH += artStepY
+		}
+		if hasAction {
+			stackH += pillStepY
+		}
+		if len(c.substeps) > 0 {
+			stackH += bodyStepY
+		}
+		for _, det := range c.details[:min(maxDetails, len(c.details))] {
+			stackH += float64(len(wrapTextToLines(det, contentMaxW-20, bodyFS, false, false, 6))) * bodyStepY
+		}
+		curY := bodyTop + artFS + math.Max(0, (bodyH-stackH)/2)
 		if len(c.artifacts) > 0 && curY <= bodyBottom {
 			artLine := strings.Join(c.artifacts, "  ·  ")
 			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
 				contentX, curY, artClass, xmlEsc(truncToWidth(artLine, contentMaxW, artFS, true, false)))
 			curY += artStepY
 		}
-		if (strings.TrimSpace(c.action) != "" || strings.TrimSpace(c.technique) != "") && curY <= bodyBottom {
+		if hasAction && curY <= bodyBottom {
 			line := strings.TrimSpace(c.action)
 			if strings.TrimSpace(c.technique) != "" {
 				if line != "" {
@@ -975,21 +1040,28 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 				contentX+5, curY, monoClass, xmlEsc(tagText))
 			curY += pillStepY
 		}
-		maxDetails := 3
-		if rc.h < 185 {
-			maxDetails = 2
+		// Spend spare height on wrapping, keeping room for later rows and the footer.
+		detailEnd := bodyBottom
+		if len(c.substeps) > 0 {
+			detailEnd -= bodyStepY
 		}
 		for di, det := range c.details {
 			if di >= maxDetails || curY > bodyBottom {
 				break
 			}
+			if strings.TrimSpace(det) == "" {
+				continue
+			}
 			// Tiny red checkmark accent for completed steps
 			fmt.Fprintf(&b, `<path d="M %.1f %.1f l 4 4 l 8 -9" fill="none" stroke="%s" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`+"\n",
 				contentX, curY-5.5, flowColorAccent)
-			detText := truncToWidth(det, contentMaxW-20, bodyFS, false, false)
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
-				contentX+19, curY, bodyClass, xmlEsc(detText))
-			curY += bodyStepY
+			later := min(len(c.details), maxDetails) - di - 1
+			lines := max(1, 1+int(math.Floor((detailEnd-curY)/bodyStepY))-later)
+			for _, line := range wrapTextToLines(det, contentMaxW-20, bodyFS, false, false, lines) {
+				fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" class="%s">%s</text>`+"\n",
+					contentX+19, curY, bodyClass, xmlEsc(line))
+				curY += bodyStepY
+			}
 		}
 
 		// Optional inline mini-step chain inside card (Substeps: a -> b -> c)
@@ -1232,13 +1304,15 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			if lbl != "" {
 				gapSpan := math.Abs(x2 - x1)
 				availW := math.Max(gapSpan-6, 40)
-				fs, cls := 13.5, "edge-lbl"
+				fs, cls := 15.0, "edge-lbl"
 				var lines []string
 				if estimateTextWidth(lbl, fs, true, false)+10 <= availW {
 					lines = []string{lbl}
 				} else {
-					fs, cls = 11.0, "edge-lbl-sm"
-					lines = wrapTextToLines(lbl, availW-6, fs, true, false, 2)
+					if availW < 85 {
+						fs = 13
+					}
+					lines = wrapTextToLines(lbl, availW-10, fs, true, false, 2)
 				}
 				maxLW := 0.0
 				for _, ln := range lines {
@@ -1337,7 +1411,7 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 			if lbl != "" {
 				segMinX, segMaxX := math.Min(x1, x2), math.Max(x1, x2)
 				segSpan := segMaxX - segMinX
-				fs, cls := 13.5, "edge-lbl"
+				fs, cls := 15.0, "edge-lbl"
 				maxLblW := math.Max(math.Min(segSpan-24, 340), 180)
 				txt := truncToWidth(lbl, maxLblW-14, fs, true, false)
 				pillW := estimateTextWidth(txt, fs, true, false) + 16
@@ -1458,8 +1532,8 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 		lineStep := sp.fontSize + 3
 		firstY := rc.y + (rc.h-float64(len(sp.lines))*lineStep)/2 + sp.fontSize*0.85
 		for li, ln := range sp.lines {
-			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="%s">%s</text>`+"\n",
-				bestX, firstY+float64(li)*lineStep, sp.className, xmlEsc(ln))
+			fmt.Fprintf(&b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="%s" font-size="%.1f">%s</text>`+"\n",
+				bestX, firstY+float64(li)*lineStep, sp.className, sp.fontSize, xmlEsc(ln))
 		}
 	}
 
@@ -1480,6 +1554,20 @@ func RenderFlowGraphSVG(fg FlowGraph) string {
 	return b.String()
 }
 
+func capabilityCaption(c FlowCapability) string {
+	if label := strings.TrimSpace(c.Label); label != "" {
+		return label
+	}
+	// Older reports can contain only a pictogram. Name it without inferring behavior.
+	name := strings.TrimSpace(strings.NewReplacer("_", " ", "-", " ").Replace(c.Icon))
+	if name == "" {
+		return "Unlabeled"
+	}
+	rs := []rune(name)
+	rs[0] = unicode.ToUpper(rs[0])
+	return string(rs)
+}
+
 func renderCapabilitiesStrip(b *strings.Builder, rc svgRect, bodyTop float64, caps []FlowCapability) {
 	if len(caps) == 0 {
 		return
@@ -1492,6 +1580,26 @@ func renderCapabilitiesStrip(b *strings.Builder, rc svgRect, bodyTop float64, ca
 	innerW := rc.w - 2*padX
 	slotW := innerW / float64(len(show))
 	availH := rc.y + rc.h - 14 - bodyTop
+	// Narrow slots make long captions unreadable. Put the caption beside its icon.
+	if slotW < 108 && innerW >= 270 && availH >= 96 {
+		rows := (len(show) + 1) / 2
+		rowH := availH / float64(rows)
+		colW := innerW / 2
+		for i, item := range show {
+			x := rc.x + padX + float64(i%2)*colW
+			cy := bodyTop + (float64(i/2)+0.5)*rowH
+			size := math.Min(rowH-4, 40)
+			fmt.Fprintf(b, `<g transform="translate(%.1f %.1f) scale(%.4f)">`, x, cy-size/2, size/48)
+			renderCapabilityIcon(b, item.Icon, 0, 0)
+			b.WriteString("</g>\n")
+			lines := wrapTextToLines(capabilityCaption(item), colW-size-14, 15.5, true, false, min(2, int(rowH/18)))
+			for j, line := range lines {
+				y := cy + 5 - 9*float64(len(lines)-1) + float64(j)*18
+				fmt.Fprintf(b, `<text x="%.1f" y="%.1f" class="cap-lbl">%s</text>`+"\n", x+size+7, y, xmlEsc(line))
+			}
+		}
+		return
+	}
 	iconY := bodyTop + math.Max((availH-86)/2, 4)
 	lblY := iconY + 66
 	if lblY > rc.y+rc.h-24 {
@@ -1510,7 +1618,7 @@ func renderCapabilitiesStrip(b *strings.Builder, rc svgRect, bodyTop float64, ca
 				sepX, iconY+4, sepX, rc.y+rc.h-18)
 		}
 		renderCapabilityIcon(b, capItem.Icon, cx-24, iconY)
-		lines := wrapTextToLines(capItem.Label, slotW-10, fontSize, true, false, 2)
+		lines := wrapTextToLines(capabilityCaption(capItem), slotW-10, fontSize, true, false, 2)
 		for li, ln := range lines {
 			fmt.Fprintf(b, `<text x="%.1f" y="%.1f" text-anchor="middle" class="cap-lbl" style="font-size:%.1fpx">%s</text>`+"\n",
 				cx, lblY+float64(li)*(fontSize+2.5), fontSize, xmlEsc(ln))
@@ -1631,6 +1739,12 @@ func renderStageIconScaled(b *strings.Builder, kind string, x, y, scale float64)
 func renderCapabilityIcon(b *strings.Builder, kind string, x, y float64) {
 	fmt.Fprintf(b, `<g transform="translate(%.1f,%.1f)">`, x, y)
 	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "globe":
+		b.WriteString(`<g fill="none" stroke="#202124" stroke-width="2.4"><circle cx="24" cy="24" r="18"/><ellipse cx="24" cy="24" rx="8" ry="18"/><path d="M6 24h36" stroke="#16996B"/></g>`)
+	case "exploit":
+		b.WriteString(`<path d="M27 4L9 27H22L20 44L39 20H26Z" fill="#FDEDEC" stroke="#D9352B" stroke-width="2.4" stroke-linejoin="round"/>`)
+	case "key":
+		b.WriteString(`<path d="M24 22a11 11 0 1 0 4 5L41 14V7H34Z" fill="none" stroke="#202124" stroke-width="2.6"/><circle cx="15" cy="33" r="3" fill="#E33325"/>`)
 	case "c2":
 		b.WriteString(`<rect x="6" y="8" width="36" height="14" rx="3" fill="#FFFFFF" stroke="#202124" stroke-width="2.2"/>`)
 		b.WriteString(`<rect x="6" y="26" width="36" height="14" rx="3" fill="#FFFFFF" stroke="#202124" stroke-width="2.2"/>`)
@@ -1663,7 +1777,7 @@ func renderCapabilityIcon(b *strings.Builder, kind string, x, y float64) {
 	case "shield", "guard", "anti_analysis", "anti-analysis":
 		b.WriteString(`<path d="M24 6 L40 13 V25 C40 35 33 41 24 44 C15 41 8 35 8 25 V13 Z" fill="#FFFFFF" stroke="#202124" stroke-width="2.2" stroke-linejoin="round"/>`)
 		b.WriteString(`<path d="M17 24 L22 29 L32 19" fill="none" stroke="#36C583" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`)
-	case "persist", "persistence", "boot":
+	case "persist", "persistence", "boot", "task":
 		b.WriteString(`<circle cx="24" cy="24" r="16" fill="#FFFFFF" stroke="#202124" stroke-width="2.2"/>`)
 		b.WriteString(`<path d="M24 14 V24 L31 28" fill="none" stroke="#E33325" stroke-width="2.4" stroke-linecap="round"/>`)
 	case "mobile", "phone", "home", "launcher":
@@ -1680,7 +1794,7 @@ func renderCapabilityIcon(b *strings.Builder, kind string, x, y float64) {
 		b.WriteString(`<path d="M5 24 C11 13 17 10 24 10 C31 10 37 13 43 24 C37 35 31 38 24 38 C17 38 11 35 5 24 Z" fill="#FFFFFF" stroke="#202124" stroke-width="2.2"/>`)
 		b.WriteString(`<circle cx="24" cy="24" r="6" fill="none" stroke="#E33325" stroke-width="2.2"/>`)
 		b.WriteString(`<circle cx="24" cy="24" r="2.4" fill="#E33325"/>`)
-	case "unpack", "decode", "decrypt", "loader":
+	case "unpack", "decode", "decrypt", "loader", "payload":
 		b.WriteString(`<polygon points="24,6 41,15 24,24 7,15" fill="#FFFFFF" stroke="#E33325" stroke-width="2.2" stroke-linejoin="round"/>`)
 		b.WriteString(`<polyline points="7,24 24,33 41,24" fill="none" stroke="#202124" stroke-width="2.2" stroke-linejoin="round"/>`)
 		b.WriteString(`<polyline points="7,33 24,42 41,33" fill="none" stroke="#202124" stroke-width="2.2" stroke-linejoin="round"/>`)

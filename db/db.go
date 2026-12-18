@@ -417,6 +417,7 @@ var builtinSkillVisibility = map[string][]string{
 	"re-vuln-audit":              {"re", "worker", "planner", "mainagent"},
 	"malware-report":             {"re", "worker", "planner", "mainagent"},
 	"malware-report-flow":        {"re", "worker", "planner", "mainagent"},
+	"threat-intelligence":        {"re", "worker", "planner", "mainagent"},
 	"patch-diff":                 {"re"},
 }
 

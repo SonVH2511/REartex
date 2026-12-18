@@ -285,7 +285,6 @@ export function REPoCCaptureDialog({
   const [evidenceRef, setEvidenceRef] = React.useState("");
   const [deobfuscated, setDeobfuscated] = React.useState(false);
   const [lightTheme, setLightTheme] = React.useState(true);
-  const [showHeader, setShowHeader] = React.useState(false);
   const [includeStickyScope, setIncludeStickyScope] = React.useState(true);
   const [stripOverlayMeta, setStripOverlayMeta] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
@@ -307,17 +306,11 @@ export function REPoCCaptureDialog({
       ? Math.max(clampedStart, Math.min(endLine, clampedStart + MAX_POC_CAPTURE_LINES - 1, allLines.length))
       : 0;
 
-  const headerLabel = React.useMemo(() => {
-    if (!showHeader) return undefined;
-    const clean = [symbolName, !symbolName ? artifactName : undefined].filter(Boolean).join(" · ");
-    return clean || undefined;
-  }, [showHeader, symbolName, artifactName]);
-
   const hasLines = allLines.length > 0 && clampedEnd >= clampedStart;
   const selectedLineCount = hasLines ? clampedEnd - clampedStart + 1 : 0;
   // Estimate rendered Word height at full 6.4" printable width (matches REPoCFrame lineHeight @ 1160px).
   const estLineHeightPx = selectedLineCount >= 80 ? 16.5 : selectedLineCount >= 56 ? 17.5 : 18.5;
-  const estFrameHeightPx = (showHeader ? 28 : 0) + (includeStickyScope && clampedStart > 1 ? 26 : 0) + 14 + selectedLineCount * estLineHeightPx;
+  const estFrameHeightPx = (includeStickyScope && clampedStart > 1 ? 26 : 0) + 14 + selectedLineCount * estLineHeightPx;
   const estWordHeightIn = Math.round(((6.4 * estFrameHeightPx) / 1160) * 10) / 10;
   const isTallForWord = estWordHeightIn > 5.4;
 
@@ -344,8 +337,6 @@ export function REPoCCaptureDialog({
             theme,
             include_sticky_scope: includeStickyScope,
             strip_overlay_meta: stripOverlayMeta,
-            show_header: showHeader,
-            header: headerLabel,
             title: cleanTitle,
             behavior_group: behaviorGroup,
             source_tool: sourceTool || "reartex_viewer",
@@ -372,7 +363,6 @@ export function REPoCCaptureDialog({
           theme,
           includeStickyScope,
           stripOverlayMeta,
-          header: headerLabel,
           symbolKinds: kindMap,
         });
         if (!dataUrl) {
@@ -502,14 +492,6 @@ export function REPoCCaptureDialog({
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
                     type="checkbox"
-                    checked={showHeader}
-                    onChange={(e) => setShowHeader(e.target.checked)}
-                  />
-                  <span>{t("Tab header")}</span>
-                </label>
-                <label className="flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
                     checked={stripOverlayMeta}
                     onChange={(e) => setStripOverlayMeta(e.target.checked)}
                   />
@@ -550,8 +532,6 @@ export function REPoCCaptureDialog({
                 theme={theme}
                 includeStickyScope={includeStickyScope}
                 stripOverlayMeta={stripOverlayMeta}
-                showHeader={showHeader}
-                header={headerLabel}
                 symbolKinds={kindMap}
                 fluid
               />

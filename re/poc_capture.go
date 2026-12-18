@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -97,8 +98,18 @@ func LoopbackBaseURLFromAddr(addr string) string {
 	}
 }
 
+// PoCCallout marks a single line inside a captured PoC with a subtle inline arrow note
+// (e.g. "← creates scheduled task") so readers immediately spot the proving operation.
+type PoCCallout struct {
+	Line  int    `json:"line"`
+	Label string `json:"label"`
+	Tone  string `json:"tone,omitempty"` // amber (default) | red | green | blue
+}
+
 // PoCCapturePayload mirrors the JSON contract accepted by `window.__renderPoC` on `/poc-render`.
 type PoCCapturePayload struct {
+	SnippetLanguage    string            `json:"snippet_language,omitempty"`
+	WorldMap           *ReportMap        `json:"world_map,omitempty"`
 	Code               string            `json:"code"`
 	Language           string            `json:"language"`
 	SymbolName         string            `json:"symbol_name,omitempty"`
@@ -110,7 +121,54 @@ type PoCCapturePayload struct {
 	ShowHeader         bool              `json:"show_header"`
 	Header             string            `json:"header,omitempty"`
 	WidthPx            int               `json:"width_px,omitempty"`
+	AutoWidth          bool              `json:"auto_width,omitempty"`
+	HighlightLines     []int             `json:"highlight_lines,omitempty"`
+	Callouts           []PoCCallout      `json:"callouts,omitempty"`
 	SymbolKinds        map[string]string `json:"symbol_kinds,omitempty"`
+}
+
+// NormalizePoCAnnotations filters highlight lines and inline callouts strictly to
+// [startLine, endLine], deduplicates lines, trims labels (max 96 runes), and normalizes tone.
+func NormalizePoCAnnotations(highlight []int, callouts []PoCCallout, startLine, endLine int) ([]int, []PoCCallout) {
+	var normLines []int
+	if len(highlight) > 0 {
+		seen := make(map[int]bool, len(highlight))
+		for _, ln := range highlight {
+			if ln < startLine || ln > endLine || seen[ln] {
+				continue
+			}
+			seen[ln] = true
+			normLines = append(normLines, ln)
+		}
+		sort.Ints(normLines)
+	}
+	var normCallouts []PoCCallout
+	if len(callouts) > 0 {
+		seenLine := make(map[int]bool, len(callouts))
+		for _, c := range callouts {
+			if c.Line < startLine || c.Line > endLine || seenLine[c.Line] {
+				continue
+			}
+			lbl := strings.Join(strings.Fields(strings.TrimSpace(c.Label)), " ")
+			if lbl == "" {
+				continue
+			}
+			rs := []rune(lbl)
+			if len(rs) > 96 {
+				lbl = string(rs[:95]) + "…"
+			}
+			tone := strings.ToLower(strings.TrimSpace(c.Tone))
+			switch tone {
+			case "red", "green", "blue", "amber":
+			default:
+				tone = "amber"
+			}
+			seenLine[c.Line] = true
+			normCallouts = append(normCallouts, PoCCallout{Line: c.Line, Label: lbl, Tone: tone})
+		}
+		sort.Slice(normCallouts, func(i, j int) bool { return normCallouts[i].Line < normCallouts[j].Line })
+	}
+	return normLines, normCallouts
 }
 
 // ValidatePoCLineRange enforces a strictly valid, contiguous 1-based line range within `totalLines`.
@@ -354,22 +412,35 @@ func RenderPoCToPNG(ctx context.Context, payload PoCCapturePayload, renderBaseUR
 		return nil, 0, 0, errors.New("render base URL must be loopback HTTP")
 	}
 
-	if payload.Language != "asm" {
+	if payload.Language != "asm" && payload.Language != "snippet" && payload.Language != "world-map" {
 		payload.Language = "pseudocode"
 	}
 	if payload.Theme != "dark" {
 		payload.Theme = "light"
 	}
-	if payload.WidthPx <= 0 {
-		payload.WidthPx = 1160
-	} else if payload.WidthPx < 720 {
-		payload.WidthPx = 720
-	} else if payload.WidthPx > 1600 {
-		payload.WidthPx = 1600
+	if payload.AutoWidth {
+		if payload.WidthPx > 0 {
+			if payload.WidthPx < 560 {
+				payload.WidthPx = 560
+			} else if payload.WidthPx > 1600 {
+				payload.WidthPx = 1600
+			}
+		}
+	} else {
+		if payload.WidthPx <= 0 {
+			payload.WidthPx = 1160
+		} else if payload.WidthPx < 720 {
+			payload.WidthPx = 720
+		} else if payload.WidthPx > 1600 {
+			payload.WidthPx = 1600
+		}
 	}
-	if !payload.ShowHeader {
-		payload.Header = ""
+	if payload.StartLine > 0 && payload.EndLine >= payload.StartLine {
+		payload.HighlightLines, payload.Callouts = NormalizePoCAnnotations(payload.HighlightLines, payload.Callouts, payload.StartLine, payload.EndLine)
 	}
+	// Keep rendered PoC frames focused strictly on content (no synthetic top header strip).
+	payload.ShowHeader = false
+	payload.Header = ""
 
 	scriptPath := findHelperScript(scriptDir, "render_poc_png.py")
 	if scriptPath == "" {

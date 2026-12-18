@@ -526,3 +526,16 @@ WHERE task_id = $1 AND artifact_id = $2 AND name <> ''`, taskID, artifactID)
 	}
 	return out, nil
 }
+
+// ApplyNativeDisplayOps runs only on request-local symbol copies after all writes.
+func (d *DB) ApplyNativeDisplayOps(taskID, artifactID int64, sym *re.Symbol) error {
+	if sym == nil || re.IsManagedSource(sym.Source) {
+		return nil
+	}
+	ops, err := d.ListActiveREIDBOpsAsc(taskID, artifactID)
+	if err != nil {
+		return err
+	}
+	re.ApplyNativeDisplayOverlay(sym, ops)
+	return nil
+}

@@ -985,7 +985,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Group:          "Malware Intelligence & Client Report",
 			Method:         "POST",
 			Path:           "/api/tasks/{id}/re/client-report/citations/render",
-			Summary:        "Convert internal refs (fact:N, finding:N, src:N, claim:N) into readable [1], [2] footnotes plus a backward-traceable reference table",
+			Summary:        "Convert internal refs (fact:N, finding:N, src:N, claim:N) into readable [1], [2] footnotes (style=client for clean source+URL table stripping internal refs, or style=audit for full 5-column traceability table)",
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{
 				"markdown": oaStr("Rendered Markdown with readable citations"),
@@ -1108,10 +1108,11 @@ All RE endpoints (` + "`/import`" + `, ` + "`/annotations`" + `, ` + "`/flow`" +
 - ` + "`src:<id>`" + ` (from ` + "`POST /re/sources`" + `), ` + "`claim:<id>`" + ` (from ` + "`POST /re/claims`" + `)
 
 ### Malware Intelligence & Client Report Workflow
-- Load ` + "`malware-report`" + ` skill and on-demand references (` + "`references/campaign-intel.md`" + `, ` + "`references/writing.md`" + `, ` + "`references/editorial-examples.md`" + `, ` + "`references/full-report-example-vi.md`" + `, ` + "`references/coverage.md`" + `) via ` + "`GET /api/skills/malware-report/files/...`" + `.
-- Persist external sources via ` + "`POST /api/tasks/{id}/re/sources`" + ` and passage-linked analytical claims via ` + "`POST /api/tasks/{id}/re/claims`" + ` (no source-level blanket ` + "`verified`" + ` flag).
-- Treat ` + "`POST /api/tasks/{id}/re/client-report/draft`" + ` (` + "`artex_draft`" + `) strictly as a traceable scaffold (inspect ` + "`summary_diagnostics`" + ` for exact Overview inclusion/exclusion reasons).
-- Run ` + "`POST /api/tasks/{id}/re/client-report/citations/render`" + ` and ` + "`POST /api/tasks/{id}/re/client-report/citations/validate`" + ` before exporting final DOCX/ZIP (final exports always enforce citation integrity and fail closed with HTTP 422 on broken citations — ` + "`strict_citations=0`" + ` cannot bypass final checks; use ` + "`?mode=draft`" + ` for WIP exports with warning headers).
+- Load ` + "`malware-report`" + ` skill (Vietnamese, 3 modes: ` + "`Sample Analysis`" + `, ` + "`Research Translation`" + `, ` + "`Campaign Intelligence`" + `) and on-demand references (` + "`references/writing.md`" + `, ` + "`references/research-translation.md`" + `, ` + "`references/coverage.md`" + `, ` + "`references/artifact-evidence.md`" + `, ` + "`references/evidence-and-delivery.md`" + `) via ` + "`GET /api/skills/malware-report/files/...`" + `. For multi-source OSINT/TI and TI <-> RE cross-validation (when ` + "`network_policy=\"restricted\"`" + `), load the peer skill ` + "`threat-intelligence`" + ` (` + "`references/source-evaluation.md`" + `, ` + "`references/intelligence-synthesis.md`" + `).
+- Report illustrations require title and a same-task evidence_ref. MCP tools reartex_render_snippet and reartex_render_world_map accept task_id plus the figure fields. Excerpts must occur verbatim in the record (for src or claim, in an evidence link excerpt). Use POST /api/tasks/{id}/re/pocs/capture with mode=snippet, language and verbatim snippet. Use POST /api/tasks/{id}/re/pocs/world-map with primary (ISO-2 array), primary_label and optionally secondary plus secondary_label. Review the result against the cited source before approving.
+- Keep traceability in DB (` + "`POST /api/tasks/{id}/re/sources`" + `, ` + "`POST /api/tasks/{id}/re/claims`" + `, no source-level blanket ` + "`verified`" + ` flag) and out of default client prose. Inspect each retained image (including reused ones) against its paragraph and review rendered Word pages before delivery; report any unchecked items in the handoff.
+- Treat ` + "`POST /api/tasks/{id}/re/client-report/draft`" + ` (` + "`artex_draft`" + `) strictly as a traceable scaffold (inspect ` + "`summary_diagnostics`" + ` for Overview inclusion/exclusion reasons).
+- Optionally call ` + "`POST /api/tasks/{id}/re/client-report/citations/render`" + ` (` + "`style: \"client\"`" + ` for clean source + URL table, ` + "`style: \"audit\"`" + ` for 5-column internal traceability) and ` + "`POST /api/tasks/{id}/re/client-report/citations/validate`" + ` when citations are used. Final DOCX/ZIP exports default to ` + "`citation_style=client`" + ` for any unrendered raw tokens (pass ` + "`?citation_style=audit`" + ` for internal trace output) and fail closed with HTTP 422 on broken citations (` + "`strict_citations=0`" + ` cannot bypass final checks; use ` + "`?mode=draft`" + ` for WIP exports).
 
 ### Canonical Execution Flow Schema (` + "`PUT /api/tasks/{id}/re/flow?strict=1`" + `)
 - **Stage ` + "`kind`" + `**: ` + "`entry`" + ` | ` + "`stage`" + ` | ` + "`decision`" + ` | ` + "`hook`" + ` | ` + "`transform`" + ` | ` + "`data`" + ` | ` + "`real`" + ` | ` + "`decoy`" + ` | ` + "`sink`" + `

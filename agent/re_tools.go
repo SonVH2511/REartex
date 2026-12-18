@@ -72,6 +72,7 @@ func (t *ToolSet) REWorkerTools() []actool.CoreTool {
 		t.reSetReportFlow(),
 		t.reSeedReportFlow(),
 		t.reCapturePoC(),
+		t.reRenderWorldMap(),
 		t.reSaveClientReport(),
 		t.reTILookup(),
 		t.reRecordIntelSource(),
@@ -169,6 +170,7 @@ func (t *ToolSet) REMainAgentTools() []actool.CoreTool {
 		t.reSetReportFlow(),
 		t.reSeedReportFlow(),
 		t.reCapturePoC(),
+		t.reRenderWorldMap(),
 		t.reSaveClientReport(),
 		t.reTILookup(),
 		t.reRecordIntelSource(),
@@ -1485,7 +1487,7 @@ func (t *ToolSet) reDiagnoseProviders() actool.CoreTool {
 
 func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 	return rwTool("re_idb_apply_ops",
-		"Apply a batch of real IDA Pro (.i64) edits directly to the cached database and undoable ledger: rename_symbol, rename_lvar, retype_symbol, retype_lvar, set_comment, patch_bytes, undefine, make_code, make_func. Batch multiple renames/types/comments in a single call so the human analyst can export the updated .i64 or patched binary for live debugging in IDA Pro GUI.",
+		"Apply a batch of real IDA Pro (.i64) edits directly to the cached database and undoable ledger: rename_symbol (also refreshes up to 50 callers), rename_lvar, retype_symbol, retype_lvar, define_type, set_num_format (char|hex|dec|bin|oct|default), set_comment (use target_name='L<n>' for Hex-Rays pseudocode line), patch_bytes, undefine, make_code, make_func, make_data, make_offset, make_string.",
 		obj(map[string]any{
 			"artifact_id": idp("task-authorized artifact_id"),
 			"ops": map[string]any{
@@ -1494,11 +1496,11 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"op_kind":     str("rename_symbol | rename_lvar | retype_symbol | retype_lvar | set_comment | patch_bytes | undefine | make_code | make_func"),
-						"va":          str("virtual address (hex, e.g. 0x5cba30)"),
-						"func_va":     str("owning function start VA (recommended for rename_lvar / retype_lvar)"),
-						"target_name": str("existing local variable name for rename_lvar / retype_lvar (e.g. 'v33')"),
-						"new_value":   str("new name, C type declaration, or comment text"),
+						"op_kind":     str("rename_symbol | rename_lvar | retype_symbol | retype_lvar | define_type | set_num_format | set_comment | patch_bytes | undefine | make_code | make_func | make_data | make_offset | make_string"),
+						"va":          str("virtual address (hex, e.g. 0x5cba30; optional/0 for define_type)"),
+						"func_va":     str("owning function start VA (recommended for rename_lvar / retype_lvar / set_num_format / L<n> set_comment)"),
+						"target_name": str("local var name (rename_lvar/retype_lvar), 'L<n>' pseudocode line (set_comment), or literal value / 'L<n>' / 'L<n>:0x...' (set_num_format)"),
+						"new_value":   str("new name, C type declaration, format (char|hex|dec|bin|oct|default), or comment text"),
 						"hex_bytes":   str("hex bytes for patch_bytes (e.g. '90 90')"),
 						"size":        intp("byte length for undefine (default 1)"),
 						"note":        str("brief rationale"),
@@ -1539,9 +1541,15 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 			var persisted []re.IDBOp
 			for _, opIn := range a.Ops {
 				kind := strings.ToLower(strings.TrimSpace(opIn.OpKind))
-				_, va, pErr := re.ParseAddressString(strings.TrimSpace(opIn.VA))
-				if pErr != nil {
-					return actool.Errorf(fmt.Sprintf("invalid va %q: %v", opIn.VA, pErr)), nil
+				var va uint64
+				if rawVA := strings.TrimSpace(opIn.VA); rawVA != "" {
+					_, parsedVA, pErr := re.ParseAddressString(rawVA)
+					if pErr != nil {
+						return actool.Errorf(fmt.Sprintf("invalid va %q: %v", opIn.VA, pErr)), nil
+					}
+					va = parsedVA
+				} else if kind != "define_type" {
+					return actool.Errorf(fmt.Sprintf("va is required for %s", kind)), nil
 				}
 				var funcVA *uint64
 				if strings.TrimSpace(opIn.FuncVA) != "" {
@@ -1593,37 +1601,69 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 			}
 
 			synced := false
-			warn := ""
+			idbSaved := false
+			syncedCount := 0
+			var warnings []string
 			refreshedCount := 0
 			if blobPath != "" {
 				mutRes, mErr := re.ApplyIDBOpsForTask(ctx, blobPath, t.taskID, persisted, "")
 				if mErr != nil {
-					warn = mErr.Error()
+					warnings = append(warnings, mErr.Error())
 				} else {
-					synced = mutRes.Saved
+					idbSaved = mutRes.Saved
 					if mutRes.SaveError != "" {
-						warn = mutRes.SaveError
+						warnings = append(warnings, mutRes.SaveError)
 					} else if !mutRes.Saved {
-						warn = "IDA database was not saved; operations remain pending sync"
+						warnings = append(warnings, "IDA database was not saved; operations remain pending sync")
 					}
+					warnings = append(warnings, mutRes.Warnings...)
+					resByID := make(map[int64]int, len(mutRes.Results))
 					for idx, rItem := range mutRes.Results {
-						if mutRes.Saved && rItem.OK && idx < len(persisted) {
-							_ = t.reDB.MarkREIDBOpSynced(persisted[idx].ID, true)
-							persisted[idx].SyncedToIDB = true
-						} else if rItem.Error != "" && warn == "" {
-							warn = fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error)
+						if rItem.ID != 0 {
+							resByID[rItem.ID] = idx
 						}
 					}
+					for idx := range persisted {
+						op := &persisted[idx]
+						rIdx := -1
+						if mapped, ok := resByID[op.ID]; ok {
+							rIdx = mapped
+						} else if idx < len(mutRes.Results) {
+							rIdx = idx
+						}
+						if rIdx < 0 {
+							warnings = append(warnings, fmt.Sprintf("%s@0x%x: missing IDA result", op.OpKind, op.VA))
+							continue
+						}
+						rItem := mutRes.Results[rIdx]
+						if mutRes.Saved && rItem.OK {
+							if err := t.reDB.MarkREIDBOpSynced(op.ID, true); err != nil {
+								warnings = append(warnings, fmt.Sprintf("%s@0x%x: mark synced failed: %v", op.OpKind, op.VA, err))
+							} else {
+								op.SyncedToIDB = true
+								syncedCount++
+							}
+						} else if rItem.Error != "" {
+							warnings = append(warnings, fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error))
+						} else if mutRes.Saved {
+							warnings = append(warnings, fmt.Sprintf("%s@0x%x: operation rejected by IDA", rItem.OpKind, rItem.VA))
+						}
+					}
+					upsertErrors := 0
 					if mutRes.Saved {
 						for _, sym := range mutRes.Symbols {
 							if _, uErr := t.reDB.UpsertRESymbolOverrideForTask(t.taskID, artID, sym); uErr == nil {
 								refreshedCount++
+							} else {
+								upsertErrors++
+								warnings = append(warnings, fmt.Sprintf("refresh symbol failed: %v", uErr))
 							}
 						}
 					}
+					synced = mutRes.Saved && len(persisted) > 0 && syncedCount == len(persisted) && upsertErrors == 0
 				}
 			}
-			if !synced {
+			if !idbSaved {
 				for _, op := range persisted {
 					if op.OpKind == "rename_symbol" && op.NewValue != "" {
 						_ = t.reDB.UpsertRESymbolFieldOverrideForTask(t.taskID, artID, op.VA, op.NewValue, "")
@@ -1634,9 +1674,12 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 			}
 			return jsonResult(map[string]any{
 				"applied_ops":       len(persisted),
+				"total_count":       len(persisted),
+				"synced_count":      syncedCount,
 				"synced_to_i64":     synced,
 				"refreshed_symbols": refreshedCount,
-				"warning":           warn,
+				"warning":           strings.Join(warnings, "; "),
+				"warnings":          warnings,
 			})
 		})
 }

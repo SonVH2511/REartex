@@ -13,6 +13,13 @@ import (
 	"github.com/Autumn-27/artex/re"
 )
 
+func reportFlowRenderOptions(r *http.Request) re.FlowRenderOptions {
+	show := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("show_evidence_badges")))
+	return re.FlowRenderOptions{
+		HideEvidenceBadges: show != "1" && show != "true" && show != "yes",
+	}
+}
+
 func (s *Server) reGetReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -38,10 +45,11 @@ func (s *Server) reGetReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		execTopo = &t
 	}
 	includeSVG := r.URL.Query().Get("include_svg") != "0"
+	renderOpts := reportFlowRenderOptions(r)
 	var prov *re.FlowProvenanceSummary
 	if rec != nil {
-		if includeSVG && !re.IsCurrentFlowSVG(svg) {
-			svg = re.RenderFlowGraphSVG(rec.Graph)
+		if includeSVG && !re.IsCurrentFlowSVGWithOptions(svg, renderOpts) {
+			svg = re.RenderFlowGraphSVGWithOptions(rec.Graph, renderOpts)
 		}
 		prov, _ = pg.ResolveREFlowProvenance(taskID, &rec.Graph)
 	}
@@ -130,7 +138,7 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	svg := re.RenderFlowGraphSVG(fg)
+	svg := re.RenderFlowGraphSVGWithOptions(fg, re.FlowRenderOptions{HideEvidenceBadges: true})
 	saved, err := pg.SaveREReportFlowGraph(taskID, fg, svg, db.SaveREReportFlowOptions{
 		UpdatedBy:             meta.UpdatedBy,
 		AcknowledgeSourceHash: meta.AcknowledgeSourceChange,
@@ -201,7 +209,7 @@ func (s *Server) reSeedReportFlowFromExecution(w http.ResponseWriter, r *http.Re
 	seededGraph := re.SeedReportFlowFromExecution(*execFG)
 	srcHash := re.ComputeFlowGraphHash(*execFG)
 	now := time.Now().UTC()
-	svg := re.RenderFlowGraphSVG(seededGraph)
+	svg := re.RenderFlowGraphSVGWithOptions(seededGraph, re.FlowRenderOptions{HideEvidenceBadges: true})
 	saved, err := pg.SaveREReportFlowGraph(taskID, seededGraph, svg, db.SaveREReportFlowOptions{
 		UpdatedBy:           req.UpdatedBy,
 		SourceExecutionHash: &srcHash,
@@ -242,8 +250,9 @@ func (s *Server) reRenderReportFlowSVG(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no report flow graph saved for this task")
 		return
 	}
-	if !re.IsCurrentFlowSVG(svg) {
-		svg = re.RenderFlowGraphSVG(rec.Graph)
+	renderOpts := reportFlowRenderOptions(r)
+	if !re.IsCurrentFlowSVGWithOptions(svg, renderOpts) {
+		svg = re.RenderFlowGraphSVGWithOptions(rec.Graph, renderOpts)
 	}
 	w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 	if r.URL.Query().Get("download") == "1" {
@@ -271,8 +280,9 @@ func (s *Server) reRenderReportFlowPNG(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "no report flow graph saved for this task")
 		return
 	}
-	if !re.IsCurrentFlowSVG(svg) {
-		svg = re.RenderFlowGraphSVG(rec.Graph)
+	renderOpts := reportFlowRenderOptions(r)
+	if !re.IsCurrentFlowSVGWithOptions(svg, renderOpts) {
+		svg = re.RenderFlowGraphSVGWithOptions(rec.Graph, renderOpts)
 	}
 	pngBytes, err := re.RenderFlowSVGToPNG(r.Context(), svg, "")
 	if err != nil {

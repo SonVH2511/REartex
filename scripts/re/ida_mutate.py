@@ -86,21 +86,258 @@ def parse_c_type(type_str):
     # Try direct type parse first, then dummy variable declaration (`<type> __artex_var;`)
     candidates = [t + ";", t + " __artex_tmp;"]
     flags = getattr(ida_typeinf, "PT_SIL", 0) | getattr(ida_typeinf, "PT_TYP", 0)
+    idati = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
     for cand in candidates:
         try:
-            res = ida_typeinf.parse_decl(tif, None, cand, flags)
+            res = ida_typeinf.parse_decl(tif, idati, cand, flags)
             if res is not None and not tif.empty():
                 return tif
         except Exception:
             pass
     # Fallback: try without PT_TYP (full var decl)
     try:
-        res = ida_typeinf.parse_decl(tif, None, t + " __artex_tmp;", getattr(ida_typeinf, "PT_SIL", 0))
+        res = ida_typeinf.parse_decl(tif, idati, t + " __artex_tmp;", getattr(ida_typeinf, "PT_SIL", 0))
         if res is not None and not tif.empty():
             return tif
     except Exception:
         pass
     return None
+
+
+def _parse_int_literal(text):
+    s = (text or "").strip().rstrip("uUlL").strip()
+    if not s:
+        return None
+    try:
+        return int(s, 0)
+    except ValueError:
+        return None
+
+
+def _extract_line_treeitems(cfunc, line_no_1based):
+    sv = cfunc.get_pseudocode()
+    if line_no_1based < 1 or line_no_1based > len(sv):
+        return []
+    raw = sv[line_no_1based - 1].line
+    addr_size = int(getattr(ida_lines, "COLOR_ADDR_SIZE", 16))
+    color_on = chr(ida_lines.COLOR_ON) if isinstance(ida_lines.COLOR_ON, int) else ida_lines.COLOR_ON
+    color_addr = chr(ida_lines.COLOR_ADDR) if isinstance(ida_lines.COLOR_ADDR, int) else ida_lines.COLOR_ADDR
+    titems = cfunc.treeitems
+    tlen = len(titems)
+    items = []
+    seen = set()
+    i = 0
+    n = len(raw)
+    while i + 2 + addr_size <= n:
+        if raw[i] == color_on and raw[i + 1] == color_addr:
+            try:
+                idx = int(raw[i + 2 : i + 2 + addr_size], 16)
+                if 0 <= idx < tlen and idx not in seen:
+                    seen.add(idx)
+                    items.append(titems[idx])
+            except ValueError:
+                pass
+            i += 2 + addr_size
+        else:
+            i += 1
+    return items
+
+
+def apply_pseudocode_comment(hexrays_mod, func_ea, line_no, text):
+    if hexrays_mod is None:
+        return False, "Hex-Rays plugin unavailable"
+    cfunc = hexrays_mod.decompile(func_ea)
+    if not cfunc:
+        return False, "Decompilation failed for 0x%x" % func_ea
+    items = _extract_line_treeitems(cfunc, line_no)
+    bad = getattr(idc, "BADADDR", (1 << 64) - 1)
+    # Prefer statement items first, then expressions, scanning right-to-left on the line.
+    stmt_eas, expr_eas = [], []
+    for it in reversed(items):
+        ea = int(getattr(it, "ea", bad))
+        if ea == bad:
+            continue
+        if it.is_expr():
+            if ea not in expr_eas:
+                expr_eas.append(ea)
+        else:
+            if ea not in stmt_eas:
+                stmt_eas.append(ea)
+    cand_eas = stmt_eas + [e for e in expr_eas if e not in stmt_eas]
+    if not cand_eas:
+        return False, "No mappable ctree item on pseudocode line %d of 0x%x" % (line_no, func_ea)
+
+    itp_names = ("ITP_SEMI", "ITP_BLOCK1", "ITP_CURLY1", "ITP_CURLY2", "ITP_COLON", "ITP_BRACE2", "ITP_EMPTYLINE")
+    itps = [getattr(hexrays_mod, nm) for nm in itp_names if hasattr(hexrays_mod, nm)]
+    clean_text = (text or "").strip()
+    if clean_text == "":
+        for ea in cand_eas:
+            for itp in itps:
+                loc = hexrays_mod.treeloc_t()
+                loc.ea = ea
+                loc.itp = itp
+                cfunc.set_user_cmt(loc, "")
+        cfunc.save_user_cmts()
+        try:
+            hexrays_mod.mark_cfunc_dirty(func_ea)
+        except Exception:
+            pass
+        return True, ""
+
+    needle = clean_text.splitlines()[0].strip()
+    for ea in cand_eas[:6]:
+        for itp in itps:
+            loc = hexrays_mod.treeloc_t()
+            loc.ea = ea
+            loc.itp = itp
+            cfunc.set_user_cmt(loc, clean_text)
+            cfunc.save_user_cmts()
+            try:
+                hexrays_mod.mark_cfunc_dirty(func_ea)
+            except Exception:
+                pass
+            chk = hexrays_mod.decompile(func_ea)
+            if chk:
+                sv = chk.get_pseudocode()
+                lo = max(0, line_no - 3)
+                hi = min(len(sv), line_no + 2)
+                matched = False
+                for idx in range(lo, hi):
+                    if needle in ida_lines.tag_remove(sv[idx].line):
+                        matched = True
+                        break
+                if matched:
+                    return True, ""
+                chk.set_user_cmt(loc, "")
+                chk.save_user_cmts()
+                cfunc = chk
+            else:
+                cfunc.set_user_cmt(loc, "")
+                cfunc.save_user_cmts()
+    return False, "Could not attach visible pseudocode comment at line %d of 0x%x" % (line_no, func_ea)
+
+
+def apply_num_format(hexrays_mod, func_ea, insn_ea, target_name, fmt_name):
+    fmt = (fmt_name or "").strip().lower()
+    flag_map = {
+        "char": ida_bytes.char_flag(),
+        "hex": ida_bytes.hex_flag(),
+        "dec": ida_bytes.dec_flag(),
+        "bin": ida_bytes.bin_flag(),
+        "oct": ida_bytes.oct_flag(),
+        "default": 0,
+    }
+    if fmt not in flag_map:
+        return False, "Unsupported number format: %s (expected char|hex|dec|bin|oct|default)" % fmt_name
+    if hexrays_mod is None:
+        return False, "Hex-Rays plugin unavailable"
+
+    line_no = None
+    target_val = None
+    tn = (target_name or "").strip()
+    if tn:
+        if ":" in tn and (tn.startswith("L") or tn.startswith("l")):
+            lp, vp = tn.split(":", 1)
+            if lp[1:].isdigit():
+                line_no = int(lp[1:])
+            target_val = _parse_int_literal(vp)
+        elif (tn.startswith("L") or tn.startswith("l")) and tn[1:].isdigit():
+            line_no = int(tn[1:])
+        else:
+            target_val = _parse_int_literal(tn)
+            if target_val is None:
+                return False, "Invalid set_num_format target_name: %s" % tn
+
+    cfunc = hexrays_mod.decompile(func_ea)
+    if not cfunc:
+        return False, "Decompilation failed for 0x%x" % func_ea
+
+    bad = getattr(idc, "BADADDR", (1 << 64) - 1)
+    line_eas = None
+    if line_no is not None:
+        line_eas = set(int(getattr(it, "ea", bad)) for it in _extract_line_treeitems(cfunc, line_no))
+        line_eas.discard(bad)
+        if not line_eas:
+            return False, "No mappable item on pseudocode line %d of 0x%x" % (line_no, func_ea)
+
+    want_u64 = (target_val & 0xFFFFFFFFFFFFFFFF) if target_val is not None else None
+    matches = []
+
+    class _NumFinder(hexrays_mod.ctree_visitor_t):
+        def __init__(self):
+            super().__init__(hexrays_mod.CV_FAST)
+
+        def visit_expr(self, e):
+            if e.op == hexrays_mod.cot_num:
+                val_u64 = int(e.n._value) & 0xFFFFFFFFFFFFFFFF
+                eea = int(e.ea)
+                if want_u64 is not None and val_u64 != want_u64:
+                    # Also match signed 32-bit sign-extension or raw low byte
+                    if (val_u64 & 0xFFFFFFFF) != (want_u64 & 0xFFFFFFFF) or (want_u64 >> 32) not in (0, 0xFFFFFFFF):
+                        return 0
+                if line_eas is not None and eea not in line_eas:
+                    return 0
+                if want_u64 is None and line_eas is None and insn_ea and insn_ea != func_ea and eea != insn_ea:
+                    return 0
+                raw_opnum = e.n.nf.opnum
+                raw_nbytes = e.n.nf.org_nbytes
+                opnum = ord(raw_opnum) if isinstance(raw_opnum, (str, bytes)) else int(raw_opnum)
+                nbytes = ord(raw_nbytes) if isinstance(raw_nbytes, (str, bytes)) else int(raw_nbytes)
+                matches.append((eea, opnum, nbytes))
+            return 0
+
+    _NumFinder().apply_to(cfunc.body, None)
+    if not matches:
+        return False, "No matching numeric constant in 0x%x (target=%s)" % (func_ea, tn or ("0x%x" % insn_ea))
+
+    nf_map = hexrays_mod.restore_user_numforms(func_ea)
+    if nf_map is None:
+        nf_map = hexrays_mod.user_numforms_new()
+
+    op_fn = {
+        "char": getattr(ida_bytes, "op_chr", None),
+        "hex": getattr(ida_bytes, "op_hex", None),
+        "dec": getattr(ida_bytes, "op_dec", None),
+        "bin": getattr(ida_bytes, "op_bin", None),
+        "oct": getattr(ida_bytes, "op_oct", None),
+    }.get(fmt)
+
+    updated = 0
+    seen_ol = set()
+    for eea, opnum, nbytes in matches:
+        if eea == bad or (eea, opnum) in seen_ol:
+            continue
+        seen_ol.add((eea, opnum))
+        ol = hexrays_mod.operand_locator_t(eea, opnum)
+        it = hexrays_mod.user_numforms_find(nf_map, ol)
+        if it != hexrays_mod.user_numforms_end(nf_map):
+            hexrays_mod.user_numforms_erase(nf_map, it)
+        if fmt != "default":
+            nf = hexrays_mod.number_format_t(opnum)
+            nf.flags = flag_map[fmt]
+            nf.props = getattr(hexrays_mod, "NF_FIXED", 0)
+            if nbytes > 0:
+                try:
+                    nf.org_nbytes = chr(nbytes) if isinstance(nf.org_nbytes, str) else nbytes
+                except Exception:
+                    pass
+            hexrays_mod.user_numforms_insert(nf_map, ol, nf)
+        if op_fn is not None:
+            try:
+                op_fn(eea, opnum)
+            except Exception:
+                pass
+        updated += 1
+
+    if updated == 0:
+        return False, "Matched constant(s) had no instruction address to attach numform"
+
+    hexrays_mod.save_user_numforms(func_ea, nf_map)
+    try:
+        hexrays_mod.mark_cfunc_dirty(func_ea)
+    except Exception:
+        pass
+    return True, ""
 
 
 def apply_retype_lvar(hexrays_mod, func_ea, var_name, type_str):
@@ -193,6 +430,7 @@ def main():
         ops = json.load(f)
 
     results = []
+    warnings = []
     touched_funcs = set()
 
     def track_func(ea, explicit_func_va=None):
@@ -220,6 +458,35 @@ def main():
                 res["ok"] = ok
                 if not ok:
                     res["error"] = "set_name rejected '%s' at 0x%x" % (new_val, target_ea)
+                else:
+                    # Also refresh callers/referencing functions (capped at 50) so cached pseudocode shows the new name.
+                    try:
+                        caller_cap = 50
+                        ref_count = 0
+                        seen_callers = set()
+                        extra_callers = set()
+                        for xref in idautils.XrefsTo(target_ea, 0):
+                            rf = ida_funcs.get_func(xref.frm)
+                            if not rf:
+                                continue
+                            rva = int(rf.start_ea)
+                            if rva in seen_callers:
+                                continue
+                            seen_callers.add(rva)
+                            if rva in touched_funcs:
+                                continue
+                            if ref_count < caller_cap:
+                                touched_funcs.add(rva)
+                                ref_count += 1
+                            else:
+                                extra_callers.add(rva)
+                        if extra_callers:
+                            warnings.append(
+                                "rename_symbol@0x%x ('%s'): refreshed first %d callers; %d additional caller(s) were not refreshed (cap %d)"
+                                % (target_ea, new_val.strip(), ref_count, len(extra_callers), caller_cap)
+                            )
+                    except Exception as exc:
+                        warnings.append("rename_symbol@0x%x caller refresh skipped: %s" % (target_ea, exc))
                 track_func(target_ea, func_va)
 
             elif kind == "rename_lvar":
@@ -264,9 +531,47 @@ def main():
                 track_func(ea, func_va)
 
             elif kind == "set_comment":
-                ok = bool(idc.set_cmt(ea, new_val, 1))
-                res["ok"] = ok
-                track_func(ea, func_va)
+                if target_name and (target_name.startswith("L") or target_name.startswith("l")) and target_name[1:].isdigit():
+                    fn = ida_funcs.get_func(func_va or ea)
+                    if not fn:
+                        res["error"] = "No function at 0x%x" % (func_va or ea)
+                    else:
+                        ok, err = apply_pseudocode_comment(hexrays_mod, fn.start_ea, int(target_name[1:]), new_val)
+                        res["ok"] = ok
+                        res["error"] = err
+                        touched_funcs.add(int(fn.start_ea))
+                else:
+                    ok = bool(idc.set_cmt(ea, new_val, 1))
+                    res["ok"] = ok
+                    if not ok:
+                        res["error"] = "set_cmt failed at 0x%x" % ea
+                    track_func(ea, func_va)
+
+            elif kind == "define_type":
+                decl = new_val.strip()
+                if not decl:
+                    res["error"] = "Empty C type declaration"
+                else:
+                    if not decl.endswith(";"):
+                        decl += ";"
+                    idati = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+                    hti = getattr(ida_typeinf, "HTI_DCL", 0)
+                    err_cnt = int(ida_typeinf.parse_decls(idati, decl, None, hti))
+                    res["ok"] = err_cnt == 0
+                    if err_cnt != 0:
+                        res["error"] = "parse_decls reported %d error(s)" % err_cnt
+                    if func_va or ea:
+                        track_func(ea, func_va)
+
+            elif kind == "set_num_format":
+                fn = ida_funcs.get_func(func_va or ea)
+                if not fn:
+                    res["error"] = "No function at 0x%x" % (func_va or ea)
+                else:
+                    ok, err = apply_num_format(hexrays_mod, fn.start_ea, ea, target_name, new_val)
+                    res["ok"] = ok
+                    res["error"] = err
+                    touched_funcs.add(int(fn.start_ea))
 
             elif kind == "patch_bytes":
                 raw = parse_hex_bytes(patched_hex)
@@ -363,14 +668,23 @@ def main():
 
     ida_auto.auto_wait()
 
-    # Persist changes directly into sample.i64!
+    # Persist changes directly into staged .i64 (atomically swapped by Go caller after exit).
     save_ok = False
     save_err = ""
     try:
         save_dir = os.path.dirname(save_i64_path)
         if save_dir and not os.path.exists(save_dir):
             os.makedirs(save_dir, exist_ok=True)
+        try:
+            ida_loader.flush_buffers()
+        except Exception:
+            pass
         save_ok = bool(ida_loader.save_database(save_i64_path, 0))
+        if save_ok:
+            try:
+                ida_loader.set_database_flag(ida_loader.DBFL_KILL, True)
+            except Exception:
+                pass
     except Exception as exc:
         save_err = str(exc)
 
@@ -383,6 +697,7 @@ def main():
     payload = {
         "saved": save_ok,
         "save_error": save_err,
+        "warnings": warnings,
         "results": results,
         "symbols": refreshed_symbols,
     }

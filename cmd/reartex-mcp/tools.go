@@ -118,6 +118,7 @@ func omitInlineSVG(raw string) string {
 }
 
 func (s *MCPServer) registerTools() {
+	s.registerReportIllustrations()
 	// 1. Docs & Discovery
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
@@ -1198,11 +1199,12 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_render_report_citations",
-			Description: "Convert internal tracking tokens (fact:N, finding:N, src:N, claim:N) in Markdown into readable [1], [2] citations paired with a traceable reference table.",
+			Description: "Convert internal tracking tokens (fact:N, finding:N, src:N, claim:N) in Markdown into readable [1], [2] citations. Use style=\"client\" for a clean source+URL table (stripping internal fact/finding/claim tokens) or style=\"audit\" (default) for the full 5-column internal traceability table.",
 			InputSchema: objSchema(map[string]any{
 				"task_id":  intProp("REartex task ID"),
 				"markdown": strProp("Optional Markdown text (defaults to saved client report)"),
-				"language": enumProp("Output language for traceability table", "vi", "en"),
+				"language": enumProp("Output language for reference table", "vi", "en"),
+				"style":    enumProp("Reference table format: client (clean source+URL) or audit (5-column trace table)", "client", "audit"),
 			}, "task_id"),
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
@@ -1213,6 +1215,7 @@ func (s *MCPServer) registerTools() {
 			payload := map[string]any{
 				"markdown": argStr(args, "markdown"),
 				"language": argStr(args, "language"),
+				"style":    argStr(args, "style"),
 			}
 			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/client-report/citations/render", tid), payload, 20*time.Second)
 		},
@@ -1323,4 +1326,49 @@ func (s *MCPServer) registerTools() {
 			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/report-flow/seed", tid), payload, 20*time.Second)
 		},
 	})
+}
+
+// These tools only create new report figures. Do not pass arbitrary capture
+// arguments through to the server (in particular, never replace approved media).
+func (s *MCPServer) registerReportIllustrations() {
+	add := func(name, description, path string, props map[string]any, required ...string) {
+		props["task_id"] = intProp("REartex task ID")
+		props["title"] = strProp("Report figure title")
+		props["description"] = strProp("Caption and scope")
+		props["artifact_id"] = intProp("Optional supporting artifact in this task")
+		props["evidence_ref"] = strProp("Reference in this task: fact, claim, src, activity, annotation or finding")
+		schema := objSchema(props, append([]string{"task_id", "title", "evidence_ref"}, required...)...)
+		schema["additionalProperties"] = false
+		s.addTool(mcpTool{Def: mcpToolDef{Name: name, Description: description, InputSchema: schema},
+			Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+				id := argInt64(args, "task_id")
+				if id <= 0 {
+					return "positive task_id required", true
+				}
+				body := map[string]any{}
+				for k, v := range args {
+					if _, ok := props[k]; !ok {
+						return "unexpected illustration argument: " + k, true
+					}
+					if k != "task_id" {
+						body[k] = v
+					}
+				}
+				if path == "capture" {
+					body["mode"] = "snippet"
+				}
+				return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/pocs/%s", id, path), body, 55*time.Second)
+			},
+		})
+	}
+	codes := map[string]any{"type": "array", "items": map[string]any{"type": "string", "pattern": "^[A-Za-z]{2}$"}, "uniqueItems": true}
+	add("reartex_render_world_map", "Render an offline report illustration of one or two country groups. Supply distinct labels describing the evidence. Review before approval.", "world-map", map[string]any{
+		"primary": codes, "secondary": codes, "primary_label": strProp("Meaning of the primary group"), "secondary_label": strProp("Required if secondary is given"),
+	}, "primary", "primary_label")
+	add("reartex_render_snippet", "Illustrate a verbatim passage in the referenced record. For src or claim use a recorded evidence link excerpt. Creates unapproved media.", "capture", map[string]any{
+		"snippet": strProp("Exact excerpt, 1–90 lines"), "language": enumProp("Display syntax", "text", "json", "http", "shell", "powershell"),
+		"highlight_lines": map[string]any{"type": "array", "items": intProp("1-based line in the excerpt")},
+		"callouts":        map[string]any{"type": "array", "items": objSchema(map[string]any{"line": intProp("1-based line"), "label": strProp("Analyst note"), "tone": enumProp("Color", "blue", "amber", "red", "green")}, "line", "label")},
+		"theme":           enumProp("Palette", "light", "dark"), "auto_width": boolProp("Fit the excerpt"), "width_px": intProp("Frame width in CSS pixels"),
+	}, "snippet", "language")
 }

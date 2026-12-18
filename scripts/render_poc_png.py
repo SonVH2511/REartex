@@ -22,7 +22,7 @@ def render_with_python_playwright(payload: dict, out_png: pathlib.Path, render_u
     except Exception as exc:
         return False, f"python playwright unavailable: {exc}"
 
-    width_px = max(720, min(1600, int(payload.get("width_px") or 1160)))
+    width_px = 1600 if payload.get("auto_width") else max(560, min(1600, int(payload.get("width_px") or 1160)))
     with sync_playwright() as p:
         browser = None
         last_err = ""
@@ -47,6 +47,16 @@ def render_with_python_playwright(payload: dict, out_png: pathlib.Path, render_u
             if not res or not res.get("ok"):
                 return False, f"__renderPoC returned {res!r}"
             page.wait_for_selector('#poc-shot[data-poc-ready="1"]', timeout=10000)
+            kind = payload.get("language")
+            if kind in ("world-map", "snippet") and page.locator("#poc-shot").get_attribute("data-poc-kind") != kind:
+                return False, "Print view does not support this illustration. Refresh the embedded UI."
+            if kind == "world-map":
+                figure = payload["world_map"]
+                selected = (figure.get("primary") or []) + (figure.get("secondary") or [])
+                expected = set(selected).intersection(figure.get("dots") or {})
+                actual = page.locator("#poc-shot circle[data-country]").evaluate_all("els => els.map(el => el.dataset.country)")
+                if expected != set(actual):
+                    return False, "Map markers differ from the supplied dataset. Check the print UI version."
             page.locator("#poc-shot").screenshot(path=str(out_png), animations="disabled")
             if out_png.is_file() and out_png.stat().st_size > 0:
                 return True, ""
@@ -59,9 +69,10 @@ def render_with_python_playwright(payload: dict, out_png: pathlib.Path, render_u
 
 NODE_HELPER = r"""
 const fs = require("fs");
-const [payloadPath, outPath, renderUrl] = process.argv.slice(2);
+// With node -e there is no script filename in argv.
+const [payloadPath, outPath, renderUrl] = process.argv.slice(1);
 const payload = JSON.parse(fs.readFileSync(payloadPath, "utf8"));
-const widthPx = Math.max(720, Math.min(1600, parseInt(payload.width_px || 1160, 10) || 1160));
+const widthPx = payload.auto_width ? 1600 : Math.max(560, Math.min(1600, parseInt(payload.width_px || 1160, 10) || 1160));
 let pw;
 for (const mod of ["playwright", "playwright-core"]) {
   try { pw = require(mod); break; } catch (_) {}
@@ -87,6 +98,18 @@ if (!pw) {
     const res = await page.evaluate(async (arg) => await window.__renderPoC(arg), payload);
     if (!res || !res.ok) throw new Error("__renderPoC failed: " + JSON.stringify(res));
     await page.waitForSelector('#poc-shot[data-poc-ready="1"]', { timeout: 10000 });
+    if (["world-map", "snippet"].includes(payload.language) &&
+        await page.locator("#poc-shot").getAttribute("data-poc-kind") !== payload.language) {
+      throw new Error("Print view does not support this illustration. Refresh the embedded UI.");
+    }
+    if (payload.language === "world-map") {
+      const m = payload.world_map;
+      const expected = [...m.primary, ...(m.secondary || [])].filter(code => m.dots?.[code]);
+      const actual = await page.locator("#poc-shot circle[data-country]").evaluateAll(els => els.map(el => el.dataset.country));
+      if (expected.length !== actual.length || expected.some(code => !actual.includes(code))) {
+        throw new Error("Map markers differ from the supplied dataset. Check the print UI version.");
+      }
+    }
     await page.locator("#poc-shot").screenshot({ path: outPath, animations: "disabled" });
   } finally {
     await browser.close();

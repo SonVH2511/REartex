@@ -1967,9 +1967,10 @@ export const api = {
       theme?: "light" | "dark";
       include_sticky_scope?: boolean;
       strip_overlay_meta?: boolean;
-      show_header?: boolean;
-      header?: string;
       width_px?: number;
+      auto_width?: boolean;
+      highlight_lines?: number[];
+      callouts?: Array<{ line: number; label: string; tone?: "amber" | "red" | "green" | "blue" }>;
       title?: string;
       behavior_group?: string;
       source_tool?: string;

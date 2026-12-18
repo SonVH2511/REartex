@@ -341,7 +341,17 @@ def run_export(out_json, save_i64_path="", mode="whole", target_csv="", max_func
 
     if save_i64_path and (mode == "whole" or not os.path.exists(save_i64_path)):
         try:
-            ida_loader.save_database(save_i64_path, 0)
+            try:
+                ida_loader.flush_buffers()
+            except Exception:
+                pass
+            saved = bool(ida_loader.save_database(save_i64_path, 0))
+            if saved:
+                # Prevent qexit(0) from packing a duplicate sample.bin.i64 beside sample.i64.
+                try:
+                    ida_loader.set_database_flag(ida_loader.DBFL_KILL, True)
+                except Exception:
+                    pass
         except Exception:
             pass
 

@@ -888,11 +888,11 @@ func HasCachedIDADatabaseForTask(blobPath string, taskID int64) bool {
 	}
 	if taskID > 0 {
 		if st, sErr := os.Stat(taskI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
-			return true
+			return isValidIDBFile(taskI64)
 		}
 	}
 	st, err := os.Stat(baseI64)
-	return err == nil && !st.IsDir() && st.Size() > 0
+	return err == nil && !st.IsDir() && st.Size() > 0 && isValidIDBFile(baseI64)
 }
 
 // HydrateIDASymbol opens the persistent whole-binary .i64 database for blobPath (building
@@ -985,18 +985,9 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 
 	// Use task-private .i64 overlay when hydrating/re-reading a task that has mutations,
 	// while keeping the shared SHA baseline sample.i64 clean for new tasks.
-	workDir, workI64 := baseDir, baseI64
-	if opts.TaskID > 0 {
-		if st, sErr := os.Stat(taskI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
-			workDir, workI64 = taskDir, taskI64
-		}
-	}
-
-	hasCachedI64 := false
-	if st, sErr := os.Stat(workI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
-		hasCachedI64 = true
-		// Remove any stale unpacked .id0/.id1 fragments left by qexit(0) so IDA opens sample.i64 cleanly!
-		cleanIDAUnpackedFragments(workDir, workI64)
+	workDir, workI64, hasCachedI64, err := resolveExportWorkIDB(baseDir, baseI64, taskDir, taskI64, opts.TaskID)
+	if err != nil {
+		return nil, err
 	}
 
 	var inputPath, mode string
@@ -1024,9 +1015,22 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 	if cleanUsr := prepareCleanIDAUserDir(baseDir); cleanUsr != "" {
 		extraEnv = append(extraEnv, "IDAUSR="+cleanUsr)
 	}
-	scriptArg := fmt.Sprintf(`%s "%s" "%s" "%s" "%s"`, scriptPath, outJSON, workI64, mode, targets)
+	saveTmp := filepath.Join(workDir, "sample.next.i64")
+	_ = os.Remove(saveTmp)
+	defer os.Remove(saveTmp)
+	targetSave := workI64
+	if !hasCachedI64 || mode == "whole" {
+		targetSave = saveTmp
+	}
+	scriptArg := fmt.Sprintf(`%s "%s" "%s" "%s" "%s"`, scriptPath, outJSON, targetSave, mode, targets)
 	cliArgs := []string{"-A", "-L" + logFile, "-S" + scriptArg, inputPath}
 	_, stderr, runErr := runBoundedCmdEnv(ctx, extraEnv, bin, cliArgs...)
+
+	if targetSave == saveTmp && isValidIDBFile(saveTmp) {
+		if rErr := os.Rename(saveTmp, workI64); rErr == nil {
+			_ = os.Remove(saveTmp)
+		}
+	}
 
 	// Clean up unpacked temporary IDA database fragments (.id0/.id1/.id2/.nam/.til) and transient sample.bin once .i64 is packed.
 	if st, sErr := os.Stat(workI64); sErr == nil && st.Size() > 0 {
@@ -1039,7 +1043,16 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 	raw, readErr := os.ReadFile(outJSON)
 	if readErr != nil {
 		logBytes, _ := os.ReadFile(logFile)
-		return nil, fmt.Errorf("IDA headless produced no JSON export (%v): %s %s", runErr, trimSnippet(stderr, 300), trimSnippet(logBytes, 400))
+		hint := ""
+		if hasCachedI64 && isCorruptIDBOutput(stderr, logBytes) {
+			quarantineCorruptIDB(workI64)
+			if workI64 == baseI64 {
+				hint = " (corrupted baseline .i64 quarantined; retry to rebuild)"
+			} else {
+				hint = " (corrupted task .i64 quarantined; baseline .i64 untouched — replay active IDB ops)"
+			}
+		}
+		return nil, fmt.Errorf("IDA headless produced no JSON export (%v)%s: %s %s", runErr, hint, trimLogTail(stderr, 400), trimLogTail(logBytes, 1200))
 	}
 	bundle, pErr := ParseAnalysisImport("ida", raw, am)
 	if pErr != nil {
@@ -1217,4 +1230,102 @@ func trimSnippet(b []byte, maxLen int) string {
 		return s[:maxLen] + "..."
 	}
 	return s
+}
+
+func trimLogTail(b []byte, maxLen int) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > maxLen {
+		return "..." + s[len(s)-maxLen:]
+	}
+	return s
+}
+
+func isCorruptIDBOutput(stderr, logBytes []byte) bool {
+	combined := strings.ToLower(string(stderr) + "\n" + string(logBytes))
+	return strings.Contains(combined, "database is empty") ||
+		strings.Contains(combined, "open database failed with result: 4") ||
+		strings.Contains(combined, "database initialization failed with error 4")
+}
+
+func quarantineCorruptIDB(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	dst := path + ".corrupt"
+	if err := os.Rename(path, dst); err != nil {
+		_ = os.Rename(path, fmt.Sprintf("%s.corrupt.%d", path, time.Now().UnixNano()))
+	}
+}
+
+func resolveExportWorkIDB(baseDir, baseI64, taskDir, taskI64 string, taskID int64) (string, string, bool, error) {
+	if taskID > 0 {
+		if st, sErr := os.Stat(taskI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
+			cleanIDAUnpackedFragments(taskDir, taskI64)
+			if !isValidIDBFile(taskI64) {
+				quarantineCorruptIDB(taskI64)
+				return "", "", false, errors.New("cached task .i64 appears corrupted or empty (missing Root Node) and was quarantined; baseline .i64 is untouched — replay active IDB ops")
+			}
+			return taskDir, taskI64, true, nil
+		}
+	}
+	if st, sErr := os.Stat(baseI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
+		cleanIDAUnpackedFragments(baseDir, baseI64)
+		if !isValidIDBFile(baseI64) {
+			quarantineCorruptIDB(baseI64)
+			return baseDir, baseI64, false, nil
+		}
+		return baseDir, baseI64, true, nil
+	}
+	return baseDir, baseI64, false, nil
+}
+
+func isValidIDBFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() || st.Size() < 256 {
+		return false
+	}
+	var hdr [6]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	magic := [4]byte{hdr[0], hdr[1], hdr[2], hdr[3]}
+	if magic != [4]byte{'I', 'D', 'A', '2'} && magic != [4]byte{'I', 'D', 'A', '1'} {
+		return false
+	}
+	// Compressed IDA2/IDA1 databases do not store "Root Node" in plaintext; accept valid header.
+	if hdr[4] != 0 || hdr[5] != 0 {
+		return true
+	}
+	// Uncompressed IDA2 databases occasionally drop the Root Node netnode on a bad save
+	// ("Database is empty / error 4" on reopen). Stream-scan with overlap to reject corrupt outputs
+	// without overwriting a healthy .i64 or caching shifted pseudocode.
+	needle := []byte("Root Node")
+	buf := make([]byte, 256*1024)
+	overlap := len(needle) - 1
+	carry := 0
+	for {
+		n, rErr := f.Read(buf[carry:])
+		if n > 0 {
+			chunk := buf[:carry+n]
+			if bytes.Contains(chunk, needle) {
+				return true
+			}
+			if len(chunk) >= overlap {
+				copy(buf[:overlap], chunk[len(chunk)-overlap:])
+				carry = overlap
+			} else {
+				copy(buf, chunk)
+				carry = len(chunk)
+			}
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	return false
 }

@@ -23,24 +23,88 @@ import {
 } from "@/lib/re-sticky-scroll";
 import type { DisasmCodeKind } from "@/lib/re-symbol-colors";
 
+export type PoCCalloutTone = "amber" | "red" | "green" | "blue";
+
+export interface PoCCallout {
+  line: number;
+  label: string;
+  tone?: PoCCalloutTone;
+}
+
 export interface REPoCFrameProps {
   code: string;
-  language?: "pseudocode" | "asm";
+  language?: "pseudocode" | "asm" | "snippet";
+  snippetLanguage?: string;
   symbolName?: string;
   startLine: number;
   endLine: number;
   theme?: CodePaletteTheme;
   includeStickyScope?: boolean;
   stripOverlayMeta?: boolean;
-  showHeader?: boolean;
-  header?: string;
   widthPx?: number;
+  /** Shrinks the frame width tightly around the longest visible line (560..cap) for crisper Word readability. */
+  autoWidth?: boolean;
+  /** 1-based line numbers inside [startLine, endLine] to highlight softly. */
+  highlightLines?: number[];
+  /** Optional inline arrow callouts (`← label`) rendered at the end of the target line. */
+  callouts?: PoCCallout[];
   symbolKinds?: ReadonlyMap<string, DisasmCodeKind> | Record<string, DisasmCodeKind>;
   /** Set by `/poc-render` once fonts + frame layout have stabilized for Playwright capture. */
   ready?: boolean;
   id?: string;
   /** When true, stretches to container width instead of locking to `widthPx` (for modal preview). */
   fluid?: boolean;
+}
+
+interface HighlightStyle {
+  rowBg: string;
+  gutterBg: string;
+  accent: string;
+  badgeBg: string;
+  badgeBorder: string;
+  badgeFg: string;
+}
+
+function getHighlightStyle(tone: PoCCalloutTone | undefined, dark: boolean): HighlightStyle {
+  switch (tone) {
+    case "red":
+      return dark
+        ? { rowBg: "rgba(248, 81, 73, 0.16)", gutterBg: "rgba(248, 81, 73, 0.24)", accent: "#F85149", badgeBg: "rgba(248, 81, 73, 0.22)", badgeBorder: "rgba(248, 81, 73, 0.55)", badgeFg: "#FFA198" }
+        : { rowBg: "#FFEBE9", gutterBg: "#FFD8D3", accent: "#CF222E", badgeBg: "#FFDCE0", badgeBorder: "#F3A1A8", badgeFg: "#A40E26" };
+    case "green":
+      return dark
+        ? { rowBg: "rgba(63, 185, 80, 0.16)", gutterBg: "rgba(63, 185, 80, 0.24)", accent: "#3FB950", badgeBg: "rgba(63, 185, 80, 0.22)", badgeBorder: "rgba(63, 185, 80, 0.55)", badgeFg: "#7EE787" }
+        : { rowBg: "#DAFBE1", gutterBg: "#C2F2CC", accent: "#1A7F37", badgeBg: "#C9F5D3", badgeBorder: "#82D896", badgeFg: "#116329" };
+    case "blue":
+      return dark
+        ? { rowBg: "rgba(56, 139, 253, 0.16)", gutterBg: "rgba(56, 139, 253, 0.24)", accent: "#58A6FF", badgeBg: "rgba(56, 139, 253, 0.22)", badgeBorder: "rgba(56, 139, 253, 0.55)", badgeFg: "#A5D6FF" }
+        : { rowBg: "#DDF4FF", gutterBg: "#C1E9FF", accent: "#0969DA", badgeBg: "#CBEAFF", badgeBorder: "#80C4F8", badgeFg: "#0550AE" };
+    default:
+      return dark
+        ? { rowBg: "rgba(210, 153, 34, 0.18)", gutterBg: "rgba(210, 153, 34, 0.26)", accent: "#D29922", badgeBg: "rgba(210, 153, 34, 0.24)", badgeBorder: "rgba(210, 153, 34, 0.55)", badgeFg: "#F0C674" }
+        : { rowBg: "#FFF8C5", gutterBg: "#FCEFA3", accent: "#D4A72C", badgeBg: "#FFF1A8", badgeBorder: "#E5C158", badgeFg: "#7A5600" };
+  }
+}
+
+export function computeAutoPoCWidth(
+  computed: ComputedPoCSlice,
+  calloutByLine: ReadonlyMap<number, PoCCallout>,
+  maxCapPx?: number,
+): number {
+  let maxChars = 0;
+  for (const sc of computed.stickyLines) {
+    const len = (sc.text || "").replace(/\t/g, "    ").length;
+    if (len > maxChars) maxChars = len;
+  }
+  for (const item of computed.bodyLines) {
+    const textLen = item.tokens.reduce((acc, tk) => acc + tk.text.length, 0);
+    const callout = calloutByLine.get(item.lineNo);
+    const extra = callout ? callout.label.length + 7 : 0;
+    if (textLen + extra > maxChars) maxChars = textLen + extra;
+  }
+  const cap = maxCapPx && maxCapPx > 0 ? Math.max(560, Math.min(1600, Math.round(maxCapPx))) : 1280;
+  const est = computed.gutterPx + 38 + Math.ceil(maxChars * computed.fontPx * 0.62);
+  return Math.max(560, Math.min(cap, est));
 }
 
 export const MAX_POC_CAPTURE_LINES = 90;
@@ -70,9 +134,43 @@ export interface ComputedPoCSlice {
   gutterPx: number;
 }
 
+// Snippets are untrusted excerpts. Preserve text and spacing; never parse them as HTML or ASM.
+function snippetTokens(raw: string, language?: string): CodeToken[] {
+  const text = raw.replace(/\t/g, "    ");
+  const plain = (text: string): CodeToken => ({ kind: "plain", text });
+  if (language === "http") {
+    const field = /^([\w-]+:|HTTP\/[\d.]+|[A-Z]+(?= ))/.exec(text);
+    return field ? [{ kind: "control", text: field[0] }, plain(text.slice(field[0].length))] : [plain(text)];
+  }
+  const json = language === "json";
+  if (!json && language !== "shell" && language !== "powershell") return [plain(text)];
+  const pattern = json
+    ? /"(?:\\.|[^"\\])*"|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b|\b(?:true|false|null)\b/g
+    : /"(?:\\.|[^"\\])*"|'[^']*'|(?:^|(?<=\s))#.*|\$[\w:]+|(?:^|(?<=\s))--?[\w-]+|\b\d+\b/g;
+  const tokens: CodeToken[] = [];
+  let offset = 0;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index;
+    if (start > offset) tokens.push(plain(text.slice(offset, start)));
+    const part = match[0];
+    offset = start + part.length;
+    let kind: CodeToken["kind"] = "control";
+    if (part[0] === "#") kind = "comment";
+    else if (part[0] === "$") kind = "var";
+    else if (/^-?\d/.test(part)) kind = "number";
+    else if (part[0] === '"' || part[0] === "'") {
+      kind = json && /^\s*:/.test(text.slice(offset)) ? "func" : "string";
+    }
+    tokens.push({ kind, text: part });
+  }
+  if (offset < text.length) tokens.push(plain(text.slice(offset)));
+  return tokens;
+}
+
 export function computePoCSlice(opts: {
   code: string;
-  language: "pseudocode" | "asm";
+  language: "pseudocode" | "asm" | "snippet";
+  snippetLanguage?: string;
   symbolName?: string;
   startLine: number;
   endLine: number;
@@ -141,19 +239,21 @@ export function computePoCSlice(opts: {
   } else {
     for (let ln = s; ln <= e; ln++) {
       const txt = rawLines[ln - 1] ?? "";
-      if (opts.stripOverlayMeta && isOverlayMetaLine(txt)) {
+      if (opts.language !== "snippet" && opts.stripOverlayMeta && isOverlayMetaLine(txt)) {
         continue;
       }
       bodyLines.push({
         lineNo: ln,
         text: txt,
-        tokens: tokenizeCodeLine(txt, isXml, opts.symbolKinds, "    "),
+        tokens: opts.language === "snippet"
+          ? snippetTokens(txt, opts.snippetLanguage)
+          : tokenizeCodeLine(txt, isXml, opts.symbolKinds, "    "),
       });
     }
   }
 
   let stickyLines: StickyScope[] = [];
-  if (opts.includeStickyScope && bodyLines.length > 0) {
+  if (opts.language !== "snippet" && opts.includeStickyScope && bodyLines.length > 0) {
     const topIdx = bodyLines[0].lineNo - 1;
     if (opts.language === "pseudocode") {
       const allScopes = extractCodeStickyScopes(normalized);
@@ -217,27 +317,54 @@ function renderTokens(tokens: CodeToken[], tokenColors: Record<CodeToken["kind"]
 export function REPoCFrame({
   code,
   language = "pseudocode",
+  snippetLanguage,
   symbolName,
   startLine,
   endLine,
   theme = "light",
   includeStickyScope = true,
   stripOverlayMeta = true,
-  showHeader = false,
-  header,
   widthPx = 1160,
+  autoWidth = false,
+  highlightLines,
+  callouts,
   symbolKinds,
   ready = true,
   id = "poc-shot",
   fluid = false,
 }: REPoCFrameProps) {
-  const palette = RE_CODE_PALETTE[theme === "dark" ? "dark" : "light"];
+  const isDark = theme === "dark";
+  const palette = RE_CODE_PALETTE[isDark ? "dark" : "light"];
   const kindMap = React.useMemo(() => normalizeSymbolKindsMap(symbolKinds), [symbolKinds]);
+  const highlightSet = React.useMemo(() => {
+    const set = new Set<number>();
+    if (Array.isArray(highlightLines)) {
+      for (const ln of highlightLines) {
+        const n = Math.floor(Number(ln));
+        if (n > 0) set.add(n);
+      }
+    }
+    return set;
+  }, [highlightLines]);
+  const calloutByLine = React.useMemo(() => {
+    const map = new Map<number, PoCCallout>();
+    if (Array.isArray(callouts)) {
+      for (const c of callouts) {
+        const n = Math.floor(Number(c?.line));
+        const label = String(c?.label ?? "").trim();
+        if (n > 0 && label && !map.has(n)) {
+          map.set(n, { line: n, label, tone: c.tone });
+        }
+      }
+    }
+    return map;
+  }, [callouts]);
   const computed = React.useMemo(
     () =>
       computePoCSlice({
         code,
         language,
+        snippetLanguage,
         symbolName,
         startLine,
         endLine,
@@ -245,16 +372,18 @@ export function REPoCFrame({
         stripOverlayMeta,
         symbolKinds: kindMap,
       }),
-    [code, language, symbolName, startLine, endLine, includeStickyScope, stripOverlayMeta, kindMap],
+    [code, language, snippetLanguage, symbolName, startLine, endLine, includeStickyScope, stripOverlayMeta, kindMap],
   );
 
-  const cleanHeader = showHeader ? (header || symbolName || "").trim() : "";
-  const clampedWidth = Math.max(720, Math.min(1600, Math.round(widthPx || 1160)));
+  const clampedWidth = autoWidth
+    ? computeAutoPoCWidth(computed, calloutByLine, widthPx)
+    : Math.max(720, Math.min(1600, Math.round(widthPx || 1160)));
 
   return (
     <div
       id={id}
       data-poc-ready={ready ? "1" : "0"}
+      data-poc-kind={language}
       style={{
         width: fluid ? "100%" : `${clampedWidth}px`,
         background: palette.bg,
@@ -267,26 +396,6 @@ export function REPoCFrame({
         textRendering: "geometricPrecision",
       }}
     >
-      {cleanHeader && (
-        <div
-          style={{
-            background: palette.headerBg,
-            color: palette.headerFg,
-            borderBottom: `1px solid ${palette.border}`,
-            padding: "5px 12px",
-            fontFamily: '"Segoe UI", system-ui, -apple-system, sans-serif',
-            fontSize: "11.5px",
-            fontWeight: 500,
-            lineHeight: "18px",
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-          }}
-        >
-          {cleanHeader}
-        </div>
-      )}
-
       {computed.stickyLines.length > 0 && (
         <div
           style={{
@@ -354,41 +463,71 @@ export function REPoCFrame({
       <div style={{ padding: "6px 0 8px 0", background: palette.bg }}>
         <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
           <tbody>
-            {computed.bodyLines.map((item) => (
-              <tr key={item.lineNo}>
-                <td
-                  style={{
-                    width: `${computed.gutterPx}px`,
-                    padding: "0 11px 0 6px",
-                    textAlign: "right",
-                    verticalAlign: "top",
-                    fontSize: `${computed.fontPx}px`,
-                    lineHeight: `${computed.lineHeightPx}px`,
-                    color: palette.gutterFg,
-                    background: palette.gutterBg,
-                    borderRight: `1px solid ${palette.gutterBorder}`,
-                    fontVariantNumeric: "tabular-nums",
-                    userSelect: "none",
-                  }}
-                >
-                  {item.lineNo}
-                </td>
-                <td
-                  style={{
-                    padding: "0 16px 0 14px",
-                    verticalAlign: "top",
-                    fontSize: `${computed.fontPx}px`,
-                    lineHeight: `${computed.lineHeightPx}px`,
-                    color: palette.textFg,
-                    whiteSpace: "pre-wrap",
-                    overflowWrap: "anywhere",
-                    wordBreak: "break-word",
-                  }}
-                >
-                  {renderTokens(item.tokens, palette.tokens)}
-                </td>
-              </tr>
-            ))}
+            {computed.bodyLines.map((item) => {
+              const callout = calloutByLine.get(item.lineNo);
+              const isHighlighted = highlightSet.has(item.lineNo) || Boolean(callout);
+              const hl = isHighlighted ? getHighlightStyle(callout?.tone, isDark) : null;
+              return (
+                <tr key={item.lineNo} data-highlighted={isHighlighted ? "1" : undefined}>
+                  <td
+                    style={{
+                      width: `${computed.gutterPx}px`,
+                      padding: "0 11px 0 6px",
+                      textAlign: "right",
+                      verticalAlign: "top",
+                      fontSize: `${computed.fontPx}px`,
+                      lineHeight: `${computed.lineHeightPx}px`,
+                      color: hl ? hl.badgeFg : palette.gutterFg,
+                      background: hl ? hl.gutterBg : palette.gutterBg,
+                      boxShadow: hl ? `inset 3px 0 0 ${hl.accent}` : undefined,
+                      borderRight: `1px solid ${palette.gutterBorder}`,
+                      fontVariantNumeric: "tabular-nums",
+                      userSelect: "none",
+                      fontWeight: hl ? 600 : undefined,
+                    }}
+                  >
+                    {item.lineNo}
+                  </td>
+                  <td
+                    style={{
+                      padding: "0 16px 0 14px",
+                      verticalAlign: "top",
+                      fontSize: `${computed.fontPx}px`,
+                      lineHeight: `${computed.lineHeightPx}px`,
+                      background: hl ? hl.rowBg : undefined,
+                      color: palette.textFg,
+                      whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      wordBreak: "break-word",
+                    }}
+                  >
+                    {renderTokens(item.tokens, palette.tokens)}
+                    {callout && hl && (
+                      <span
+                        data-poc-callout="1"
+                        style={{
+                          display: "inline-block",
+                          marginLeft: "12px",
+                          padding: "0 7px",
+                          borderRadius: "4px",
+                          border: `1px solid ${hl.badgeBorder}`,
+                          background: hl.badgeBg,
+                          color: hl.badgeFg,
+                          fontFamily: '"Segoe UI", system-ui, -apple-system, sans-serif',
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          lineHeight: `${Math.max(15, computed.lineHeightPx - 3)}px`,
+                          verticalAlign: "baseline",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {"← "}{callout.label}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

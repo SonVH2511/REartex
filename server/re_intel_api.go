@@ -331,6 +331,7 @@ func (s *Server) reRenderReportCitations(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		Markdown string `json:"markdown"`
 		Language string `json:"language"`
+		Style    string `json:"style"` // audit (default, 5-col trace table) | client (clean source+URL table, strips internal refs)
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req)
 	md := req.Markdown
@@ -354,6 +355,7 @@ func (s *Server) reRenderReportCitations(w http.ResponseWriter, r *http.Request)
 		lang = "vi"
 	}
 	ctx := s.buildCitationRenderContext(taskID, t, pg, lang)
+	ctx.Style = re.NormalizeCitationStyle(req.Style)
 	rendered, mapping := re.RenderReadableCitations(md, ctx)
 	audit := re.ValidateReportCitations(rendered, ctx)
 	audit.Mapping = mapping

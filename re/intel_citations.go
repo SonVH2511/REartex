@@ -120,6 +120,7 @@ type CitationAuditReport struct {
 	MissingInExport        []int              `json:"missing_in_export,omitempty"`
 	ExportDiscrepancies    []string           `json:"export_discrepancies,omitempty"`
 	Issues                 []CitationIssue    `json:"issues,omitempty"`
+	Warnings               []string           `json:"warnings,omitempty"`
 	VerificationLimits     string             `json:"verification_limits,omitempty"`
 }
 
@@ -483,11 +484,24 @@ var (
 	reNumericCitation   = regexp.MustCompile(`\[(\d{1,3})\]`)
 	reInlineCodeSpan    = regexp.MustCompile("`[^`]+`")
 	reRefTableRowNumber = regexp.MustCompile(`^\|\s*(?:` + "`" + `)?\[(\d{1,3})\](?:` + "`" + `)?\s*\|`)
+	reMultiInlineSpace  = regexp.MustCompile(`[ \t]{2,}`)
+	reSpaceBeforePunct  = regexp.MustCompile(`[ \t]+([,.;:!?])`)
+	reEmptyParens       = regexp.MustCompile(`\(\s*[,; ]*\s*\)`)
 )
 
+// NormalizeCitationStyle maps an optional caller citation style to "client" or "audit".
+// Defaults to "audit" when empty so existing traceability callers remain unchanged.
+func NormalizeCitationStyle(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "client", "clean", "minimal":
+		return "client"
+	default:
+		return "audit"
+	}
+}
+
 // CitationRenderContext provides read-only lookup maps used to convert opaque
-// internal evidence tokens into readable [1], [2] footnotes plus a traceable
-// reference table.
+// internal evidence tokens into readable [1], [2] footnotes plus a reference table.
 type CitationRenderContext struct {
 	Sources      []IntelSource
 	Claims       []IntelClaim
@@ -495,11 +509,14 @@ type CitationRenderContext struct {
 	FindingsByID map[int64]string
 	KnownRefs    map[string]bool // optional additional valid internal refs (activity:N, poc:N, annotation:N)
 	Language     string          // "vi" | "en"
+	Style        string          // "audit" (default, 5-col trace table) | "client" (clean source+URL table, strips internal refs)
 }
 
 const (
-	traceHeadingVI = "## Nguồn tham khảo và đối chiếu bằng chứng"
-	traceHeadingEN = "## References and Evidence Traceability"
+	traceHeadingVI     = "## Nguồn tham khảo và đối chiếu bằng chứng"
+	traceHeadingEN     = "## References and Evidence Traceability"
+	clientRefHeadingVI = "## Tài liệu tham khảo"
+	clientRefHeadingEN = "## References"
 )
 
 func splitReportAndTraceSection(markdown string) (body string, traceSection string, hasTrace bool) {
@@ -516,6 +533,7 @@ func splitReportAndTraceSection(markdown string) (body string, traceSection stri
 		}
 		low := strings.ToLower(trim)
 		if strings.HasPrefix(low, "## nguồn tham khảo") ||
+			strings.HasPrefix(low, "## tài liệu tham khảo") ||
 			strings.HasPrefix(low, "## references and evidence traceability") ||
 			strings.HasPrefix(low, "## references") {
 			return strings.Join(lines[:i], "\n"), strings.Join(lines[i:], "\n"), true
@@ -665,8 +683,24 @@ func RenderReadableCitations(markdown string, ctx CitationRenderContext) (string
 		}
 	}
 
+	clientMode := NormalizeCitationStyle(ctx.Style) == "client"
 	assigned := map[string]int{}
 	var entries []CitationMapEntry
+
+	tidyStrippedLine := func(orig, cur string) string {
+		indentLen := 0
+		for indentLen < len(orig) && (orig[indentLen] == ' ' || orig[indentLen] == '\t') {
+			indentLen++
+		}
+		indent := orig[:indentLen]
+		rest := cur[min(indentLen, len(cur)):]
+		rest = reEmptyParens.ReplaceAllString(rest, "")
+		rest = reSpaceBeforePunct.ReplaceAllString(rest, "$1")
+		rest = reMultiInlineSpace.ReplaceAllString(rest, " ")
+		rest = strings.TrimRight(rest, " \t")
+		rest = strings.TrimLeft(rest, " ")
+		return indent + rest
+	}
 
 	lines := strings.Split(body, "\n")
 	inFence := false
@@ -683,11 +717,40 @@ func RenderReadableCitations(markdown string, ctx CitationRenderContext) (string
 		if strings.HasPrefix(strings.TrimSpace(ln), "![") {
 			continue
 		}
+		strippedOnLine := false
 		updated := reWrappedInternalRef.ReplaceAllStringFunc(ln, func(tok string) string {
 			m := reWrappedInternalRef.FindStringSubmatch(tok)
 			kind, id, canonical := extractMatchedRef(m)
 			if canonical == "" {
 				return tok
+			}
+			if clientMode {
+				if kind == "src" {
+					if num, exists := assigned[canonical]; exists {
+						replacedAny = true
+						return fmt.Sprintf("[%d]", num)
+					}
+					entry := resolveCitationEntry(maxNum+1, kind, id, canonical, ctx, srcMap, claimMap)
+					if entry.Missing {
+						// Keep unresolved source tokens intact so ValidateReportCitations fails closed.
+						return tok
+					}
+					maxNum++
+					entry.Number = maxNum
+					assigned[canonical] = maxNum
+					entries = append(entries, entry)
+					replacedAny = true
+					return fmt.Sprintf("[%d]", maxNum)
+				}
+				// Strip resolved internal-only tokens (fact/finding/claim/activity/poc/annotation)
+				// from client prose; leave missing refs intact so validation flags typos.
+				entry := resolveCitationEntry(0, kind, id, canonical, ctx, srcMap, claimMap)
+				if entry.Missing {
+					return tok
+				}
+				replacedAny = true
+				strippedOnLine = true
+				return ""
 			}
 			replacedAny = true
 			num, exists := assigned[canonical]
@@ -699,6 +762,9 @@ func RenderReadableCitations(markdown string, ctx CitationRenderContext) (string
 			}
 			return fmt.Sprintf("[%d]", num)
 		})
+		if strippedOnLine {
+			updated = tidyStrippedLine(ln, updated)
+		}
 		lines[i] = updated
 	}
 
@@ -709,9 +775,26 @@ func RenderReadableCitations(markdown string, ctx CitationRenderContext) (string
 	newBody := strings.Join(lines, "\n")
 	vi := strings.ToLower(strings.TrimSpace(ctx.Language)) != "en"
 
+	if len(entries) == 0 {
+		if hasTrace {
+			return strings.TrimRight(newBody, "\n") + "\n\n" + strings.TrimRight(traceSec, "\n") + "\n", nil
+		}
+		return newBody, nil
+	}
+
 	var tbl strings.Builder
 	if !hasTrace {
-		if vi {
+		if clientMode {
+			if vi {
+				tbl.WriteString("\n\n" + clientRefHeadingVI + "\n\n")
+				tbl.WriteString("| Mã | Nguồn | Liên kết |\n")
+				tbl.WriteString("| --- | --- | --- |\n")
+			} else {
+				tbl.WriteString("\n\n" + clientRefHeadingEN + "\n\n")
+				tbl.WriteString("| Ref | Source | Link |\n")
+				tbl.WriteString("| --- | --- | --- |\n")
+			}
+		} else if vi {
 			tbl.WriteString("\n\n" + traceHeadingVI + "\n\n")
 			tbl.WriteString("| Mã | Nguồn / Tọa độ | Phân loại & Phạm vi | Thời điểm | Mã truy ngược |\n")
 			tbl.WriteString("| --- | --- | --- | --- | --- |\n")
@@ -721,7 +804,7 @@ func RenderReadableCitations(markdown string, ctx CitationRenderContext) (string
 			tbl.WriteString("| --- | --- | --- | --- | --- |\n")
 		}
 	} else {
-		tbl.WriteString("\n" + strings.TrimRight(traceSec, "\n") + "\n")
+		tbl.WriteString("\n\n" + strings.TrimRight(traceSec, "\n") + "\n")
 	}
 
 	escCell := func(s string) string {
@@ -733,6 +816,11 @@ func RenderReadableCitations(markdown string, ctx CitationRenderContext) (string
 		return s
 	}
 	for _, e := range entries {
+		if clientMode {
+			fmt.Fprintf(&tbl, "| `[%d]` | %s | %s |\n",
+				e.Number, escCell(e.Label), escCell(e.URL))
+			continue
+		}
 		srcDesc := e.Label
 		if e.URL != "" {
 			srcDesc = fmt.Sprintf("[%s](%s)", e.Label, e.URL)
@@ -834,10 +922,12 @@ func splitExportedBodyAndReferences(exportedText string) (body string, refSec st
 		low := strings.ToLower(trim)
 		noHash := strings.TrimSpace(strings.TrimLeft(low, "#"))
 		isHeading := strings.HasPrefix(low, "## nguồn tham khảo") ||
+			strings.HasPrefix(low, "## tài liệu tham khảo") ||
 			strings.HasPrefix(low, "## references and evidence traceability") ||
 			strings.HasPrefix(low, "## references") ||
 			(len([]rune(noHash)) <= 64 && (noHash == "nguồn tham khảo và đối chiếu bằng chứng" ||
 				noHash == "nguồn tham khảo" ||
+				noHash == "tài liệu tham khảo" ||
 				noHash == "references and evidence traceability" ||
 				noHash == "references"))
 		if isHeading {
@@ -1063,6 +1153,12 @@ func ValidateReportCitations(markdown string, ctx CitationRenderContext) Citatio
 	sort.Strings(rep.BrokenSourceChains)
 
 	rep.CitationCount = len(bodyNums)
+	if rep.CitationCount == 0 && len(ctx.Sources) > 0 && !hasExternalReferenceURL(markdown) {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+			"task has %d recorded intel source(s) but report contains 0 numeric citations and no external reference URLs; for campaign intelligence reports add a compact References/Tài liệu tham khảo section with clean URLs",
+			len(ctx.Sources),
+		))
+	}
 	if len(rep.BrokenInternalRefs) > 0 ||
 		len(rep.UnresolvedNumbers) > 0 ||
 		len(rep.RawInternalTokens) > 0 ||
@@ -1071,6 +1167,25 @@ func ValidateReportCitations(markdown string, ctx CitationRenderContext) Citatio
 		rep.OK = false
 	}
 	return rep
+}
+
+func hasExternalReferenceURL(markdown string) bool {
+	inFence := false
+	for _, ln := range strings.Split(strings.ReplaceAll(markdown, "\r\n", "\n"), "\n") {
+		trim := strings.TrimSpace(ln)
+		if strings.HasPrefix(trim, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || strings.HasPrefix(trim, "![") {
+			continue
+		}
+		scan := reInlineCodeSpan.ReplaceAllString(ln, " ")
+		if reURLInText.MatchString(scan) {
+			return true
+		}
+	}
+	return false
 }
 
 // VerifyCitationsPresentInExportedText verifies exported text (either report.md read

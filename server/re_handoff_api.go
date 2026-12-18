@@ -98,7 +98,7 @@ func (s *Server) listHandoffSkills(domain string) []handoffSkillEntry {
 		}
 		if isRE {
 			low := strings.ToLower(dirName)
-			if !strings.HasPrefix(low, "re-") && !strings.HasPrefix(low, "malware-") && low != "patch-diff" && low != "edr-bypass-re" {
+			if !strings.HasPrefix(low, "re-") && !strings.HasPrefix(low, "malware-") && low != "threat-intelligence" && low != "patch-diff" && low != "edr-bypass-re" {
 				continue
 			}
 		}

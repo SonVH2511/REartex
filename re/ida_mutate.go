@@ -53,8 +53,9 @@ func ParseHexByteString(s string) ([]byte, string, error) {
 }
 
 type idaMutateScriptResult struct {
-	Saved     bool `json:"saved"`
-	SaveError string `json:"save_error"`
+	Saved     bool     `json:"saved"`
+	SaveError string   `json:"save_error"`
+	Warnings  []string `json:"warnings,omitempty"`
 	Results   []struct {
 		ID            int64  `json:"id"`
 		OpKind        string `json:"op_kind"`
@@ -95,18 +96,9 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 	mu := lockIDAArtifact(baseDir)
 	defer mu.Unlock()
 
-	if st, sErr := os.Stat(baseI64); sErr != nil || st.IsDir() || st.Size() == 0 {
-		return nil, errors.New("cached .i64 database not built yet; run IDA static analyzer once first")
-	}
-	workDir, workI64 := baseDir, baseI64
-	if taskID > 0 {
-		workDir, workI64 = taskDir, taskI64
-		if st, sErr := os.Stat(workI64); sErr != nil || st.IsDir() || st.Size() == 0 {
-			cleanIDAUnpackedFragments(baseDir, baseI64)
-			if cErr := copyFileAtomic(baseI64, workI64); cErr != nil {
-				return nil, fmt.Errorf("create task-scoped .i64 overlay: %w", cErr)
-			}
-		}
+	workDir, workI64, err := prepareMutateWorkIDB(baseDir, baseI64, taskDir, taskI64, taskID)
+	if err != nil {
+		return nil, err
 	}
 	cleanIDAUnpackedFragments(workDir, workI64)
 
@@ -133,7 +125,11 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 		extraEnv = append(extraEnv, "IDAUSR="+cleanUsr)
 	}
 
-	scriptArg := fmt.Sprintf(`%s "%s" "%s" "%s"`, scriptPath, opsJSON, outJSON, workI64)
+	saveTmp := filepath.Join(workDir, "sample.next.i64")
+	_ = os.Remove(saveTmp)
+	defer os.Remove(saveTmp)
+
+	scriptArg := fmt.Sprintf(`%s "%s" "%s" "%s"`, scriptPath, opsJSON, outJSON, saveTmp)
 	cliArgs := []string{"-A", "-L" + logFile, "-S" + scriptArg, workI64}
 	_, stderr, runErr := runBoundedCmdEnv(ctx, extraEnv, bin, cliArgs...)
 	cleanIDAUnpackedFragments(workDir, workI64)
@@ -141,16 +137,66 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 	rawOut, readErr := os.ReadFile(outJSON)
 	if readErr != nil {
 		logTail := ""
-		if lb, lErr := os.ReadFile(logFile); lErr == nil && len(lb) > 0 {
-			logTail = trimSnippet(lb, 600)
+		lb, lErr := os.ReadFile(logFile)
+		if lErr == nil && len(lb) > 0 {
+			logTail = trimLogTail(lb, 1600)
 		}
-		return nil, fmt.Errorf("IDA mutator did not produce output (%v): %s %s", runErr, trimSnippet(stderr, 300), logTail)
+		hint := ""
+		if isCorruptIDBOutput(stderr, lb) {
+			quarantineCorruptIDB(workI64)
+			if workI64 != baseI64 {
+				hint = " (corrupted task .i64 quarantined; baseline .i64 is intact — replay active IDB ops)"
+			} else {
+				hint = " (corrupted baseline .i64 quarantined; rebuild baseline .i64 and replay active IDB ops)"
+			}
+		}
+		return nil, fmt.Errorf("IDA mutator did not produce output (%v)%s: %s %s", runErr, hint, trimLogTail(stderr, 400), logTail)
 	}
 	var parsed idaMutateScriptResult
 	if err := json.Unmarshal(rawOut, &parsed); err != nil {
 		return nil, fmt.Errorf("parse IDA mutator JSON: %w", err)
 	}
+	if parsed.Saved {
+		if !isValidIDBFile(saveTmp) {
+			parsed.Saved = false
+			parsed.Symbols = nil
+			parsed.SaveError = "IDA produced a corrupted staged .i64 (missing Root Node); preserved previous .i64 and discarded refreshed symbols"
+		} else if rErr := os.Rename(saveTmp, workI64); rErr != nil {
+			parsed.Saved = false
+			parsed.Symbols = nil
+			parsed.SaveError = fmt.Sprintf("commit staged .i64: %v", rErr)
+		}
+	}
 	return &parsed, nil
+}
+
+// prepareMutateWorkIDB validates the shared baseline .i64 and (when taskID > 0) validates
+// an existing task-private overlay instead of blindly running IDA against a corrupt file.
+// If the task overlay is corrupt, it is quarantined without silently cloning the baseline,
+// avoiding accidental loss of prior synced ops before the caller replays them.
+func prepareMutateWorkIDB(baseDir, baseI64, taskDir, taskI64 string, taskID int64) (string, string, error) {
+	if st, sErr := os.Stat(baseI64); sErr != nil || st.IsDir() || st.Size() == 0 {
+		return "", "", errors.New("cached .i64 database not built yet; run IDA static analyzer once first")
+	}
+	if !isValidIDBFile(baseI64) {
+		return "", "", errors.New("cached baseline .i64 appears corrupted or empty (missing Root Node); rebuild it first")
+	}
+	if taskID <= 0 {
+		return baseDir, baseI64, nil
+	}
+	if st, sErr := os.Stat(taskI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
+		if !isValidIDBFile(taskI64) {
+			cleanIDAUnpackedFragments(taskDir, taskI64)
+			quarantineCorruptIDB(taskI64)
+			return "", "", errors.New("cached task .i64 appears corrupted or empty (missing Root Node) and was quarantined; baseline .i64 is healthy — replay active IDB ops before mutating")
+		}
+		return taskDir, taskI64, nil
+	}
+	cleanIDAUnpackedFragments(baseDir, baseI64)
+	if cErr := copyFileAtomic(baseI64, taskI64); cErr != nil {
+		return "", "", fmt.Errorf("create task-scoped .i64 overlay: %w", cErr)
+	}
+	return taskDir, taskI64, nil
 }
 
 // CopyIDBSnapshot safely copies the cached baseline `.i64` database while holding the artifact lock.
@@ -171,11 +217,17 @@ func CopyIDBSnapshotForTask(blobPath string, taskID int64) ([]byte, error) {
 	targetDir, targetI64 := baseDir, baseI64
 	if taskID > 0 {
 		if st, sErr := os.Stat(taskI64); sErr == nil && !st.IsDir() && st.Size() > 0 {
+			if !isValidIDBFile(taskI64) {
+				return nil, errors.New("cached task .i64 appears corrupted or empty (missing Root Node); baseline .i64 is separate — replay active task IDB ops before exporting")
+			}
 			targetDir, targetI64 = taskDir, taskI64
 		}
 	}
 	if st, sErr := os.Stat(targetI64); sErr != nil || st.IsDir() || st.Size() == 0 {
 		return nil, errors.New("no cached .i64 database exists for this artifact yet — run the IDA analyzer first")
+	}
+	if targetI64 == baseI64 && !isValidIDBFile(baseI64) {
+		return nil, errors.New("cached baseline .i64 appears corrupted or empty (missing Root Node); rebuild it before exporting")
 	}
 	cleanIDAUnpackedFragments(targetDir, targetI64)
 	return os.ReadFile(targetI64)
@@ -351,6 +403,13 @@ def apply_artex_edits():
 			}
 		case "make_string":
 			sb.WriteString(fmt.Sprintf("    ida_bytes.create_strlit(0x%X, %d, ida_nalt.STRTYPE_C); applied += 1\n", op.VA, op.ByteLen))
+		case "define_type":
+			sb.WriteString(fmt.Sprintf("    ida_typeinf.parse_decls(ida_typeinf.get_idati(), %q, None, ida_typeinf.HTI_DCL); applied += 1\n", strings.TrimSpace(op.NewValue)))
+		case "set_num_format":
+			fnName := map[string]string{"char": "op_chr", "hex": "op_hex", "dec": "op_dec", "bin": "op_bin", "oct": "op_oct"}[strings.ToLower(strings.TrimSpace(op.NewValue))]
+			if fnName != "" && op.VA != 0 {
+				sb.WriteString(fmt.Sprintf("    ida_bytes.%s(0x%X, 1); applied += 1\n", fnName, op.VA))
+			}
 		}
 	}
 

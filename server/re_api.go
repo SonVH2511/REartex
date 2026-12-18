@@ -830,6 +830,10 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 	if sym.Disasm != "" {
 		sym.Disasm = re.FormatIDADisasmListing(sym)
 	}
+	if err := pg.ApplyNativeDisplayOps(taskID, aid, sym); err != nil {
+		writeErr(w, http.StatusInternalServerError, "unable to load pending annotations")
+		return
+	}
 	if pending {
 		writeJSON(w, http.StatusOK, struct {
 			*re.Symbol
