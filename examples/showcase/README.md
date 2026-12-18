@@ -27,6 +27,18 @@ This folder contains **15 sanitized, read-only reverse engineering tasks** you c
 | 14 | Malware | `Malware Analysis: Android Dropper (sample.apk)` (6 PoC PNGs + client report) |
 | 15 | Malware / CTI | `Malware & Campaign Analysis: NemesIIS Autohunt (CVE-2026-142748)` (30 PoC PNGs + 15 TI sources + client report) |
 
+## Comparing Harness Evolution: Task `#14` vs Task `#15`
+
+You can open Task `#14` (`Android Dropper`) and Task `#15` (`NemesIIS Autohunt`) side by side to see how REartex's agent harness, visual PoC pipeline, and reporting skills progressed across four releases (`v1.0.0` → `v1.3.0`) plus the latest `main` update. Because the two tasks differ in platform and scope (single Android sample vs. Windows/IIS campaign), this is an illustration of harness and workflow maturity rather than a controlled benchmark on the same binary:
+
+| Dimension | `#14` Android Dropper (`sample.apk`) · `2026-12-05..07` (pre-`v1.0.0`) | `#15` NemesIIS Autohunt (`CVE-2026-142748`) · `2026-12-18` (post-`v1.3.0` / `main`) |
+| --- | --- | --- |
+| PoC & visuals | 6 long `jadx` captures combining multiple behaviors | 30 focused, headerless visuals (`reartex_viewer`, `report_snippet` with highlights/callouts, `report_world-map`) |
+| Symbol renaming & sync | 0 `re_task_symbol_overrides` (18 annotations) | 108 `re_task_symbol_overrides` synced with IDA/viewer (19 annotations) |
+| Threat Intelligence | 0 structured sources, 0 claims | 15 structured sources (10 `full_text_read`), 9 scoped claims |
+| Flow diagrams | `Execution Flow` only (8 stages) | Decoupled `Execution Flow` (13 stages) + `Report Flow` (10 stages, 3 swimlane zones) |
+| Asset pinning & delivery | Originally empty `approved_assets` *(7 digests pinned when packaging)* | 31 pre-pinned `approved_assets` (`report_flow.png` + 30 PoCs); audit tables kept out of client prose |
+
 ## Contents
 
 - `showcase_tasks.json.gz` — Portable, gzip-compressed snapshot of the 15 tasks (only referenced `re_symbols` and entry points are kept; `re_xrefs` are omitted to keep the repository lightweight).

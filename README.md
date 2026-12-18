@@ -13,7 +13,7 @@ Map a program’s execution, trace each finding back to the bytes, and hand the 
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)](docker-compose.yml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-218759)](cmd/reartex-mcp/)
 
-[Latest release](#latest-release) · [Windows desktop](#windows-desktop) · [Quick start](#quick-start) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+[Latest release](#latest-release) · [Windows desktop](#windows-desktop) · [Quick start](#quick-start) · [Showcase tasks](#showcase-tasks) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Features](#features) · [Installation](#installation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
 **[How I built REartex](https://sonvh2511.github.io/post/?slug=blog4)** · Read the design story on my blog (in Vietnamese).
 
@@ -41,6 +41,13 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 - **Research methodology, Vietnamese editorial workflow & MCP/API parity (37 MCP tools)**: added `skills/malware-report/references/campaign-intel.md`, `editorial-examples.md`, and `full-report-example-vi.md` (complete synthetic Vietnamese client report with editorial commentary); aligned RE prompts, `writing.md`, `coverage.md`, and `/api/brain/docs` around a 4-pass Researcher → Analyst → Writer → Reviewer workflow; and added 7 new MCP tools (`reartex_record_intel_source`, `reartex_record_intel_claim`, `reartex_render_report_citations`, `reartex_validate_report_citations`, `reartex_get_report_flow`, `reartex_set_report_flow`, `reartex_seed_report_flow`).
 - **Confined scratch & staging inside `dataDir`**: routed temporary archive extraction, tool scratch, and solver staging into `data/staging` and `data/artifacts/.staging` (`re/scratch.go`) with explicit `TEMP`/`TMP`/`TMPDIR` overrides instead of host `%TEMP%`.
 
+### Since v1.3.0 (on `main`)
+
+- **IDB sync integrity & richer IDA mutations (migration `0025`)**: validates staged, baseline, and task-private `.i64` files (quarantining corrupt task overlays separately from healthy baselines), reports honest batch sync counts and warnings (including the 50-caller refresh cap), and expands `re_idb_ops` with `define_type`, `set_num_format`, and Hex-Rays `L<n>` comments.
+- **Evidence-verified report visuals & cleaner client deliverables**: separates client-facing prose from internal audit tables, hides internal evidence badges on exported Report Flow SVGs, removes decorative PoC header bars, adds offline `reartex_render_snippet` and `reartex_render_world_map` (Natural Earth 1:110m) MCP tools, fixes DOCX nested inline formatting and escaped table pipes, and warns when recorded intelligence sources exist with zero citations and no external reference URLs.
+- **Split `threat-intelligence` skill & lean `malware-report`**: extracted OSINT source evaluation and synthesis into a peer `skills/threat-intelligence/` skill (registered in default `builtinSkillVisibility`), replacing the older `campaign-intel.md`, `editorial-examples.md`, and `full-report-example-vi.md` references under `skills/malware-report/`, and streamlined `malware-report/` into Vietnamese docs focused on one-image-one-behavior PoCs and explicit scheme + domain defanging.
+- **15 sanitized showcase tasks ([`examples/showcase/`](examples/showcase/))**: added a portable, binary-free snapshot of 13 CTF RE tasks and 2 malware analyses (36 PoC PNGs) with a zero-dependency Python 3 loader (`load_showcase.py`).
+
 ## Quick start
 
 | What you want to do | Start here |
@@ -48,6 +55,7 @@ REartex extends [ARTEX](https://github.com/BaaRai/ARTEX) with a self-hosted work
 | Explore the interface without installing anything | Browse the [screenshot gallery](#screenshots) below for the full RE workspace, topology, and report workbench views. |
 | Find the Windows app | [Windows desktop](#windows-desktop) builds a single `REartex.exe` containing both the desktop window and the embedded server (`REartex.exe --server`). |
 | Check a result in an existing workspace | Follow the [sample task](#first-task) below to inspect a synthetic PE binary without needing a database or model. |
+| Load 15 real example tasks locally | Import the sanitized [showcase tasks](#showcase-tasks) (no binaries or scripts; Python 3 stdlib + `psql`). |
 
 ### Try the sample without a server
 
@@ -114,6 +122,33 @@ go run .
 ```
 
 The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` at `0x180001000`. To open the file in the web UI, see [Installation](#installation).
+
+## Showcase tasks
+
+To explore the live web UI on completed investigations without supplying binaries or running an agent, import the **15 sanitized, read-only tasks** in [`examples/showcase/`](examples/showcase/) (~10 MB total: `showcase_tasks.json.gz` + 36 PoC PNGs). It covers Flare-On `#1–#9`, `venom`, `re_fk3`, `vault0_themidaprotect`, `CUR53D_ENTR0PY`, `Android Dropper (sample.apk)`, and `NemesIIS Autohunt (CVE-2026-142748)`.
+
+- **No binaries or runtime data:** excludes `.exe`, `.apk`, `.dll`, archives, `.i64` caches, solver scripts, `re_xrefs`, unreferenced symbols, activity traces, LLM records, server logs, and credentials. Malware indicators in client reports and `re_iocs.defanged` are defanged (`hxxp://`, `hxxps://`, `fxp://`, `[.]`), and the Android dropper's Telegram bot token secret is redacted (`<REDACTED_BOT_TOKEN>`) in both JSON and its PoC PNG.
+- **Safe & idempotent loader:** requires only Python 3 (stdlib) and `psql`, skips tasks whose active name already exists, remaps all IDs/FKs and inline `fact:N` / `src:N` / `poc:N` references above `MAX(id)`, reuses existing `re_artifacts` by `sha256`, and runs inside a single transaction.
+
+After starting REartex once (so PostgreSQL migrations `>= 25` are applied), load the bundle from the repository root:
+
+```sh
+python3 ./examples/showcase/load_showcase.py --config ./config.json --data-dir ./data
+```
+
+On Windows PowerShell, use `python .\examples\showcase\load_showcase.py --config .\config.json --data-dir .\data` (pass `--psql "C:\path\to\psql.exe"` if `psql` is not on `PATH`). See [`examples/showcase/README.md`](examples/showcase/README.md) for the full task table, flags (`--dry-run`, `--sql-out`), and what works without binaries on disk.
+
+### Comparing harness evolution: Task `#14` (APK) vs Task `#15` (IIS)
+
+Importing the showcase also lets you compare two real malware analyses side by side to see how REartex's harness, visual evidence pipeline, and reporting skills evolved across four releases (`v1.0.0` → `v1.3.0`) plus the latest `main` update. Because the two tasks differ in platform and scope (a single Android dropper vs. a Windows/IIS campaign), this comparison illustrates workflow and harness maturity rather than a controlled benchmark on the same sample:
+
+| Dimension | `#14` Android Dropper (`sample.apk`) · pre-`v1.0.0` | `#15` NemesIIS Autohunt (`CVE-2026-142748`) · post-`v1.3.0` (`main`) |
+| --- | --- | --- |
+| PoC & visuals | 6 long `jadx` captures combining multiple behaviors per image | 30 focused, headerless visuals (`reartex_viewer`, `report_snippet` with highlights/callouts, `report_world-map`) |
+| Symbol renaming & sync | 0 `re_task_symbol_overrides` (18 annotations) | 108 `re_task_symbol_overrides` synced with IDA/viewer (19 annotations) |
+| Threat Intelligence | 0 structured sources, 0 claims | 15 structured sources (10 `full_text_read`), 9 scoped claims |
+| Flow diagrams | `Execution Flow` only (8 stages) | Decoupled `Execution Flow` (13 stages) + `Report Flow` (10 stages, 3 swimlane zones) |
+| Asset pinning & delivery | Originally empty `approved_assets` *(7 digests pinned on export)* | 31 pre-pinned `approved_assets` (`report_flow.png` + 30 PoCs); audit tables kept out of client prose |
 
 ## Screenshots
 
@@ -441,5 +476,6 @@ After editing `VERSION`, run `node scripts/sync-version.mjs` to update the label
 - [Analysis methodology](skills/re-methodology/SKILL.md) and [platform and runtime notes](skills/re-platforms-and-runtimes/SKILL.md)
 - [RE API guide](skills/re-artex-api/SKILL.md) and [MCP tool definitions](cmd/reartex-mcp/tools.go)
 - [Artifact metadata](re/metadata.go), [address translation](re/address.go), and [evidence records](re/evidence.go)
+- [Showcase tasks & loader](examples/showcase/README.md) (15 sanitized RE/malware tasks, no binaries)
 
 REartex builds on [ARTEX](https://github.com/BaaRai/ARTEX) and is licensed under the [GNU Affero General Public License v3.0](LICENSE). See [Third-party notices](THIRD_PARTY_NOTICES.md) for component credits and licensing details.
