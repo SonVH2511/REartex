@@ -9,6 +9,10 @@ This folder contains **15 sanitized, read-only reverse engineering tasks** you c
 
 ## Included Tasks (15)
 
+[![REartex task list preview showing the showcase CTF and malware analyses](../../docs/images/reartex/showcase-tasks.jpg)](../../docs/images/reartex/showcase-tasks.jpg)
+
+*Workspace task list preview. This bundle includes 15 of these tasks with IDs normalized to `1–15` (omitting the older duplicate draft `#528`, the unfinished `PhantomSiit4` entries, and token-usage/runtime logs).*
+
 | # | Category | Task Name |
 |---:|---|---|
 | 1 | CTF (Flare-On) | `Flare-On #1 — flarecaptcha` |
@@ -38,6 +42,14 @@ You can open Task `#14` (`Android Dropper`) and Task `#15` (`NemesIIS Autohunt`)
 | Threat Intelligence | 0 structured sources, 0 claims | 15 structured sources (10 `full_text_read`), 9 scoped claims |
 | Flow diagrams | `Execution Flow` only (8 stages) | Decoupled `Execution Flow` (13 stages) + `Report Flow` (10 stages, 3 swimlane zones) |
 | Asset pinning & delivery | Originally empty `approved_assets` *(7 digests pinned when packaging)* | 31 pre-pinned `approved_assets` (`report_flow.png` + 30 PoCs); audit tables kept out of client prose |
+
+| `#14` Flow (pre-`v1.0.0`, single-zone linear) | `#15` Report Flow (post-`v1.3.0`, 3-zone swimlane) |
+| :---: | :---: |
+| [<img src="../../docs/images/reartex/report-flow.png" width="460" alt="Task 14 single-zone linear Android Dropper infection flow">](../../docs/images/reartex/report-flow.png) | [<img src="../../docs/images/reartex/report-flow-nemesiis.png" width="460" alt="Task 15 three-zone swimlane NemesIIS Autohunt report flow">](../../docs/images/reartex/report-flow-nemesiis.png) |
+
+| `#14` PoC (long plain `jadx` capture) | `#15` PoCs (focused viewer snippet + offline world map) |
+| :---: | :---: |
+| [<img src="pocs/task_14/poc_1796655073310_stage-2_targeted_google_play_protect.png" width="460" alt="Task 14 plain multi-method JADX capture without highlights">](pocs/task_14/poc_1796655073310_stage-2_targeted_google_play_protect.png) | [<img src="pocs/task_15/poc_1797558955556_iis_exe_ram-gated_manifest_selection.png" width="460" alt="Task 15 headerless focused code PoC with renamed functions, highlights, and callouts">](pocs/task_15/poc_1797558955556_iis_exe_ram-gated_manifest_selection.png)<br><br>[<img src="pocs/task_15/poc_1797558752532_sihosts_exe_weighted_target_country_.png" width="460" alt="Task 15 offline Natural Earth world map of weighted target countries">](pocs/task_15/poc_1797558752532_sihosts_exe_weighted_target_country_.png) |
 
 ## Contents
 

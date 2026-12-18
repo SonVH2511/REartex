@@ -127,6 +127,10 @@ The sample writes `example/fixture.dll` and maps file offset `0x400` to `.text` 
 
 To explore the live web UI on completed investigations without supplying binaries or running an agent, import the **15 sanitized, read-only tasks** in [`examples/showcase/`](examples/showcase/) (~10 MB total: `showcase_tasks.json.gz` + 36 PoC PNGs). It covers Flare-On `#1–#9`, `venom`, `re_fk3`, `vault0_themidaprotect`, `CUR53D_ENTR0PY`, `Android Dropper (sample.apk)`, and `NemesIIS Autohunt (CVE-2026-142748)`.
 
+[![REartex task list preview showing the showcase CTF and malware analyses](docs/images/reartex/showcase-tasks.jpg)](docs/images/reartex/showcase-tasks.jpg)
+
+*Workspace task list overview. The portable bundle includes 15 of these tasks with IDs normalized to `1–15` (omitting the older duplicate draft `#528`, the unfinished `PhantomSiit4` entries, and token-usage/runtime logs).*
+
 - **No binaries or runtime data:** excludes `.exe`, `.apk`, `.dll`, archives, `.i64` caches, solver scripts, `re_xrefs`, unreferenced symbols, activity traces, LLM records, server logs, and credentials. Malware indicators in client reports and `re_iocs.defanged` are defanged (`hxxp://`, `hxxps://`, `fxp://`, `[.]`), and the Android dropper's Telegram bot token secret is redacted (`<REDACTED_BOT_TOKEN>`) in both JSON and its PoC PNG.
 - **Safe & idempotent loader:** requires only Python 3 (stdlib) and `psql`, skips tasks whose active name already exists, remaps all IDs/FKs and inline `fact:N` / `src:N` / `poc:N` references above `MAX(id)`, reuses existing `re_artifacts` by `sha256`, and runs inside a single transaction.
 
@@ -149,6 +153,14 @@ Importing the showcase also lets you compare two real malware analyses side by s
 | Threat Intelligence | 0 structured sources, 0 claims | 15 structured sources (10 `full_text_read`), 9 scoped claims |
 | Flow diagrams | `Execution Flow` only (8 stages) | Decoupled `Execution Flow` (13 stages) + `Report Flow` (10 stages, 3 swimlane zones) |
 | Asset pinning & delivery | Originally empty `approved_assets` *(7 digests pinned on export)* | 31 pre-pinned `approved_assets` (`report_flow.png` + 30 PoCs); audit tables kept out of client prose |
+
+| `#14` Flow (pre-`v1.0.0`, single-zone linear) | `#15` Report Flow (post-`v1.3.0`, 3-zone swimlane) |
+| :---: | :---: |
+| [<img src="docs/images/reartex/report-flow.png" width="460" alt="Task 14 single-zone linear Android Dropper infection flow">](docs/images/reartex/report-flow.png) | [<img src="docs/images/reartex/report-flow-nemesiis.png" width="460" alt="Task 15 three-zone swimlane NemesIIS Autohunt report flow">](docs/images/reartex/report-flow-nemesiis.png) |
+
+| `#14` PoC (long plain `jadx` capture) | `#15` PoCs (focused viewer snippet + offline world map) |
+| :---: | :---: |
+| [<img src="examples/showcase/pocs/task_14/poc_1796655073310_stage-2_targeted_google_play_protect.png" width="460" alt="Task 14 plain multi-method JADX capture without highlights">](examples/showcase/pocs/task_14/poc_1796655073310_stage-2_targeted_google_play_protect.png) | [<img src="examples/showcase/pocs/task_15/poc_1797558955556_iis_exe_ram-gated_manifest_selection.png" width="460" alt="Task 15 headerless focused code PoC with renamed functions, highlights, and callouts">](examples/showcase/pocs/task_15/poc_1797558955556_iis_exe_ram-gated_manifest_selection.png)<br><br>[<img src="examples/showcase/pocs/task_15/poc_1797558752532_sihosts_exe_weighted_target_country_.png" width="460" alt="Task 15 offline Natural Earth world map of weighted target countries">](examples/showcase/pocs/task_15/poc_1797558752532_sihosts_exe_weighted_target_country_.png) |
 
 ## Screenshots
 
