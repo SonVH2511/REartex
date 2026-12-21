@@ -19,7 +19,7 @@ Trace a finding back to a function, compare it with public research and turn the
 
 [![Client Report in split view with Markdown on the left and a preview of the findings and evidence table on the right](docs/images/reartex/report.png)](docs/images/reartex/report.png)
 
-*Client Report in a development build. In this fictional case, the file contains a hostname. Whether the program contacted it remains an open question.*
+*Client Report in split view. In this fictional case, the file contains a hostname. Whether the program contacted it remains an open question.*
 
 ## Features
 
@@ -47,17 +47,15 @@ The [showcase collection](examples/showcase/) includes 13 reverse engineering ch
 
 ## Latest Release
 
-**v1.4.0** · 18 December 2026
+**v1.5.0** · 21 December 2026
 
-- REartex checks IDA databases before replacing a saved analysis and reports which edits synced.
-- Reports now support annotated excerpts and country maps. Client exports keep internal review details separate from the published text.
-- Agents have separate guides for [OSINT and source evaluation](skills/threat-intelligence/SKILL.md) and [writing malware reports](skills/malware-report/SKILL.md).
+- Added **Intel & Sources** under **Report** to track external publications, passage-linked analytical claims with independent observation counts, persisted TI lookup history, and lightweight Overview summaries.
+- Hardened task data lifecycle and write safety: Archive v4 preserves finding artifact bindings, retest history, RE task tables, and per-task disk files; PoC images are versioned on disk (`pocs/.versions`) and require re-approval when bytes change; report saves and ZIP/DOCX exports enforce unified version and asset checks across UI, API, and agents.
+- Improved **Exploration Graph** with transactional intent-to-evidence linking, follow-up guidance, automatic folding of three or more leaf facts per intent, reset layout, and minimap toggle, alongside coalesced task reads and revision-scoped cache invalidation.
 
 ## Malware analysis and threat intelligence
 
 Select **Malware Analysis** when creating a reverse engineering task. Use **Report** to compare what you can establish from the sample with what other researchers observed in the field.
-
-> The **Intel & Sources** tab and saved lookup history shown here are available in the development build. They are not included in v1.4.0.
 
 ### Intel & Sources
 
@@ -124,7 +122,7 @@ The static inspector reads PE, ELF, Mach-O, WebAssembly, archives and several fi
 
 ### Execution Flow
 
-**Execution Flow** shows what the program does. In this example, two checks lead to the same rejection path. **Exploration Graph** shows how the investigation unfolded. Follow an intent to see the observations it produced and the questions they prompted.
+**Execution Flow** shows what the program does. In this example, two checks lead to the same rejection path. **Exploration Graph** shows how the investigation unfolded. Follow an intent to see the observations it produced and the questions they prompted. Dense branches of three or more leaf facts fold into an expandable stack while keeping follow-up evidence and findings visible.
 
 | Execution Flow | Exploration Graph |
 | :---: | :---: |
@@ -337,7 +335,7 @@ For an HTTP client, the authenticated server publishes the manual at `GET /api/b
 | Static inspector | Go 1.26.11 or later. The example above works independently of the database and model settings. See [re/](re/). |
 | Web workspace | The [Go service](cmd/artex/) serves the API. The [Next.js frontend](web/) can run separately during development or be embedded in the service. |
 | Database | PostgreSQL stores task records. The [Compose configuration](docker-compose.yml) uses PostgreSQL 16. |
-| Windows desktop | The optional [WebView2 launcher](desktop/) is a separate Go module that specifies Go 1.27.4. |
+| Windows desktop | Unified WebView2 client and embedded server built from [desktop/](desktop/) under the root Go module (`-tags embedui`). |
 | Integrations | [Static analysis adapters](re/runners.go) and [skills](skills/) supply optional analysis and review capabilities. |
 
 The [source build script](build.sh) uses npm and rsync. It exports the frontend, copies it to `server/webui/dist`, and builds the backend with the `embedui` tag. The [Dockerfile](Dockerfile) describes the container build. The native IDA and Ghidra adapters also need the [RE helper scripts](scripts/re/) available to the backend. The current container image omits these two scripts. Host applications and Python packages must be accessible from the backend's environment. A container has its own filesystem and PATH.

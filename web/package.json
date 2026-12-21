@@ -1,6 +1,6 @@
 {
   "name": "artex-web",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -12,7 +12,15 @@
     "check": "biome check",
     "check:fix": "biome check --write",
     "prepare": "husky",
-    "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts"
+    "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
+    "test:polling": "node --test scripts/polling.test.mjs",
+    "test:replay": "node --test scripts/replay.test.mjs",
+    "test:tamper-hooks": "node --test scripts/tamper-hooks.test.mjs",
+    "test:upload": "node --test scripts/upload.test.mjs",
+    "test:traffic-stream": "node --test scripts/traffic-stream.test.mjs",
+    "test:i18n": "node scripts/check-i18n.mjs && node --test scripts/i18n.test.mjs",
+    "test:bash": "node --test src/lib/bash-exit-status.test.mjs",
+    "test:re-viewer": "node --test scripts/re-viewer.test.mjs"
   },
   "lint-staged": {
     "*.{js,ts,jsx,tsx}": [
