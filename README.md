@@ -55,6 +55,7 @@ The [showcase collection](examples/showcase/) includes 13 reverse engineering ch
 - **Unified Client Report save & export checks**: UI saves, draft generation, and agent writes share one locked version/asset check (`expected_bundle_hash`), and ZIP/DOCX exports stage one verified asset snapshot.
 - **Honest status & safer task controls**: Strict ID-matched IDB batch sync (no positional guessing), separate **Save and stay paused** vs **Save and resume** Goal actions, and Desktop exit warnings when live task metrics cannot be read.
 - **Exploration Graph & faster reads**: Transactional intent-to-evidence linking with follow-up guidance, automatic folding of three or more leaf facts per intent (with per-group expand, **Reset layout**, and minimap toggle), lightweight Overview summaries, coalesced task reads, and revision-scoped cache invalidation.
+- **Core architecture & shared boundaries**: Consolidated task lifecycle ownership, report writes and exports, versioned PoC storage, IDB batch reconciliation, and read/cache invalidation out of HTTP handlers and agent tools into dedicated domain modules (`db`, `report`, `re`, `server`, and `web/src/lib`), alongside splitting the Intel & Sources UI into focused components, so the UI, HTTP API, MCP bridge, and internal agents share one source of truth.
 
 ## Malware analysis and threat intelligence
 
