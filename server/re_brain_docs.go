@@ -141,6 +141,11 @@ func flowExampleMap() map[string]any {
 }
 
 func brainAPICatalog() []brainAPIEndpointDoc {
+	reportVersion := oaStr("Original bundle_hash. Required for normal updates unless expected_content_hash is supplied.")
+	reportContent := oaStr("Original content_hash, supported for older clients.")
+	reportConflict := map[string]string{"409": "Report version or reviewed assets changed. Keep edits and reconcile."}
+	imageConflict := map[string]string{"409": "poc_version_conflict. Reload the current image and review it before retrying."}
+	reportResponse := oaObj(map[string]any{"client_report": map[string]any{"type": "object"}}, "client_report")
 	activityObjSchema := oaObj(map[string]any{
 		"id":          oaInt("Activity ID", 2108),
 		"node_id":     oaInt("Optional linked intent node ID", 275),
@@ -355,26 +360,28 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Group:   "Goals, Intents & Activities",
 			Method:  "POST",
 			Path:    "/api/tasks/{id}/brain/intents",
-			Summary: "Create an investigation intent (default state='running')",
+			Summary: "Record one question per intent and link it to the evidence that prompted it (default state='running')",
 			RequestSchema: oaObj(map[string]any{
 				"summary":    oaStr("Concise intent summary", "Phase 1: Static triage and byte verification"),
 				"rationale":  oaStr("Why this step matters", "Confirm input format before modeling"),
 				"priority":   oaInt("Priority 1-10 (default 5)", 5),
-				"parent_ids": oaArr(oaInt("Parent fact/finding node ID", 269), "Optional anchor nodes"),
+				"parent_ids": oaArr(oaInt("Fact id or finding_node_id in this task", 269), "List the evidence behind a follow-up. Use [] for an independent branch from Start. Omitting parent_ids defaults to Start and can return a warning."),
 				"state":      oaEnum("Initial state (default running; 'completed' normalized to 'done')", []string{"open", "running", "done", "blocked"}, "running"),
 				"worker":     oaStr("Worker label (default 'external-brain')", "external-brain"),
 			}, "summary"),
 			RequestExample: map[string]any{
-				"summary":   "Phase 1: Static triage and byte verification",
-				"rationale": "Confirm input format before modeling",
-				"state":     "running",
-				"worker":    "external-brain",
+				"summary":    "Reconcile the dates in two sources",
+				"rationale":  "The sources describe the same observation on different dates",
+				"parent_ids": []int64{269, 270},
+				"state":      "running",
+				"worker":     "external-brain",
 			},
 			ResponseStatus: "201",
 			ResponseSchema: oaObj(map[string]any{
 				"id":          oaInt("Created intent node ID", 271),
 				"node":        map[string]any{"type": "object", "description": "Persisted exploration intent node"},
 				"activity_id": oaInt("Emitted round activity ID", 2101),
+				"warning":     oaStr("Advisory when parent_ids was omitted despite prior evidence. The intent was created.", "Intent created as an independent branch."),
 			}, "id", "activity_id"),
 		},
 		{
@@ -922,6 +929,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"title":            oaStr("Document or post title"),
 				"publisher":        oaStr("Publishing organization or researcher"),
 				"url":              oaStr("Canonical http(s) URL"),
+				"source_type":      oaEnum("Source category (inferred if omitted)", []string{"vendor_blog", "advisory", "sandbox", "social_post", "dataset", "news", "report", "other"}, "vendor_blog"),
 				"published_at":     oaStr("Publication date"),
 				"updated_at_src":   oaStr("Revision or erratum date"),
 				"accessed_at":      oaStr("Analyst access date"),
@@ -936,6 +944,89 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"source":       map[string]any{"type": "object"},
 				"evidence_ref": oaStr("Canonical source ref", "src:1"),
 			}, "source", "evidence_ref"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "DELETE",
+			Path:           "/api/tasks/{id}/re/sources/{sid}",
+			Summary:        "Delete an external intelligence source (returns 409 intel_source_in_use with referencing_claim_ids if referenced by claims unless ?force=1)",
+			QueryParams:    []string{"force=1"},
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{"ok": oaBool("Deleted", true)}, "ok"),
+			ExtraResponses: map[string]string{"409": "Conflict — source is still referenced by one or more IntelClaims"},
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/intel/summary",
+			Summary:        "Lightweight TI counts (sources, full_text_sources, claims, ti_lookups, iocs) without loading full dossier payloads",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"sources":           oaInt("Recorded IntelSource count", 5),
+				"full_text_sources": oaInt("Sources with access_status=full_text_read", 4),
+				"claims":            oaInt("Recorded IntelClaim count", 3),
+				"ti_lookups":        oaInt("Persisted TI lookup history count", 2),
+				"iocs":              oaInt("Recorded IOC count", 10),
+			}, "sources", "full_text_sources", "claims", "ti_lookups", "iocs"),
+		},
+		{
+			Group:          "Malware Intelligence & Client Report",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/ti-lookups",
+			Summary:        "List persisted Threat Intelligence indicator lookup history for this task",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"ti_lookups": oaArr(oaObj(map[string]any{"id": oaInt("Stored lookup ID")}, "id"), "Saved history for this task"),
+			}, "ti_lookups"),
+		},
+		{
+			Group: "Malware Intelligence & Client Report", Method: "POST", Path: "/api/tasks/{id}/re/ti-lookup",
+			Summary: "Record a lookup result in task history",
+			RequestSchema: oaObj(map[string]any{
+				"indicator":      oaStr("Input for this history entry"),
+				"indicator_type": oaStr("Optional input type"),
+				"sources":        oaArr(oaStr("Source"), "Optional source selection"),
+				"request_id":     map[string]any{"type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,96}$", "description": "Optional per-task key. Reuse for an identical retry only."},
+			}, "indicator"),
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"persisted": oaBool("True only when the snapshot was saved"), "id": oaInt("Positive ID when saved"),
+				"any_hit": oaBool("Independent of persistence"), "persist_error": oaStr("Present if the result could not be saved"),
+			}, "persisted", "any_hit"),
+			ExtraResponses: map[string]string{"409": "request_id used with different inputs for this task"},
+		},
+		{
+			Group: "Malware Intelligence & Client Report", Method: "GET", Path: "/api/tasks/{id}/re/client-report",
+			Summary: "Read the saved report and its version before editing", ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{"client_report": map[string]any{
+				"type": []string{"object", "null"}, "properties": map[string]any{"bundle_hash": oaStr("Version including assets"), "content_hash": oaStr("Text version")},
+			}}, "client_report"),
+		},
+		{
+			Group: "Malware Intelligence & Client Report", Method: "PUT", Path: "/api/tasks/{id}/re/client-report",
+			Summary: "Save report edits. Ordinary writes without version hashes only create.",
+			RequestSchema: oaObj(map[string]any{
+				"title": oaStr("Title"), "language": oaStr("Report language"), "markdown": oaStr("Report body"), "updated_by": oaStr("Author"),
+				"expected_bundle_hash": reportVersion, "expected_content_hash": reportContent,
+				"expected_asset_hashes": map[string]any{"type": "object", "additionalProperties": oaStr("Digest from the reviewed preview")},
+				"force":                 oaBool("Explicit text overwrite only"), "reapprove_assets": oaBool("Only after reviewing changed assets"),
+			}), ResponseStatus: "200", ResponseSchema: reportResponse, ExtraResponses: reportConflict,
+		},
+		{
+			Group: "Malware Intelligence & Client Report", Method: "GET", Path: "/api/tasks/{id}/re/pocs/{pid}/image",
+			Summary: "Read the requested image revision", QueryParams: []string{"version=reviewed image_version"},
+			ResponseMIME: "image/*", ResponseSchema: map[string]any{"type": "string", "format": "binary"}, ExtraResponses: imageConflict,
+		},
+		{
+			Group: "Malware Intelligence & Client Report", Method: "PATCH", Path: "/api/tasks/{id}/re/pocs/{pid}",
+			Summary:        "Update approval for the reviewed image revision",
+			RequestSchema:  oaObj(map[string]any{"client_approved": oaBool("Set or revoke approval"), "expected_image_version": oaStr("Reviewed image_version. Empty for legacy images.")}, "client_approved"),
+			ResponseSchema: oaObj(map[string]any{"image_version": oaStr("Current revision"), "client_approved": oaBool("Approval state")}), ExtraResponses: imageConflict,
+		},
+		{
+			Group: "Malware Intelligence & Client Report", Method: "DELETE", Path: "/api/tasks/{id}/re/pocs/{pid}",
+			Summary: "Delete the reviewed revision only", QueryParams: []string{"version=required for versioned images. Omit only for unversioned legacy images."},
+			ResponseSchema: oaObj(map[string]any{"ok": oaBool("Deleted")}, "ok"), ExtraResponses: imageConflict,
 		},
 		{
 			Group:          "Malware Intelligence & Client Report",
@@ -974,6 +1065,8 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Group:          "Malware Intelligence & Client Report",
 			Method:         "POST",
 			Path:           "/api/tasks/{id}/re/client-report/draft",
+			RequestSchema:  oaObj(map[string]any{"title": oaStr("Draft title"), "language": oaStr("Report language"), "save": oaBool("False for preview"), "expected_bundle_hash": reportVersion, "expected_content_hash": reportContent}),
+			ExtraResponses: reportConflict,
 			Summary:        "Build traceable client report scaffold (artex_draft) plus summary_diagnostics explaining why each finding/fact was accepted or excluded",
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{
@@ -1076,6 +1169,8 @@ func renderBrainDocsMarkdown() string {
    - To inspect the exact original output (` + "`detail`" + `, ` + "`metadata`" + `, ` + "`execution_origin`" + `) of any prior ` + "`provenance_activity_id`" + `, call ` + "`reartex_get_activity`" + ` (or ` + "`GET /api/tasks/{id}/brain/activity/{aid}`" + `) — strictly read-only, creates no new activity.
 2. **Load Matching Skills**: ` + "`GET /api/skills/re-methodology/files/SKILL.md`" + ` (and ` + "`re-solvers-and-crypto`" + `, ` + "`re-vm-and-bytecode`" + `, ` + "`re-packers-and-obfuscation`" + ` as needed). List/read bundled reference files via ` + "`GET /api/skills/<name>/files`" + `, ` + "`GET /api/skills/<name>/files/references/z3-example.md`" + `, or MCP ` + "`reartex_get_skill(name=\"re-solvers-and-crypto\", file=\"references/z3-example.md\")`" + `.
 3. **Open an Intent**: ` + "`POST /api/tasks/{id}/brain/intents`" + ` (` + "`state: \"running\"`" + `). When finished or blocked, ` + "`PATCH /api/tasks/{id}/brain/intents/{iid}`" + ` with ` + "`done`" + ` or ` + "`blocked`" + ` + ` + "`blocked_reason`" + `.
+   - Record one question per intent. Link its results as they become available. For a follow-up, set **parent_ids** to the fact **id** or **finding_node_id** values that prompted it. Do not use finding_id, intent IDs or the most recent result by default.
+   - Use **parent_ids: []** for an independent question from Start. Omitting the field also starts a branch and may return a warning when evidence exists. A 201 response means the intent was created.
 4. **Analyze, Unpack & Verify on Backend**:
    - Inspect artifacts/bytes/strings/symbols/xrefs via ` + "`GET /api/tasks/{id}/re/artifacts/...`" + ` or run static providers via ` + "`POST .../analyze`" + `.
    - After statically unpacking/decrypting a packed executable, do not stop at raw decrypted bytes with a wiped ` + "`.idata`" + `: reconstruct a **complete, handoff-ready** unpacked binary (` + "`re-packers-and-obfuscation`" + ` §2C.1 — restore OEP, rebuild valid Import Directory/IAT + ` + "`IMAGE_IMPORT_BY_NAME`" + `, and patch verified packer-redirected indirect ` + "`call`" + `/` + "`jmp`" + ` API wrappers back to real IAT slots with an auditable patch note and zero fabrication) and register it as a child artifact (either via ` + "`ARTEX_EXTRACT_DIR`" + ` inside ` + "`/re/solve`" + ` or ` + "`POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack`" + `), then run an integrated analyzer (` + "`ida`" + `/` + "`ghidra`" + `/` + "`rizin`" + `/` + "`jadx`" + `/` + "`llvm-objdump`" + `) on that unpacked child artifact so Byte viewer, Functions & annotations, Call Map (` + "`API / Import`" + `), and report PoCs work on cleanly resolved code/data. Mark genuinely unrecoverable imports explicitly as ` + "`partial_unpack`" + `.
@@ -1111,6 +1206,10 @@ All RE endpoints (` + "`/import`" + `, ` + "`/annotations`" + `, ` + "`/flow`" +
 - Load ` + "`malware-report`" + ` skill (Vietnamese, 3 modes: ` + "`Sample Analysis`" + `, ` + "`Research Translation`" + `, ` + "`Campaign Intelligence`" + `) and on-demand references (` + "`references/writing.md`" + `, ` + "`references/research-translation.md`" + `, ` + "`references/coverage.md`" + `, ` + "`references/artifact-evidence.md`" + `, ` + "`references/evidence-and-delivery.md`" + `) via ` + "`GET /api/skills/malware-report/files/...`" + `. For multi-source OSINT/TI and TI <-> RE cross-validation (when ` + "`network_policy=\"restricted\"`" + `), load the peer skill ` + "`threat-intelligence`" + ` (` + "`references/source-evaluation.md`" + `, ` + "`references/intelligence-synthesis.md`" + `).
 - Report illustrations require title and a same-task evidence_ref. MCP tools reartex_render_snippet and reartex_render_world_map accept task_id plus the figure fields. Excerpts must occur verbatim in the record (for src or claim, in an evidence link excerpt). Use POST /api/tasks/{id}/re/pocs/capture with mode=snippet, language and verbatim snippet. Use POST /api/tasks/{id}/re/pocs/world-map with primary (ISO-2 array), primary_label and optionally secondary plus secondary_label. Review the result against the cited source before approving.
 - Keep traceability in DB (` + "`POST /api/tasks/{id}/re/sources`" + `, ` + "`POST /api/tasks/{id}/re/claims`" + `, no source-level blanket ` + "`verified`" + ` flag) and out of default client prose. Inspect each retained image (including reused ones) against its paragraph and review rendered Word pages before delivery; report any unchecked items in the handoff.
+- GET /api/tasks/{id}/re/ti-lookups returns ti_lookups. POST /api/tasks/{id}/re/ti-lookup accepts an optional request_id per task for retries of the same input. Changing the body with the same key returns HTTP 409. Only persisted=true with a positive ID confirms a history entry. Retain transient results on persist_error.
+- Send the preview's approved_assets as expected_asset_hashes on first save.
+- A normal report write without version hashes creates only. Before editing, read GET /api/tasks/{id}/re/client-report. Send the saved bundle_hash as expected_bundle_hash on PUT or on draft generation with save=true. On HTTP 409 keep local edits and reconcile with the current report. An explicit force overwrites text only. Changed assets require separate review and reapprove_assets. Do not auto-retry either confirmation.
+- For image approval send the reviewed image_version as expected_image_version on PATCH /api/tasks/{id}/re/pocs/{pid}. Use ?version= on preview and deletion with the same token. Only legacy images allow deletion without a version. Reload and review on HTTP 409.
 - Treat ` + "`POST /api/tasks/{id}/re/client-report/draft`" + ` (` + "`artex_draft`" + `) strictly as a traceable scaffold (inspect ` + "`summary_diagnostics`" + ` for Overview inclusion/exclusion reasons).
 - Optionally call ` + "`POST /api/tasks/{id}/re/client-report/citations/render`" + ` (` + "`style: \"client\"`" + ` for clean source + URL table, ` + "`style: \"audit\"`" + ` for 5-column internal traceability) and ` + "`POST /api/tasks/{id}/re/client-report/citations/validate`" + ` when citations are used. Final DOCX/ZIP exports default to ` + "`citation_style=client`" + ` for any unrendered raw tokens (pass ` + "`?citation_style=audit`" + ` for internal trace output) and fail closed with HTTP 422 on broken citations (` + "`strict_citations=0`" + ` cannot bypass final checks; use ` + "`?mode=draft`" + ` for WIP exports).
 
@@ -1256,7 +1355,7 @@ func buildBrainOpenAPISpec() map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "REartex External Brain & RE API",
-			"version":     "1.4.0",
+			"version":     "1.5.0",
 			"description": "Authenticated HTTP API for external AI brains, CLI helpers (scripts/reartex_cli.py), and the REartex MCP server (cmd/reartex-mcp).",
 		},
 		"security": []map[string]any{{"bearerAuth": []string{}}},

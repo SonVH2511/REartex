@@ -824,6 +824,14 @@ export interface TaskGoal {
   ts: string;
 }
 
+export interface GoalWriteResult extends TaskGoal {
+  saved: boolean;
+  readback_failed?: boolean;
+  resume_requested: boolean;
+  resume_status: "not_requested" | "admitted" | "queued" | "failed";
+  resume_reason?: "task_state_changed" | "admission_failed" | "waiting_for_admission";
+}
+
 // Operation constraints for the constraint management card (allow=permit / deny=forbid).
 export type ConstraintKind = "allow" | "deny";
 export interface TaskConstraint {
@@ -2424,6 +2432,7 @@ export interface REPoCMedia {
   height?: number;
   evidence_ref?: string;
   client_approved?: boolean;
+  image_version?: string;
   created_at: string;
 }
 
@@ -2456,9 +2465,112 @@ export interface REReportReviewNotice {
   reasons?: string[];
 }
 
+export type REIntelSourceType =
+  | "vendor_blog"
+  | "advisory"
+  | "sandbox"
+  | "social_post"
+  | "dataset"
+  | "news"
+  | "report"
+  | "other";
+
+export type REIntelOriginType = "original_observation" | "cited_secondary" | "mixed" | "unknown";
+
+export type REIntelAccessStatus = "full_text_read" | "excerpt_only" | "secondary_only" | "unreachable";
+
+export interface REIntelSource {
+  id: number;
+  task_id: number;
+  title: string;
+  publisher: string;
+  url?: string;
+  source_type?: REIntelSourceType | string;
+  published_at?: string;
+  updated_at_src?: string;
+  accessed_at?: string;
+  origin_type: REIntelOriginType | string;
+  cited_source_id?: number | null;
+  cited_source_ref?: string;
+  access_status: REIntelAccessStatus | string;
+  scope_note?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface REIntelEvidenceLink {
+  source_id?: number | null;
+  internal_ref?: string;
+  locator: string;
+  origin_kind: "original_observation" | "cited_secondary" | "unknown" | string;
+  cited_original_source_id?: number | null;
+  cited_original_ref?: string;
+  relation: "supports" | "contradicts" | "limits" | string;
+  excerpt?: string;
+}
+
+export interface REIntelClaim {
+  id: number;
+  task_id: number;
+  statement: string;
+  subject: string;
+  timeframe?: string;
+  scope: string;
+  confidence: "high" | "moderate" | "low" | "insufficient" | string;
+  rationale: string;
+  revision_trigger?: string;
+  category: "sample_direct" | "external_context" | "synthesis" | string;
+  evidence_links: REIntelEvidenceLink[];
+  independent_observation_count?: number;
+  unresolved_supporting_links?: number;
+  provenance_limits?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RETISourceResult {
+  source: string;
+  status: string;
+  summary?: string;
+  families?: string[];
+  tags?: string[];
+  data?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface RETILookupRecord {
+  id?: number;
+  task_id?: number;
+  persisted?: boolean;
+  persist_error?: string;
+  indicator: string;
+  indicator_type: string;
+  defanged: string;
+  any_hit: boolean;
+  families?: string[];
+  tags?: string[];
+  related_hashes?: string[];
+  sources: RETISourceResult[];
+  pivot_urls?: Record<string, string>;
+  policy_note?: string;
+  queried_at: string;
+  created_at?: string;
+}
+
+export interface REIntelSummary {
+  sources: number;
+  full_text_sources: number;
+  claims: number;
+  ti_lookups: number;
+  iocs: number;
+}
+
 export interface REMalwareDossier {
   iocs: REIOC[];
   c2_commands: REC2Command[];
+  sources?: REIntelSource[];
+  claims?: REIntelClaim[];
+  ti_lookups?: RETILookupRecord[];
   flow_graph?: REFlowGraph | null;
   report_flow?: REReportFlowRecord | null;
   pocs: REPoCMedia[];

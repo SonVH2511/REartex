@@ -93,6 +93,7 @@ import type {
   RETopologyOriginClass,
   REXref,
 } from "@/lib/types";
+import { onTaskWrite } from "@/lib/task-reads";
 import { cn } from "@/lib/utils";
 
 type SymbolCategory = "all" | "analyzed" | "user" | "native_lib" | "dynamic_api" | "decompiled";
@@ -100,24 +101,6 @@ type SymbolSort = "priority" | "va" | "size" | "name";
 type CodePaneLayout = "split" | "pseudocode" | "asm";
 type ViewerSymbol = RESymbol & { retryDecompile?: boolean };
 
-// Share work in progress across tab remounts. IDA can legitimately return
-// only assembly. Remember the miss briefly without caching any code.
-const decompiling = new Map<string, Promise<RESymbol>>();
-const emptyUntil = new Map<string, number>();
-function loadPseudocode(key: string, taskId: string, sym: RESymbol) {
-  const existing = decompiling.get(key);
-  if (existing) return existing;
-  const request = api.reGetSymbol(taskId, sym.artifact_id, sym.id).then((full) => {
-    if (!full.pseudocode) {
-      const now = Date.now();
-      for (const [k, until] of emptyUntil) if (until <= now) emptyUntil.delete(k);
-      emptyUntil.set(key, now + 60_000);
-    }
-    return full;
-  }).finally(() => decompiling.delete(key));
-  decompiling.set(key, request);
-  return request;
-}
 type AsmViewMode = "function" | "linear" | "graph";
 type BottomDockTab = "xrefs" | "notes" | "edits" | null;
 
@@ -423,6 +406,16 @@ export function RECodeTab({
     () => openTabs.find((tb) => tb.id === activeTabId) ?? openTabs[0] ?? null,
     [openTabs, activeTabId],
   );
+  // The API coalesces reads across mounts. Only retain negative hints
+  // within this editor, never code or cross-session pending promises.
+  const emptyUntil = React.useRef(new Map<string, number>());
+  React.useEffect(() => {
+    const misses = emptyUntil.current;
+    misses.clear();
+    return onTaskWrite((task, groups) => {
+      if (task === encodeURIComponent(taskId) && groups.includes("inventory")) misses.clear();
+    });
+  }, [taskId]);
   const needsPseudocode = paneLayout !== "asm" || !selectedSym?.disasm;
   React.useEffect(() => {
     if (!needsPseudocode || !selectedSym?.decompile_pending || selectedSym.artifact_id !== artifactId) return;
@@ -432,13 +425,24 @@ export function RECodeTab({
       // Never steal focus or overwrite a newer edit, reload or reopened tab.
       setOpenTabs((tabs) => tabs.map((tab) => tab === selectedSym ? next : tab));
     };
-    if ((emptyUntil.get(key) ?? 0) > Date.now() && selectedSym.disasm) {
+    if ((emptyUntil.current.get(key) ?? 0) > Date.now() && selectedSym.disasm) {
       finish(selectedSym);
       return;
     }
     // Skip functions passed through while quickly navigating the list.
     const timer = window.setTimeout(() => {
-      void loadPseudocode(key, taskId, selectedSym).then(finish, () => finish(selectedSym));
+      void api.reGetSymbol(taskId, artifactId, selectedSym.id).then((full) => {
+        const misses = emptyUntil.current;
+        if (full.pseudocode) misses.delete(key);
+        else {
+          const now = Date.now();
+          for (const [k, until] of misses) if (until <= now) misses.delete(k);
+          const oldest = misses.keys().next();
+          if (misses.size >= 64 && !oldest.done) misses.delete(oldest.value);
+          misses.set(key, now + 60_000);
+        }
+        finish(full);
+      }, () => finish(selectedSym));
     }, selectedSym.disasm ? 150 : 0);
     return () => window.clearTimeout(timer);
   }, [artifactId, needsPseudocode, selectedSym, taskId]);
@@ -1895,7 +1899,7 @@ export function RECodeTab({
             variant="ghost"
             size="sm"
             onClick={() => {
-              emptyUntil.delete(`${taskId}/${selectedSym.artifact_id}/${selectedSym.id}`);
+              emptyUntil.current.delete(`${taskId}/${selectedSym.artifact_id}/${selectedSym.id}`);
               setOpenTabs((tabs) => tabs.map((tab) => tab === selectedSym
                 ? { ...tab, decompile_pending: true, retryDecompile: false }
                 : tab));

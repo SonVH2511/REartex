@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,7 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 3
+	TaskArchiveFormatVersion       = 4
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 )
@@ -39,13 +40,15 @@ const (
 )
 
 var (
-	ErrTaskArchiveNotFound       = errors.New("task archive not found")
-	ErrTaskArchiveIneligible     = errors.New("task must be paused or terminal before archiving")
-	ErrTaskArchiveQueued         = errors.New("queued task must be paused before archiving")
-	ErrTaskArchiveDependent      = errors.New("task is inherited by a live task")
-	ErrTaskArchiveState          = errors.New("task archive state does not allow this operation")
-	ErrTaskArchiveDeleteBlocked  = errors.New("task archive is required by another archive")
-	ErrTaskArchiveFormatMismatch = errors.New("task archive format is not supported")
+	ErrTaskArchiveNotFound           = errors.New("task archive not found")
+	ErrTaskArchiveIneligible         = errors.New("task must be paused or terminal before archiving")
+	ErrTaskArchiveQueued             = errors.New("queued task must be paused before archiving")
+	ErrTaskArchiveDependent          = errors.New("task is inherited by a live task")
+	ErrTaskArchiveState              = errors.New("task archive state does not allow this operation")
+	ErrTaskArchiveDeleteBlocked      = errors.New("task archive is required by another archive")
+	ErrTaskArchiveFormatMismatch     = errors.New("task archive format is not supported")
+	ErrTaskArchiveIncompleteSnapshot = errors.New("archive snapshot is missing required task tables or child relations")
+	ErrTaskArchiveSnapshotDrifted    = errors.New("task data changed after archive snapshot; aborting compaction")
 )
 
 // TaskArchive is the compact PostgreSQL record retained while a task is cold.
@@ -129,6 +132,14 @@ type TaskArchivePage struct {
 	Size  int           `json:"size"`
 }
 
+// ArchiveFileDigest records path, size, and SHA-256 digest of a regular file
+// included inside the archive package so restore verifies payload integrity.
+type ArchiveFileDigest struct {
+	RelativePath string `json:"relative_path"`
+	Size         int64  `json:"size"`
+	SHA256       string `json:"sha256"`
+}
+
 // TaskArchiveSnapshot is serialized into manifest.json inside the cold package.
 // Small tables remain JSON arrays in Tables. Large v2 tables are streamed to
 // package files listed in StreamedTables so their size is not bounded by memory.
@@ -143,8 +154,11 @@ type TaskArchiveSnapshot struct {
 	ExclusiveAssetIDs []int64                    `json:"exclusive_asset_ids"`
 	Tables            map[string]json.RawMessage `json:"tables"`
 	StreamedTables    map[string]string          `json:"streamed_tables,omitempty"`
-	DataCounts        map[string]int64           `json:"data_counts"`
-	AggregateStats    map[string]any             `json:"aggregate_stats"`
+	// In-memory proof for the streamed rows during compaction only.
+	llmRecordsDigest []byte
+	FileDigests      []ArchiveFileDigest `json:"file_digests,omitempty"`
+	DataCounts       map[string]int64    `json:"data_counts"`
+	AggregateStats   map[string]any      `json:"aggregate_stats"`
 }
 
 func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
@@ -563,6 +577,51 @@ UNION SELECT value::bigint FROM findings finding
       ) value WHERE finding.task_id=$1 AND value ~ '^[0-9]+$'`
 }
 
+type archiveTableQuery struct {
+	name  string
+	query string
+	args  []any
+}
+
+// Keep snapshot reads and pre-delete validation on exactly the same row set and ordering.
+func archiveTableQueries(taskID, expID int64) []archiveTableQuery {
+	queries := []archiveTableQuery{
+		{"tasks", `SELECT * FROM tasks WHERE id=$1`, []any{taskID}},
+		{"explorations", `SELECT * FROM explorations WHERE id=$1`, []any{expID}},
+		{"exploration_nodes", `SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
+		{"exploration_edges", `SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id,rel`, []any{expID}},
+		{"exploration_anchors", `SELECT anchor.* FROM exploration_anchors anchor JOIN exploration_nodes node ON node.id=anchor.node_id WHERE node.exploration_id=$1 ORDER BY node_id,asset_id`, []any{expID}},
+		{"task_constraints", `SELECT * FROM task_constraints WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
+		{"activity", `SELECT * FROM activity WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
+		{"task_relations", `SELECT * FROM task_relations WHERE task_id=$1 ORDER BY created_at,source_task_id`, []any{taskID}},
+		{"task_asset_links", `SELECT * FROM task_asset_links WHERE task_id=$1 ORDER BY asset_id`, []any{taskID}},
+		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
+		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
+		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},
+		{"finding_artifact_bindings", `SELECT b.* FROM finding_artifact_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
+		{"finding_retests", `SELECT r.* FROM finding_retests r JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1 ORDER BY r.finding_id,r.id`, []any{taskID}},
+		{"re_artifacts", `SELECT a.* FROM re_artifacts a WHERE a.id IN (` + archiveREArtifactIDsQuery() + `) ORDER BY a.id`, []any{taskID}},
+		{"re_analysis_records", `SELECT r.* FROM re_analysis_records r WHERE r.task_id=$1 OR r.artifact_id IN (` + archiveREArtifactIDsQuery() + `) ORDER BY r.id`, []any{taskID}},
+		{"re_symbols", `SELECT s.* FROM re_symbols s WHERE s.artifact_id IN (` + archiveREArtifactIDsQuery() + `) ORDER BY s.id`, []any{taskID}},
+		{"llm_records", `SELECT * FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
+		{"llm_usage", `SELECT * FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2 ORDER BY id`, []any{strconv.FormatInt(taskID, 10), expID}},
+		{"skill_usage", `SELECT * FROM skill_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
+		{"tool_usage", `SELECT * FROM tool_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
+		{"intercept_pending", `SELECT * FROM intercept_pending WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
+		{"side_question_sessions", `SELECT * FROM side_question_sessions WHERE task_id=$1 ORDER BY session_key`, []any{taskID}},
+		{"side_question_requests", `SELECT r.* FROM side_question_requests r JOIN side_question_sessions s ON s.session_key=r.session_key WHERE s.task_id=$1 ORDER BY r.session_key,r.ordinal`, []any{taskID}},
+		{"assets", `SELECT asset.* FROM assets asset WHERE asset.id IN (` + archiveAssetIDsQuery() + `) ORDER BY asset.id`, []any{taskID, expID}},
+	}
+	for _, p := range AllSchemaTablePolicies {
+		if p.TaskRowOrder != "" {
+			queries = append(queries, archiveTableQuery{p.Table, "SELECT * FROM " + p.Table + " WHERE task_id=$1 ORDER BY " + p.TaskRowOrder, []any{taskID}})
+		}
+	}
+	return queries
+}
+
 // SnapshotTaskArchive reads one repeatable PostgreSQL snapshot. Task-owned Agent
 // writes are already quiescent at the server barrier; repeatable-read also keeps
 // the asset and accounting views mutually consistent during serialization.
@@ -597,45 +656,21 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		return nil, err
 	}
 	tables := make(map[string]json.RawMessage)
-	queries := []struct {
-		name  string
-		query string
-		args  []any
-	}{
-		{"tasks", `SELECT * FROM tasks WHERE id=$1`, []any{taskID}},
-		{"explorations", `SELECT * FROM explorations WHERE id=$1`, []any{expID}},
-		{"exploration_nodes", `SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
-		{"exploration_edges", `SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id`, []any{expID}},
-		{"exploration_anchors", `SELECT anchor.* FROM exploration_anchors anchor JOIN exploration_nodes node ON node.id=anchor.node_id WHERE node.exploration_id=$1 ORDER BY node_id,asset_id`, []any{expID}},
-		{"task_constraints", `SELECT * FROM task_constraints WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
-		{"activity", `SELECT * FROM activity WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
-		{"task_relations", `SELECT * FROM task_relations WHERE task_id=$1 ORDER BY created_at,source_task_id`, []any{taskID}},
-		{"task_asset_links", `SELECT * FROM task_asset_links WHERE task_id=$1 ORDER BY asset_id`, []any{taskID}},
-		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
-		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
-		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
-		{"finding_traffic_bindings", `SELECT b.* FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE f.task_id=$1 ORDER BY b.finding_id,b.position,b.id`, []any{taskID}},
-		{"traffic_evidence_snapshots", `SELECT s.* FROM traffic_evidence_snapshots s WHERE EXISTS(SELECT 1 FROM finding_traffic_bindings b JOIN findings f ON f.id=b.finding_id WHERE b.snapshot_id=s.id AND f.task_id=$1) ORDER BY s.id`, []any{taskID}},
-		{"llm_records", `SELECT * FROM llm_records WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
-		{"llm_usage", `SELECT * FROM llm_usage WHERE COALESCE(task_id,'')=$1 OR exploration_id=$2 ORDER BY id`, []any{strconv.FormatInt(taskID, 10), expID}},
-		{"skill_usage", `SELECT * FROM skill_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
-		{"tool_usage", `SELECT * FROM tool_usage WHERE task_id=$1 OR exploration_id=$2 ORDER BY id`, []any{taskID, expID}},
-		{"intercept_pending", `SELECT * FROM intercept_pending WHERE COALESCE(task_id,'')=$1 ORDER BY id`, []any{strconv.FormatInt(taskID, 10)}},
-		{"side_question_sessions", `SELECT * FROM side_question_sessions WHERE task_id=$1 ORDER BY session_key`, []any{taskID}},
-		{"side_question_requests", `SELECT r.* FROM side_question_requests r JOIN side_question_sessions s ON s.session_key=r.session_key WHERE s.task_id=$1 ORDER BY r.ordinal`, []any{taskID}},
-		{"assets", `SELECT asset.* FROM assets asset WHERE asset.id IN (` + archiveAssetIDsQuery() + `) ORDER BY asset.id`, []any{taskID, expID}},
-	}
+	queries := archiveTableQueries(taskID, expID)
+	var llmDigest []byte
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
 	for _, query := range queries {
 		if query.name == "llm_records" && llmRecords != nil {
-			count, err := streamArchiveRows(tx, llmRecords, query.query, query.args...)
+			digest := sha256.New()
+			count, err := streamArchiveRows(tx, io.MultiWriter(llmRecords, digest), query.query, query.args...)
 			if err != nil {
 				return nil, fmt.Errorf("snapshot %s: %w", query.name, err)
 			}
 			tables[query.name] = json.RawMessage("[]")
 			counts[query.name] = count
 			streamedTables[query.name] = TaskArchiveLLMRecordsPath
+			llmDigest = digest.Sum(nil)
 			continue
 		}
 		raw, count, err := queryArchiveRows(tx, query.query, query.args...)
@@ -675,7 +710,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		FormatVersion: TaskArchiveFormatVersion, CreatedAt: time.Now().UTC(), TaskID: taskID,
 		ExplorationID: expID, SourceTaskIDs: sources, Hosts: hosts, ExclusiveHosts: exclusiveHosts,
 		ExclusiveAssetIDs: exclusiveAssetIDs, Tables: tables, StreamedTables: streamedTables,
-		DataCounts: counts, AggregateStats: stats,
+		DataCounts: counts, AggregateStats: stats, llmRecordsDigest: llmDigest,
 	}
 	return snapshot, tx.Commit()
 }

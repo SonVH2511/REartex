@@ -18,6 +18,7 @@ import {
 
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { onTaskWrite } from "@/lib/task-reads";
 import { setVisibleInterval } from "@/lib/polling";
 import {
   type CoverageHandoff,
@@ -69,6 +70,7 @@ const refreshMs = 30_000;
 function useSnapshot(taskId: string, visible: boolean) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [busy, setBusy] = useState(false);
+  const shown = useRef(visible);
   const request = useRef<((force: boolean) => Promise<void>) | null>(null);
 
   // The panel stays mounted (keyed by task). Switching tabs should neither
@@ -77,17 +79,29 @@ function useSnapshot(taskId: string, visible: boolean) {
     let disposed = false;
     let pending = false;
     let freshUntil = 0;
+    let revision = 0;
+    const unsubscribe = onTaskWrite((task, groups) => {
+      if (task !== encodeURIComponent(taskId) || !groups.includes("coverage")) return;
+      revision++;
+      freshUntil = 0;
+      if (shown.current) void request.current?.(false);
+    });
     request.current = async (force) => {
-      if (pending || (!force && Date.now() < freshUntil)) return;
+      if (pending || document.visibilityState === "hidden" || (!force && Date.now() < freshUntil)) return;
+      const started = revision;
       pending = true;
       freshUntil = 0;
       setBusy(true);
       try {
         // Only Functions needs the topology. Start it in parallel without
         // blocking the evidence map, review queue or the four counters on it.
-        const topology = Promise.allSettled([api.reTaskTopology(taskId)]);
-        const [handoff, graph] = await Promise.allSettled([api.reCoverageHandoff(taskId), api.reGetFlowGraph(taskId, false)]);
-        if (disposed) return;
+        const isCurrent = () => !disposed && started === revision;
+        const topology = Promise.allSettled([api.reTaskTopology(taskId, undefined, isCurrent)]);
+        const [handoff, graph] = await Promise.allSettled([
+          api.reCoverageHandoff(taskId, isCurrent),
+          api.reGetFlowGraph(taskId, false, isCurrent),
+        ]);
+        if (!isCurrent()) return;
         const next: Snapshot = { errors: [] };
         if (handoff.status === "fulfilled" && String(handoff.value?.task_id) === taskId) next.handoff = handoff.value;
         else next.errors.push(t("Task records"));
@@ -100,7 +114,7 @@ function useSnapshot(taskId: string, visible: boolean) {
         setSnapshot((previous) => ({ ...next, topo: previous?.topo }));
 
         const [topo] = await topology;
-        if (disposed) return;
+        if (!isCurrent()) return;
         if (topo.status === "fulfilled") {
           setSnapshot({ ...next, topo: topo.value });
           if (!next.errors.length) freshUntil = Date.now() + refreshMs;
@@ -109,16 +123,21 @@ function useSnapshot(taskId: string, visible: boolean) {
         }
       } finally {
         pending = false;
-        if (!disposed) setBusy(false);
+        if (!disposed) {
+          setBusy(false);
+          if (started !== revision && shown.current) void request.current?.(false);
+        }
       }
     };
     return () => {
+      unsubscribe();
       disposed = true;
       request.current = null;
     };
   }, [taskId]);
 
   useEffect(() => {
+    shown.current = visible;
     if (!visible) return;
     void request.current?.(false);
     return setVisibleInterval(() => request.current?.(true), refreshMs);

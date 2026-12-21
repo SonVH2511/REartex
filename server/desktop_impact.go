@@ -12,11 +12,12 @@ import (
 // measurable; idle HTTP/browser tabs cannot be enumerated reliably and are
 // flagged explicitly via web_tabs_measurable=false.
 type DesktopExitImpact struct {
-	RunningTasks      int  `json:"running_tasks"`
-	RunningSolverJobs int  `json:"running_solver_jobs"`
-	ActiveChatRuns    int  `json:"active_chat_runs"`
-	ActiveStreams     int  `json:"active_streams"`
-	WebTabsMeasurable bool `json:"web_tabs_measurable"`
+	TaskMetricsAvailable bool `json:"task_metrics_available"`
+	RunningTasks         int  `json:"running_tasks"`
+	RunningSolverJobs    int  `json:"running_solver_jobs"`
+	ActiveChatRuns       int  `json:"active_chat_runs"`
+	ActiveStreams        int  `json:"active_streams"`
+	WebTabsMeasurable    bool `json:"web_tabs_measurable"`
 }
 
 func (s *Server) computeDesktopExitImpact() DesktopExitImpact {
@@ -41,7 +42,9 @@ func (s *Server) computeDesktopExitImpact() DesktopExitImpact {
 		}
 		var metrics map[int64]db.TaskListMetrics
 		if pg := s.m.PG(); pg != nil {
-			metrics, _ = pg.TaskListMetricsAll()
+			var err error
+			metrics, err = pg.TaskListMetricsAll()
+			impact.TaskMetricsAvailable = err == nil
 		}
 		for _, t := range s.m.List() {
 			if t == nil {
@@ -52,7 +55,11 @@ func (s *Server) computeDesktopExitImpact() DesktopExitImpact {
 				continue
 			}
 			activeLLM := s.engine != nil && s.engine.ActiveLLMCalls(t.ID) > 0
-			inFlight := metrics[t.ExpID].RunningIntents > 0
+			metric, found := metrics[t.ExpID]
+			if !found {
+				impact.TaskMetricsAvailable = false
+			}
+			inFlight := metric.RunningIntents > 0
 			if activeLLM || inFlight {
 				impact.RunningTasks++
 			}

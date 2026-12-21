@@ -266,7 +266,7 @@ func (s *Server) reGetTaskTopology(w http.ResponseWriter, r *http.Request) {
 	var topo *re.BinaryTopology
 	var err error
 	if reqArtifactID == 0 && focusVA == nil {
-		topo, err = s.topologyStats.load(taskID, statsOnly && q.Get("refresh") != "1", build)
+		topo, err = s.topologyStats.load(taskID, pg.InventoryRevision(taskID), statsOnly && q.Get("refresh") != "1", build)
 	} else {
 		topo, err = build()
 	}

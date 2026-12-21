@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -130,7 +128,7 @@ func (v ReportVisual) payload(kind string) (PoCCapturePayload, error) {
 // supplied excerpt or geography. The normal client approval gate still applies.
 type ReportVisualStore interface {
 	ValidateReportVisualRef(taskID, artifactID int64, ref, excerpt string) error
-	InsertREPoCMedia(PoCMedia) (*PoCMedia, error)
+	SaveREPoCImage(string, *PoCMedia, PoCMedia, []byte) (*PoCMedia, error)
 }
 
 func SaveReportVisual(ctx context.Context, store ReportVisualStore, taskID int64, dir, base, kind string, v ReportVisual) (*PoCMedia, error) {
@@ -149,17 +147,9 @@ func SaveReportVisual(ctx context.Context, store ReportVisualStore, taskID int64
 	if err != nil {
 		return nil, err
 	}
-	file, err := WritePoCPNGFile(dir, "", v.Title, png)
-	if err != nil {
-		return nil, err
-	}
-	media := PoCMedia{TaskID: taskID, Title: v.Title, Description: v.Description, BehaviorGroup: v.BehaviorGroup, SourceTool: "report_" + kind, Filename: file, MimeType: "image/png", Width: w, Height: h, EvidenceRef: v.EvidenceRef}
+	media := PoCMedia{TaskID: taskID, Title: v.Title, Description: v.Description, BehaviorGroup: v.BehaviorGroup, SourceTool: "report_" + kind, MimeType: "image/png", Width: w, Height: h, EvidenceRef: v.EvidenceRef}
 	if v.ArtifactID > 0 {
 		media.ArtifactID = &v.ArtifactID
 	}
-	saved, err := store.InsertREPoCMedia(media)
-	if err != nil {
-		_ = os.Remove(filepath.Join(dir, file))
-	}
-	return saved, err
+	return store.SaveREPoCImage(dir, nil, media, png)
 }

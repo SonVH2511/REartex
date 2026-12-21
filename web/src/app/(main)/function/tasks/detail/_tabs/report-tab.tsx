@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import {
+  BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -28,6 +29,7 @@ import {
 import { toast } from "sonner";
 
 import { Markdown } from "@/components/markdown";
+import { REIntelPanel } from "./re-intel-panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -52,6 +54,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { onTaskWrite } from "@/lib/task-reads";
 import { useDesktopDirtySource } from "@/lib/desktop-bridge";
 import {
   clearSessionReportDraft,
@@ -175,29 +178,40 @@ export function ReportTab({
   taskId,
   domain = "pentest",
   defaultTemplate,
+  initialSubTab,
 }: {
   taskId: string;
   domain?: TaskDomain;
   defaultTemplate?: string;
+  initialSubTab?: { tab: string; nonce: number } | null;
 }) {
-  const [report, setReport] = React.useState<string>("");
-  const [loading, setLoading] = React.useState(true);
+  const [dump, setDump] = React.useState<{ key: string; text: string; failed?: boolean } | null>(null);
+  const [dumpRevision, setDumpRevision] = React.useState(0);
   const [copied, setCopied] = React.useState(false);
   const [template, setTemplate] = React.useState<string>(defaultTemplate || "");
 
   // RE Malware Reporting Workbench state
   const [activeTab, setActiveTab] = React.useState<string>(
-    defaultTemplate === "defensive_malware_report" ? "client" : "auto",
+    initialSubTab?.tab || (defaultTemplate === "defensive_malware_report" ? "client" : "auto"),
   );
+  React.useEffect(() => {
+    if (initialSubTab?.tab) {
+      setActiveTab(initialSubTab.tab);
+    }
+  }, [initialSubTab?.tab, initialSubTab?.nonce]);
   const [dossier, setDossier] = React.useState<REMalwareDossier>({
     iocs: [],
     c2_commands: [],
+    sources: [],
+    claims: [],
+    ti_lookups: [],
     flow_graph: null,
     pocs: [],
     client_report: null,
   });
   const [flowSvg, setFlowSvg] = React.useState<string>("");
   const [flowJsonText, setFlowJsonText] = React.useState<string>("");
+  const [flowRead, setFlowRead] = React.useState<"loading" | "ready" | "failed">("loading");
   const [savingFlow, setSavingFlow] = React.useState(false);
   const [seedingFlow, setSeedingFlow] = React.useState(false);
   const [hasReportFlow, setHasReportFlow] = React.useState(false);
@@ -250,6 +264,7 @@ export function ReportTab({
       id: number;
       title: string;
       filename: string;
+      image_version?: string;
       alt?: string;
       target?: string;
       line?: number;
@@ -325,10 +340,14 @@ export function ReportTab({
   const hydratedTaskIdRef = React.useRef<string | null>(initialDraft ? taskId : null);
   const dossierReqSeqRef = React.useRef<number>(0);
   const latestDossierSeqRef = React.useRef<number>(0);
+  // Full and Intel-only requests share a clock but commit separate slices.
+  const latestIntelSeqRef = React.useRef(0);
+  const latestHistorySeqRef = React.useRef(0);
   const saveReqSeqRef = React.useRef<number>(0);
   const latestSaveSeqRef = React.useRef<number>(0);
   const savedMutationSeqRef = React.useRef<number>(0);
   const flowUserEditedRef = React.useRef<boolean>(false);
+  const flowWriteSeqRef = React.useRef(0);
   const editorStateRef = React.useRef<{
     taskId: string;
     lang: "vi" | "en";
@@ -476,7 +495,15 @@ export function ReportTab({
   }, []);
 
   // Authenticated blob URLs for previewing flow & PoC images inside Markdown & Gallery
-  const [pocUrls, setPocUrls] = React.useState<Record<string, string>>({});
+  const [pocPreview, setPocPreview] = React.useState<{
+    task: string;
+    rows: typeof dossier.pocs;
+    urls: Record<string, string>;
+  } | null>(null);
+  const pocUrls = React.useMemo<Record<string, string>>(
+    () => pocPreview?.task === taskId && pocPreview.rows === dossier.pocs ? pocPreview.urls : {},
+    [pocPreview, taskId, dossier.pocs],
+  );
   const [pocDims, setPocDims] = React.useState<Record<string, { w: number; h: number }>>({});
   const [flowSvgBlobUrl, setFlowSvgBlobUrl] = React.useState<string>("");
 
@@ -509,24 +536,34 @@ export function ReportTab({
   const [pocFile, setPocFile] = React.useState<File | null>(null);
   const [uploadingPoc, setUploadingPoc] = React.useState(false);
 
+  // The generated Markdown is only used by Tech Dump. Keep the last result
+  // in this mounted view, separate from the editable client report.
+  const showDump = domain !== "re" || activeTab === "auto";
+  const dumpKey = JSON.stringify([initialAccount, taskId, domain, template, dumpRevision]);
   React.useEffect(() => {
+    if (domain !== "re") return;
+    return onTaskWrite((task, groups) => {
+      if (task === encodeURIComponent(taskId) && groups.includes("report")) {
+        setDumpRevision((revision) => revision + 1);
+      }
+    });
+  }, [domain, taskId]);
+  const loading = dump?.key !== dumpKey;
+  const report = dump?.key === dumpKey ? dump.text : "";
+  React.useEffect(() => {
+    if (!showDump || !loading) return;
     let active = true;
-    setLoading(true);
-    api
-      .report(taskId, domain === "re" && template ? template : undefined)
+    api.report(taskId, domain === "re" && template ? template : undefined)
       .then((text) => {
-        if (active) setReport(text);
+        if (active) setDump({ key: dumpKey, text });
       })
       .catch(() => {
-        if (active) setReport("");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
+        if (active) setDump({ key: dumpKey, text: "", failed: true });
       });
     return () => {
       active = false;
     };
-  }, [domain, taskId, template]);
+  }, [domain, dumpKey, loading, showDump, taskId, template]);
 
   const loadDossier = React.useCallback(
     async (opts?: { metadataOnly?: boolean }) => {
@@ -535,36 +572,59 @@ export function ReportTab({
       const reqSeq = ++dossierReqSeqRef.current;
       const startMutationSeq = savedMutationSeqRef.current;
       try {
-        const [d, rfResp, fallbackFgResp] = await Promise.all([
-          api.reGetMalwareDossier(reqTaskId),
-          typeof api.reGetReportFlow === "function"
-            ? api.reGetReportFlow(reqTaskId).catch(() => null)
-            : Promise.resolve(null),
-          typeof api.reGetFlowGraph === "function"
-            ? api.reGetFlowGraph(reqTaskId).catch(() => ({ flow_graph: null, svg: "" }))
-            : Promise.resolve(null),
-        ]);
+        // A failed read must not offer an unrelated graph as an editable replacement.
+        // Older servers lack the dedicated route. All other errors require a retry.
+        const graphs = (async () => {
+          let rfResp: Awaited<ReturnType<typeof api.reGetReportFlow>> | null = null;
+          try {
+            rfResp = await api.reGetReportFlow?.(reqTaskId);
+          } catch (error) {
+            const status = (error as { status?: number })?.status;
+            if (status !== 404 && status !== 405) throw error;
+          }
+          const fallbackFgResp =
+            rfResp?.report_flow || rfResp?.has_execution_flow === false || reqTaskId !== activeTaskIdRef.current
+              ? null
+              : await api.reGetFlowGraph?.(reqTaskId);
+          return { rfResp, fallbackFgResp };
+        })().catch(() => null);
+        const [d, flowResult] = await Promise.all([api.reGetMalwareDossier(reqTaskId), graphs]);
         // Drop responses belonging to a previous task or superseded by a newer dossier fetch.
         if (reqTaskId !== activeTaskIdRef.current || reqSeq < latestDossierSeqRef.current) {
           return;
         }
         latestDossierSeqRef.current = reqSeq;
         setSourceLoadError(null);
-        setDossier(d);
-        const activeRF = rfResp?.report_flow ?? null;
-        setHasReportFlow(Boolean(activeRF));
-        setHasExecutionFlow(Boolean(rfResp?.has_execution_flow || fallbackFgResp?.flow_graph));
-        setReportFlowSourceChanged(Boolean(rfResp?.source_changed || activeRF?.source_changed));
-        setReportFlowTopology(rfResp?.topology ?? activeRF?.topology ?? null);
-        setFlowSvg((activeRF ? rfResp?.svg : fallbackFgResp?.svg) || "");
-        if (!flowUserEditedRef.current) {
-          if (activeRF?.graph) {
-            setFlowJsonText(JSON.stringify(activeRF.graph, null, 2));
-          } else if (fallbackFgResp?.flow_graph) {
-            setFlowJsonText(JSON.stringify(fallbackFgResp.flow_graph, null, 2));
-          } else {
-            setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
+        const keepSources = reqSeq < latestIntelSeqRef.current;
+        const keepHistory = reqSeq < latestHistorySeqRef.current;
+        if (!keepSources) latestIntelSeqRef.current = reqSeq;
+        if (!keepHistory) latestHistorySeqRef.current = reqSeq;
+        setDossier((prev) => ({
+          ...d,
+          ...(keepSources ? { sources: prev.sources, claims: prev.claims } : {}),
+          ...(keepHistory ? { ti_lookups: prev.ti_lookups } : {}),
+        }));
+        // Even a 404 cannot imply "no graph" when the dossier contains one.
+        if (flowResult && (flowResult.rfResp?.report_flow || !d.report_flow)) {
+          setFlowRead("ready");
+          const { rfResp, fallbackFgResp } = flowResult;
+          const activeRF = rfResp?.report_flow ?? null;
+          setHasReportFlow(Boolean(activeRF));
+          setHasExecutionFlow(Boolean(rfResp?.has_execution_flow || fallbackFgResp?.flow_graph));
+          setReportFlowSourceChanged(Boolean(rfResp?.source_changed || activeRF?.source_changed));
+          setReportFlowTopology(rfResp?.topology ?? activeRF?.topology ?? null);
+          setFlowSvg((activeRF ? rfResp?.svg : fallbackFgResp?.svg) || "");
+          if (!flowUserEditedRef.current) {
+            if (activeRF?.graph) {
+              setFlowJsonText(JSON.stringify(activeRF.graph, null, 2));
+            } else if (fallbackFgResp?.flow_graph) {
+              setFlowJsonText(JSON.stringify(fallbackFgResp.flow_graph, null, 2));
+            } else {
+              setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
+            }
           }
+        } else {
+          setFlowRead("failed");
         }
         // Only update saved snapshot if no newer local Save completed while this GET was in flight.
         if (startMutationSeq === savedMutationSeqRef.current) {
@@ -631,7 +691,9 @@ export function ReportTab({
       } catch (err) {
         // Preserve last good dossier, saved report, and live editor on source read error,
         // while clearly warning the editor instead of mistaking read failure for empty data (C07).
-        if (reqTaskId === activeTaskIdRef.current) {
+        if (reqTaskId === activeTaskIdRef.current && reqSeq >= latestDossierSeqRef.current) {
+          latestDossierSeqRef.current = reqSeq;
+          setFlowRead("failed");
           setSourceLoadError(
             (err as Error)?.message ||
               t("Failed to load dossier sources; last loaded data and unsaved edits have been preserved."),
@@ -641,6 +703,34 @@ export function ReportTab({
     },
     [domain, taskId, hydrateEditorFromSaved, computeIsDirty],
   );
+
+  // Lightweight refresh for Intel & Sources mutations so adding/editing a source,
+  // claim, or TI lookup does not re-fetch Flow graphs, PoCs, Markdown, or Facts.
+  const refreshIntelOnly = React.useCallback(async (scope?: "sources" | "history") => {
+    if (domain !== "re") return;
+    const reqSeq = ++dossierReqSeqRef.current;
+    try {
+      const [sources, claims, history] = await Promise.all([
+        scope !== "history" ? api.reListIntelSources(taskId) : undefined,
+        scope !== "history" ? api.reListIntelClaims(taskId) : undefined,
+        scope !== "sources" ? api.reListTILookups(taskId) : undefined,
+      ]);
+      if (taskId !== activeTaskIdRef.current) return;
+      const useSources = scope !== "history" && reqSeq >= latestIntelSeqRef.current;
+      const useHistory = scope !== "sources" && reqSeq >= latestHistorySeqRef.current;
+      if (useSources) latestIntelSeqRef.current = reqSeq;
+      if (useHistory) latestHistorySeqRef.current = reqSeq;
+      setDossier((prev) => ({
+        ...prev,
+        ...(useSources ? { sources: sources ?? [], claims: claims ?? [] } : {}),
+        ...(useHistory ? { ti_lookups: history ?? [] } : {}),
+      }));
+    } catch {
+      if (taskId === activeTaskIdRef.current && reqSeq === dossierReqSeqRef.current) {
+        await loadDossier({ metadataOnly: true });
+      }
+    }
+  }, [domain, taskId, loadDossier]);
 
   React.useEffect(() => {
     if (domain !== "re") return;
@@ -654,6 +744,8 @@ export function ReportTab({
       hydratedTaskIdRef.current = restoredDraft ? taskId : null;
       dossierReqSeqRef.current += 1;
       latestDossierSeqRef.current = dossierReqSeqRef.current;
+      latestIntelSeqRef.current = dossierReqSeqRef.current;
+      latestHistorySeqRef.current = dossierReqSeqRef.current;
       saveReqSeqRef.current += 1;
       latestSaveSeqRef.current = saveReqSeqRef.current;
       savedMutationSeqRef.current += 1;
@@ -687,10 +779,17 @@ export function ReportTab({
       setDossier({
         iocs: [],
         c2_commands: [],
+        sources: [],
+        claims: [],
+        ti_lookups: [],
         flow_graph: null,
         pocs: [],
         client_report: null,
       });
+      flowWriteSeqRef.current++;
+      setSavingFlow(false);
+      setSeedingFlow(false);
+      setFlowRead("loading");
       setFlowSvg("");
       setFlowJsonText("");
       setHasReportFlow(false);
@@ -709,7 +808,7 @@ export function ReportTab({
       setEditingIocId(null);
     }
     void loadDossier({ metadataOnly: false });
-  }, [domain, taskId, loadDossier]);
+  }, [domain, taskId, initialAccount, loadDossier]);
 
   // Create authenticated object URLs for PoC gallery & inline Markdown preview (loaded concurrently)
   React.useEffect(() => {
@@ -721,7 +820,7 @@ export function ReportTab({
         dossier.pocs.map(async (p) => {
           try {
             const url = await api.reFetchAuthedBlobUrl(
-              `/api/tasks/${encodeURIComponent(taskId)}/re/pocs/${p.id}/image`,
+              `/api/tasks/${encodeURIComponent(taskId)}/re/pocs/${p.id}/image?version=${encodeURIComponent(p.image_version ?? "")}`,
             );
             return { filename: p.filename, url };
           } catch {
@@ -741,7 +840,7 @@ export function ReportTab({
         created.push(e.url);
         next[e.filename] = e.url;
       }
-      setPocUrls(next);
+      setPocPreview({ task: taskId, rows: dossier.pocs, urls: next });
     })();
     return () => {
       alive = false;
@@ -856,6 +955,7 @@ export function ReportTab({
         id: number;
         title: string;
         filename: string;
+        image_version?: string;
         alt?: string;
         target?: string;
         line?: number;
@@ -1306,7 +1406,7 @@ export function ReportTab({
     if (!unapprovedMediaAlert) return;
     try {
       for (const item of unapprovedMediaAlert.unapproved) {
-        await api.reSetPoCApproval(taskId, item.id, true);
+        await api.reSetPoCApproval(taskId, item.id, true, item.image_version);
       }
       setUnapprovedMediaAlert(null);
       toast.success(t("Approved listed PoC(s) for client delivery — re-save or export to lock snapshot."));
@@ -1435,13 +1535,19 @@ export function ReportTab({
     }
   }
 
+  const flowBusy = savingFlow || seedingFlow;
+  const flowWriteBlocked = flowBusy || flowRead !== "ready";
+
   async function handleSaveFlow(opts?: { acknowledgeSourceChange?: boolean }) {
+    if (flowWriteBlocked) return;
+    const seq = ++flowWriteSeqRef.current;
     setSavingFlow(true);
     try {
       const parsed = JSON.parse(flowJsonText) as REFlowGraph;
       const res = await api.reSaveReportFlow(taskId, parsed, {
         acknowledgeSourceChange: opts?.acknowledgeSourceChange,
       });
+      if (seq !== flowWriteSeqRef.current) return;
       setFlowSvg(res.svg);
       setHasReportFlow(true);
       setReportFlowSourceChanged(Boolean(res.source_changed));
@@ -1455,20 +1561,24 @@ export function ReportTab({
       );
       void loadDossier({ metadataOnly: true });
     } catch (e) {
+      if (seq !== flowWriteSeqRef.current) return;
       toast.error(t("Invalid flow JSON: {error}", { error: (e as Error).message }));
     } finally {
-      setSavingFlow(false);
+      if (seq === flowWriteSeqRef.current) setSavingFlow(false);
     }
   }
 
   async function handleSeedReportFlow(overwrite = false) {
+    if (flowWriteBlocked) return;
     if (hasReportFlow && !overwrite) {
       setConfirmOverwriteSeed(true);
       return;
     }
+    const seq = ++flowWriteSeqRef.current;
     setSeedingFlow(true);
     try {
       const res = await api.reSeedReportFlow(taskId, overwrite);
+      if (seq !== flowWriteSeqRef.current) return;
       setFlowSvg(res.svg);
       setHasReportFlow(true);
       setReportFlowSourceChanged(Boolean(res.source_changed));
@@ -1481,6 +1591,7 @@ export function ReportTab({
       toast.success(t("Report Flow seeded from Execution Flow (one-way copy)"));
       void loadDossier({ metadataOnly: true });
     } catch (e) {
+      if (seq !== flowWriteSeqRef.current) return;
       const err = e as ClientReportApiError;
       if (err.status === 409 && err.payload?.code === "report_flow_exists") {
         setConfirmOverwriteSeed(true);
@@ -1489,7 +1600,7 @@ export function ReportTab({
         toast.error(err.message);
       }
     } finally {
-      setSeedingFlow(false);
+      if (seq === flowWriteSeqRef.current) setSeedingFlow(false);
     }
   }
 
@@ -1578,6 +1689,10 @@ export function ReportTab({
               </TabsTrigger>
               <TabsTrigger value="dossier" className="gap-1.5 text-xs">
                 <ShieldAlertIcon className="size-3.5" /> {t("IOC & C2")} ({dossier.iocs.length + dossier.c2_commands.length})
+              </TabsTrigger>
+              <TabsTrigger value="intel" className="gap-1.5 text-xs">
+                <BookOpenIcon className="size-3.5" /> {t("Intel & Sources")} (
+                {(dossier.sources?.length ?? 0) + (dossier.claims?.length ?? 0) + (dossier.ti_lookups?.length ?? 0)})
               </TabsTrigger>
               <TabsTrigger value="auto" className="gap-1.5 text-xs">
                 <TerminalIcon className="size-3.5" /> {t("Tech Dump")}
@@ -1963,6 +2078,11 @@ export function ReportTab({
                       size="sm"
                       variant="outline"
                       className="h-7 text-xs"
+                      disabled={unapprovedMediaAlert.unapproved.some((item) =>
+                        !pocUrls[item.filename] || !dossier.pocs.some((p) =>
+                          p.id === item.id && p.filename === item.filename && p.image_version === item.image_version
+                        )
+                      )}
                       onClick={() => void handleApproveUnapprovedPoCs()}
                     >
                       {t("Approve listed PoC(s)")}
@@ -2100,6 +2220,14 @@ export function ReportTab({
 
           {/* 2. Decoupled Report Flow Diagram (independent from Binary Topology Execution Flow) */}
           <TabsContent value="flow" className="space-y-3">
+            {flowRead === "failed" && (
+              <div role="alert" className="flex items-center gap-3 text-sm">
+                {t("Report Flow unavailable. Retry before saving changes.")}
+                <Button size="sm" variant="outline" onClick={() => void loadDossier()}>
+                  {t("Retry flow")}
+                </Button>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>
@@ -2122,7 +2250,7 @@ export function ReportTab({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={seedingFlow}
+                    disabled={flowWriteBlocked}
                     onClick={() => void handleSeedReportFlow(false)}
                   >
                     {seedingFlow ? <Loader2Icon className="animate-spin" /> : <GitBranchIcon />}
@@ -2132,6 +2260,7 @@ export function ReportTab({
                 <Button
                   size="sm"
                   variant="outline"
+                  disabled={flowBusy}
                   onClick={() => {
                     flowUserEditedRef.current = true;
                     setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
@@ -2139,7 +2268,7 @@ export function ReportTab({
                 >
                   {t("Load Template")}
                 </Button>
-                <Button size="sm" disabled={savingFlow} onClick={() => void handleSaveFlow()}>
+                <Button size="sm" disabled={flowWriteBlocked} onClick={() => void handleSaveFlow()}>
                   {savingFlow ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
                   {t("Save & Render")}
                 </Button>
@@ -2195,7 +2324,7 @@ export function ReportTab({
                       size="sm"
                       variant="outline"
                       className="h-7 text-xs"
-                      disabled={savingFlow}
+                      disabled={flowWriteBlocked}
                       onClick={() => void handleSaveFlow({ acknowledgeSourceChange: true })}
                     >
                       {t("Keep edits & dismiss")}
@@ -2204,7 +2333,7 @@ export function ReportTab({
                       size="sm"
                       variant="secondary"
                       className="h-7 text-xs"
-                      disabled={seedingFlow}
+                      disabled={flowWriteBlocked}
                       onClick={() => setConfirmOverwriteSeed(true)}
                     >
                       {t("Re-seed from Execution Flow")}
@@ -2230,7 +2359,7 @@ export function ReportTab({
                       size="sm"
                       variant="destructive"
                       className="h-7 text-xs"
-                      disabled={seedingFlow}
+                      disabled={flowWriteBlocked}
                       onClick={() => void handleSeedReportFlow(true)}
                     >
                       {t("Confirm overwrite from Execution Flow")}
@@ -2266,6 +2395,7 @@ export function ReportTab({
               <Textarea
                 rows={12}
                 value={flowJsonText}
+                readOnly={flowBusy}
                 onChange={(e) => {
                   flowUserEditedRef.current = true;
                   setFlowJsonText(e.target.value);
@@ -2395,9 +2525,10 @@ export function ReportTab({
                             size="sm"
                             variant="outline"
                             className="h-7 px-2 text-[11px]"
+                            disabled={!p.client_approved && !pocUrls[p.filename]}
                             onClick={() =>
                               void api
-                                .reSetPoCApproval(taskId, p.id, !p.client_approved)
+                                .reSetPoCApproval(taskId, p.id, !p.client_approved, p.image_version)
                                 .then(() => {
                                   toast.success(
                                     !p.client_approved
@@ -2434,7 +2565,7 @@ export function ReportTab({
                             variant="ghost"
                             onClick={() =>
                               void api
-                                .reDeletePoC(taskId, p.id)
+                                .reDeletePoC(taskId, p.id, p.image_version)
                                 .then(() => {
                                   toast.success(t("PoC deleted"));
                                   void loadDossier({ metadataOnly: true });
@@ -2789,7 +2920,18 @@ export function ReportTab({
             </div>
           </TabsContent>
 
-          {/* 5. Auto Technical Dump (existing template-based Markdown dump) */}
+          {/* 5. Intel & Sources (OSINT sources, analytical claims, persisted TI/sandbox lookups) */}
+          <TabsContent value="intel" className="space-y-4">
+            <REIntelPanel
+              taskId={taskId}
+              sources={dossier.sources ?? []}
+              claims={dossier.claims ?? []}
+              tiLookups={dossier.ti_lookups ?? []}
+              onRefresh={refreshIntelOnly}
+            />
+          </TabsContent>
+
+          {/* 6. Auto Technical Dump (existing template-based Markdown dump) */}
           <TabsContent value="auto" className="space-y-3">
             <div className="flex flex-wrap items-center justify-end gap-2">
               <Select value={template || defaultTemplate || "program_documentation"} onValueChange={setTemplate}>
@@ -2814,6 +2956,13 @@ export function ReportTab({
               <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed py-16 text-muted-foreground text-sm">
                 <FileTextIcon className="size-8 opacity-40" />
                 {t("Loading…")}
+              </div>
+            ) : dump?.failed ? (
+              <div role="alert" className="flex items-center justify-center gap-3 py-16 text-sm">
+                {t("Tech Dump unavailable")}
+                <Button size="sm" variant="outline" onClick={() => setDump(null)}>
+                  {t("Retry")}
+                </Button>
               </div>
             ) : report ? (
               <div className="max-h-[60vh] overflow-auto rounded-md border bg-muted/20 p-4">

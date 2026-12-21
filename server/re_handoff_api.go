@@ -253,6 +253,37 @@ type handoffFlowSummary struct {
 	Edges                 []handoffFlowEdge  `json:"edges"`
 }
 
+type handoffIntelSource struct {
+	ID            int64  `json:"id"`
+	EvidenceRef   string `json:"evidence_ref"`
+	Title         string `json:"title"`
+	Publisher     string `json:"publisher"`
+	URL           string `json:"url,omitempty"`
+	SourceType    string `json:"source_type,omitempty"`
+	OriginType    string `json:"origin_type"`
+	AccessStatus  string `json:"access_status"`
+	PublishedAt   string `json:"published_at,omitempty"`
+	CitedSourceID *int64 `json:"cited_source_id,omitempty"`
+}
+
+type handoffIntelClaim struct {
+	ID                          int64  `json:"id"`
+	EvidenceRef                 string `json:"evidence_ref"`
+	Statement                   string `json:"statement"`
+	Confidence                  string `json:"confidence"`
+	Category                    string `json:"category"`
+	IndependentObservationCount int    `json:"independent_observation_count"`
+}
+
+type handoffTILookup struct {
+	ID            int64    `json:"id"`
+	Defanged      string   `json:"defanged"`
+	IndicatorType string   `json:"indicator_type"`
+	AnyHit        bool     `json:"any_hit"`
+	Families      []string `json:"families,omitempty"`
+	QueriedAt     string   `json:"queried_at,omitempty"`
+}
+
 type handoffPayload struct {
 	GeneratedAt     time.Time              `json:"generated_at"`
 	TaskID          int64                  `json:"task_id"`
@@ -279,6 +310,9 @@ type handoffPayload struct {
 	SymbolSummaries []handoffSymbolSummary `json:"symbol_summaries"`
 	Annotations     []handoffAnnotation    `json:"annotations"`
 	FlowGraph       *handoffFlowSummary    `json:"flow_graph,omitempty"`
+	IntelSources    []handoffIntelSource   `json:"intel_sources,omitempty"`
+	IntelClaims     []handoffIntelClaim    `json:"intel_claims,omitempty"`
+	TILookups       []handoffTILookup      `json:"ti_lookups,omitempty"`
 	Skills          []handoffSkillEntry    `json:"skills"`
 	SolverJobs      []re.SolverJob         `json:"solver_jobs,omitempty"`
 	SolverEnv       re.PythonSolverEnv     `json:"solver_env"`
@@ -848,6 +882,71 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var (
+		hIntelSources []handoffIntelSource
+		hIntelClaims  []handoffIntelClaim
+		hTILookups    []handoffTILookup
+	)
+	if srcs, sErr := pg.ListREIntelSources(taskID); sErr == nil && len(srcs) > 0 {
+		srcMap := make(map[int64]re.IntelSource, len(srcs))
+		hIntelSources = make([]handoffIntelSource, 0, len(srcs))
+		for _, src := range srcs {
+			srcMap[src.ID] = src
+			hIntelSources = append(hIntelSources, handoffIntelSource{
+				ID:            src.ID,
+				EvidenceRef:   fmt.Sprintf("src:%d", src.ID),
+				Title:         truncateText(src.Title, 180),
+				Publisher:     src.Publisher,
+				URL:           src.URL,
+				SourceType:    src.SourceType,
+				OriginType:    src.OriginType,
+				AccessStatus:  src.AccessStatus,
+				PublishedAt:   src.PublishedAt,
+				CitedSourceID: src.CitedSourceID,
+			})
+		}
+		if cls, cErr := pg.ListREIntelClaims(taskID); cErr == nil && len(cls) > 0 {
+			hIntelClaims = make([]handoffIntelClaim, 0, len(cls))
+			for _, cl := range cls {
+				prov := re.AnalyzeSupportingObservations(cl, srcMap)
+				hIntelClaims = append(hIntelClaims, handoffIntelClaim{
+					ID:                          cl.ID,
+					EvidenceRef:                 fmt.Sprintf("claim:%d", cl.ID),
+					Statement:                   truncateText(cl.Statement, 260),
+					Confidence:                  cl.Confidence,
+					Category:                    cl.Category,
+					IndependentObservationCount: prov.IndependentCount,
+				})
+			}
+		}
+	} else if cls, cErr := pg.ListREIntelClaims(taskID); cErr == nil && len(cls) > 0 {
+		hIntelClaims = make([]handoffIntelClaim, 0, len(cls))
+		for _, cl := range cls {
+			prov := re.AnalyzeSupportingObservations(cl, map[int64]re.IntelSource{})
+			hIntelClaims = append(hIntelClaims, handoffIntelClaim{
+				ID:                          cl.ID,
+				EvidenceRef:                 fmt.Sprintf("claim:%d", cl.ID),
+				Statement:                   truncateText(cl.Statement, 260),
+				Confidence:                  cl.Confidence,
+				Category:                    cl.Category,
+				IndependentObservationCount: prov.IndependentCount,
+			})
+		}
+	}
+	if lookups, lErr := pg.ListRETILookupsPage(taskID, 20); lErr == nil && len(lookups) > 0 {
+		hTILookups = make([]handoffTILookup, 0, len(lookups))
+		for _, lk := range lookups {
+			hTILookups = append(hTILookups, handoffTILookup{
+				ID:            lk.ID,
+				Defanged:      lk.Defanged,
+				IndicatorType: lk.IndicatorType,
+				AnyHit:        lk.AnyHit,
+				Families:      lk.Families,
+				QueriedAt:     lk.QueriedAt,
+			})
+		}
+	}
+
 	skills := s.listHandoffSkills(t.Domain)
 	solverEnv := re.CachedPythonSolverEnv()
 	solverJobs := s.reSolverJobs().List(taskID, 10)
@@ -887,6 +986,9 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		SymbolSummaries: symSummaries,
 		Annotations:     hAnns,
 		FlowGraph:       hFlow,
+		IntelSources:    hIntelSources,
+		IntelClaims:     hIntelClaims,
+		TILookups:       hTILookups,
 		Skills:          skills,
 		SolverJobs:      solverJobs,
 		SolverEnv:       solverEnv,
@@ -905,6 +1007,9 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 			"findings":         len(findings),
 			"artifacts":        len(hArts),
 			"annotations":      len(hAnns),
+			"intel_sources":    len(hIntelSources),
+			"intel_claims":     len(hIntelClaims),
+			"ti_lookups":       len(hTILookups),
 			"solver_jobs":      len(solverJobs),
 		},
 	}
@@ -1102,6 +1207,19 @@ func renderHandoffMarkdown(h handoffPayload) string {
 				vaPart = " @ " + sg.VA
 			}
 			fmt.Fprintf(&b, "- `[%s]` (%s/%s): %s%s\n", sg.ID, sg.Kind, sg.Status, sg.Title, vaPart)
+		}
+	}
+
+	if len(h.IntelSources) > 0 || len(h.IntelClaims) > 0 || len(h.TILookups) > 0 {
+		fmt.Fprintf(&b, "\n## Threat Intelligence (%d sources, %d claims, %d lookups)\n", len(h.IntelSources), len(h.IntelClaims), len(h.TILookups))
+		for _, src := range h.IntelSources {
+			fmt.Fprintf(&b, "- `%s` [%s/%s/%s]: %s (%s)\n", src.EvidenceRef, src.SourceType, src.OriginType, src.AccessStatus, src.Title, src.Publisher)
+		}
+		for _, cl := range h.IntelClaims {
+			fmt.Fprintf(&b, "- `%s` [%s/%s, indep=%d]: %s\n", cl.EvidenceRef, cl.Category, cl.Confidence, cl.IndependentObservationCount, cl.Statement)
+		}
+		for _, lk := range h.TILookups {
+			fmt.Fprintf(&b, "- lookup #%d (`%s` %s, hit=%v, families=%v)\n", lk.ID, lk.IndicatorType, lk.Defanged, lk.AnyHit, lk.Families)
 		}
 	}
 

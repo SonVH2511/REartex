@@ -30,17 +30,20 @@ func (s *Server) reGetReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	rec, svg, err := pg.GetREReportFlowGraph(taskID)
+	rec, svg, execFG, err := pg.LoadREReportFlows(taskID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	execFG, _, _ := pg.GetREFlowGraph(taskID)
 	hasExec := execFG != nil && len(execFG.Stages) > 0
 	curExecHash := ""
 	var execTopo *re.FlowTopologyDiagnostics
 	if hasExec {
-		curExecHash = re.ComputeFlowGraphHash(*execFG)
+		if rec != nil {
+			curExecHash = rec.CurrentExecutionHash
+		} else {
+			curExecHash = re.ComputeFlowGraphHash(*execFG)
+		}
 		t := re.InspectFlowGraphTopology(*execFG)
 		execTopo = &t
 	}

@@ -36,6 +36,9 @@ import {
   Flag,
   FlaskConical,
   Layers,
+  LayoutGrid,
+  ListIcon,
+  MapIcon,
   Lightbulb,
   Loader2Icon,
   type LucideIcon,
@@ -48,6 +51,7 @@ import {
 import { cn } from "@/lib/utils";
 import { intlLocale, t } from "@/i18n";
 import { api } from "@/lib/api";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { StatusBadge } from "@/components/status-badge";
@@ -59,6 +63,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { toneClasses, toneDot, type Tone } from "@/lib/status";
+import { collapseDigestGraph, computeLayout, projectFacts } from "@/lib/exploration-layout";
 import { useTrackpadPinchZoom } from "@/lib/use-trackpad-graph-zoom";
 import type { Activity, Edge, ExploreKind, TaskNode } from "@/lib/types";
 
@@ -255,172 +260,14 @@ function digestMemberIds(n: TaskNode): string[] {
   }
 }
 
-// collapseDigestGraph contracts each active digest's covered members into the
-// digest super-node: the members are dropped from the rendered set and every
-// edge touching a member is rewired onto its digest (member→member internal
-// edges collapse to a self-loop and are dropped; the resulting edges are
-// deduped by src+rel+dst). covers edges are structural and never drawn.
-// Superseded digests (no covers edges) are dropped entirely. A graph with no
-// active digest passes through unchanged. The full node list is kept by the
-// caller so the detail drawer can still resolve a folded member by id.
-function collapseDigestGraph(nodes: TaskNode[], edges: Edge[]): { viewNodes: TaskNode[]; viewEdges: Edge[] } {
-  const activeDigests = new Set(
-    nodes.filter((n) => n.type === "digest" && n.state === "active").map((n) => n.id),
-  );
-  const memberToDigest = new Map<string, string>();
-  for (const e of edges) {
-    if (e.rel === "covers" && activeDigests.has(e.src)) memberToDigest.set(e.dst, e.src);
-  }
-  const viewNodes = nodes.filter((n) =>
-    n.type === "digest" ? n.state === "active" : !memberToDigest.has(n.id),
-  );
-  const remap = (id: string) => memberToDigest.get(id) ?? id;
-  const seen = new Set<string>();
-  const rewired: Edge[] = [];
-  // src+dst of every rewired yields edge, so the inverse derived_from can be dropped.
-  const produced = new Set<string>();
-  for (const e of edges) {
-    if (e.rel === "covers") continue;
-    const src = remap(e.src);
-    const dst = remap(e.dst);
-    if (src === dst) continue;
-    const key = `${src} ${e.rel} ${dst}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (e.rel === "yields") produced.add(`${src} ${dst}`);
-    rewired.push(src === e.src && dst === e.dst ? e : { ...e, src, dst });
-  }
-  // yields(A→B) and derived_from(B→A) are inverse relations: a finding is
-  // yielded by one intent but derived_from other intents, so the raw graph has
-  // no 2-cycle. Folding those distinct intents into one digest collapses both
-  // onto the digest↔member pair, leaving a redundant reverse edge the layered
-  // layout draws as an overlapping back-edge. Drop each derived_from whose
-  // reverse yields exists, keeping the production direction (→member).
-  const viewEdges = rewired.filter(
-    (e) => !(e.rel === "derived_from" && produced.has(`${e.dst} ${e.src}`)),
-  );
-  return { viewNodes, viewEdges };
-}
-
-const COL_W = 360;
-const ROW_H = 140;
-
 type ExploreNodeData = {
   node: TaskNode;
   domain?: string;
+  members?: TaskNode[];
   outFacts?: number;
   outFindings?: number;
 };
-type ExploreRFNode = RFNode<ExploreNodeData, "explore">;
-
-function pushMap(m: Map<string, string[]>, k: string, v: string) {
-  const a = m.get(k);
-  if (a) a.push(v);
-  else m.set(k, [v]);
-}
-
-// computeLayout auto-layers nodes by longest path along edges (cycle-safe DFS
-// break + barycenter ordering), so origin → … → finding reads left-to-right.
-function computeLayout(
-  nodes: TaskNode[],
-  edges: Edge[],
-): Map<string, { x: number; y: number }> {
-  const order = nodes.map((n) => n.id);
-  const idset = new Set(order);
-  const valid = edges.filter((e) => idset.has(e.src) && idset.has(e.dst));
-  const key = (s: string, d: string) => `${s}->${d}`;
-
-  const out = new Map<string, string[]>();
-  for (const e of valid) pushMap(out, e.src, e.dst);
-
-  const seen = new Map<string, 0 | 1 | 2>();
-  const back = new Set<string>();
-  for (const root of order) {
-    if ((seen.get(root) ?? 0) !== 0) continue;
-    const stack: Array<{ u: string; i: number }> = [{ u: root, i: 0 }];
-    seen.set(root, 1);
-    while (stack.length) {
-      const top = stack[stack.length - 1];
-      const nbrs = out.get(top.u) ?? [];
-      if (top.i >= nbrs.length) {
-        seen.set(top.u, 2);
-        stack.pop();
-        continue;
-      }
-      const v = nbrs[top.i++];
-      const s = seen.get(v) ?? 0;
-      if (s === 1) back.add(key(top.u, v));
-      else if (s === 0) {
-        seen.set(v, 1);
-        stack.push({ u: v, i: 0 });
-      }
-    }
-  }
-
-  const dagSucc = new Map<string, string[]>();
-  const indeg = new Map<string, number>(order.map((id) => [id, 0]));
-  for (const e of valid) {
-    if (back.has(key(e.src, e.dst))) continue;
-    pushMap(dagSucc, e.src, e.dst);
-    indeg.set(e.dst, (indeg.get(e.dst) ?? 0) + 1);
-  }
-  const layer = new Map<string, number>(order.map((id) => [id, 0]));
-  const queue = order.filter((id) => (indeg.get(id) ?? 0) === 0);
-  for (let qi = 0; qi < queue.length; qi++) {
-    const u = queue[qi];
-    for (const v of dagSucc.get(u) ?? []) {
-      layer.set(v, Math.max(layer.get(v) ?? 0, (layer.get(u) ?? 0) + 1));
-      const d = (indeg.get(v) ?? 0) - 1;
-      indeg.set(v, d);
-      if (d === 0) queue.push(v);
-    }
-  }
-
-  const maxLayer = Math.max(0, ...layer.values());
-  const columns: string[][] = Array.from({ length: maxLayer + 1 }, () => []);
-  for (const id of order) columns[layer.get(id) ?? 0].push(id);
-
-  const colIndexOf = new Map<string, number>();
-  columns.forEach((ids, c) => ids.forEach((id) => colIndexOf.set(id, c)));
-  const neighbors = new Map<string, string[]>();
-  for (const e of valid) {
-    const cs = colIndexOf.get(e.src);
-    const cd = colIndexOf.get(e.dst);
-    if (cs === undefined || cd === undefined || Math.abs(cs - cd) !== 1) continue;
-    pushMap(neighbors, e.src, e.dst);
-    pushMap(neighbors, e.dst, e.src);
-  }
-  const sweep = (dir: 1 | -1) => {
-    const start = dir === 1 ? 1 : columns.length - 2;
-    const end = dir === 1 ? columns.length : -1;
-    for (let c = start; c !== end; c += dir) {
-      const ref = c - dir;
-      const refIndex = new Map(columns[ref].map((id, i) => [id, i]));
-      const scored = columns[c].map((id, i) => {
-        const ns = (neighbors.get(id) ?? [])
-          .map((nid) => refIndex.get(nid))
-          .filter((v): v is number => v !== undefined);
-        const bary = ns.length ? ns.reduce((a, b) => a + b, 0) / ns.length : i;
-        return { id, bary, i };
-      });
-      scored.sort((a, b) => a.bary - b.bary || a.i - b.i);
-      columns[c] = scored.map((s) => s.id);
-    }
-  };
-  for (let iter = 0; iter < 4; iter++) {
-    sweep(1);
-    sweep(-1);
-  }
-
-  const maxCount = Math.max(1, ...columns.map((c) => c.length));
-  const midline = ((maxCount - 1) * ROW_H) / 2;
-  const pos = new Map<string, { x: number; y: number }>();
-  columns.forEach((ids, c) => {
-    const startY = midline - ((ids.length - 1) * ROW_H) / 2;
-    ids.forEach((id, i) => pos.set(id, { x: c * COL_W, y: startY + i * ROW_H }));
-  });
-  return pos;
-}
+type ExploreRFNode = RFNode<ExploreNodeData, "explore" | "factStack">;
 
 // Dify-style node card.
 function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
@@ -526,7 +373,38 @@ function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
   );
 }
 
-const nodeTypes = { explore: ExploreNode };
+function FactStack({ data }: NodeProps<ExploreRFNode>) {
+  const members = data.members!;
+  return (
+    <div className="group relative w-[252px] cursor-pointer rounded-[14px] border border-amber-500/40 bg-white p-3 shadow-sm transition-colors hover:border-amber-500 dark:bg-neutral-900">
+      <Handle type="target" position={Position.Left} className="!opacity-0" />
+      <div className="flex items-center gap-2 text-[13px] font-semibold">
+        <span className="flex size-6 items-center justify-center rounded-lg bg-amber-500 text-white">
+          <Layers className="size-3.5" />
+        </span>
+        {t("Facts")}
+        <span className="rounded-md bg-amber-500/15 px-1.5 text-xs tabular-nums text-amber-700 dark:text-amber-300">{members.length}</span>
+        <button
+          type="button"
+          aria-label={t("Expand {count} facts", { count: members.length })}
+          className="nodrag text-muted-foreground ml-auto flex cursor-pointer items-center text-xs font-medium"
+        >
+          {t("Expand")} <ChevronRightIcon className="size-3.5" />
+        </button>
+      </div>
+      <div className="mt-2 space-y-1 text-xs">
+        {members.slice(0, 2).map((n) => (
+          <div key={n.id} className="truncate" title={nodeSummary(n)}>
+            <span className="text-muted-foreground mr-1.5 font-mono text-[10px]">#{n.id}</span>
+            {nodeSummary(n)}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const nodeTypes = { explore: ExploreNode, factStack: FactStack };
 
 function activityMeta(a: Activity): {
   label: string;
@@ -1241,16 +1119,38 @@ function ExplorationGraphInner({
   // Collapsed view: folded members removed, their edges rewired onto the digest.
   const { viewNodes, viewEdges } = React.useMemo(() => collapseDigestGraph(nodes, edges), [nodes, edges]);
   const isEmpty = viewNodes.length === 0;
+  const [expanded, setExpanded] = React.useState<ReadonlySet<string> | null>(() => new Set());
+  const [showMap, setShowMap] = React.useState(false);
+  const [reset, setReset] = React.useState(0);
+  const compact = domain === "re" && taskId != null;
+  const { items, links, groupCount } = React.useMemo(
+    () => projectFacts(viewNodes, viewEdges, compact ? expanded : null),
+    [viewNodes, viewEdges, expanded, compact],
+  );
+  const previousLayout = React.useRef("");
+  const fitRequested = React.useRef(true);
+  const followGraph = React.useRef(true);
+  const changeGroups = (next: ReadonlySet<string> | null) => {
+    fitRequested.current = true;
+    setExpanded(next);
+  };
 
   React.useEffect(() => {
-    setSelected((cur) => (cur ? (nodesById.get(cur.id) ?? cur) : cur));
+    setSelected((cur) => (cur ? (nodesById.get(cur.id) ?? null) : cur));
     const liveTargets = new Set(
       viewNodes.filter((n) => !n.inherited && n.type === "intent" && n.state === "running").map((n) => n.id),
     );
-    const layout = computeLayout(viewNodes, viewEdges);
+    // Keep dragged positions across content-only polls. When the topology
+    // changes, all positions must come from the same layout pass.
+    const signature = JSON.stringify([reset, items.map((n) => n.id), links.map((e) => [e.src, e.dst, e.rel])]);
+    const relayout = previousLayout.current !== signature;
+    previousLayout.current = signature;
+    const layout = relayout ? computeLayout(items, links) : null;
+    if (compact && relayout && followGraph.current) fitRequested.current = true;
     const outFactCounts = new Map<string, number>();
     const outFindingCounts = new Map<string, number>();
     for (const e of edges) {
+      if (e.rel !== "yields") continue;
       const dst = nodesById.get(e.dst);
       if (!dst) continue;
       if (dst.type === "fact" && dst.state !== "origin") {
@@ -1261,12 +1161,14 @@ function ExplorationGraphInner({
     }
     setRfNodes((prev) => {
       const prevPos = new Map(prev.map((p) => [p.id, p.position]));
-      return viewNodes.map((n) => ({
-        id: n.id,
-        type: "explore" as const,
-        position: prevPos.get(n.id) ?? layout.get(n.id) ?? { x: 0, y: 0 },
+      return items.map(({ id, node: n, members }) => ({
+        id,
+        type: members ? "factStack" : "explore",
+        position: layout?.get(id) ?? prevPos.get(id) ?? { x: 0, y: 0 },
+        focusable: !members,
         data: {
           node: n,
+          members,
           domain,
           outFacts: outFactCounts.get(n.id) ?? 0,
           outFindings: outFindingCounts.get(n.id) ?? 0,
@@ -1275,15 +1177,20 @@ function ExplorationGraphInner({
         targetPosition: Position.Left,
       }));
     });
+    const fanOut = new Map<string, number>();
+    for (const e of links) {
+      const key = `${e.src}:${e.rel}`;
+      fanOut.set(key, (fanOut.get(key) ?? 0) + 1);
+    }
     setRfEdges(
-      viewEdges.map((e, i) => {
+      links.map((e, i) => {
         const color = relColor[e.rel] ?? "#94a3b8";
         const animated = liveTargets.has(e.dst);
         return {
           id: `e${i}-${e.src}-${e.dst}`,
           source: e.src,
           target: e.dst,
-          label: relLabel[e.rel] ?? e.rel,
+          label: (fanOut.get(`${e.src}:${e.rel}`) ?? 0) > 2 ? undefined : relLabel[e.rel] ?? e.rel,
           type: "default",
           animated,
           labelShowBg: false,
@@ -1293,19 +1200,115 @@ function ExplorationGraphInner({
         } satisfies RFEdge;
       }),
     );
-  }, [viewNodes, viewEdges, edges, nodesById, domain, setRfNodes, setRfEdges]);
+  }, [viewNodes, items, links, edges, nodesById, domain, compact, reset, setRfNodes, setRfEdges]);
+
+  React.useEffect(() => {
+    if (!fitRequested.current || !rfNodes.length) return;
+    const frame = requestAnimationFrame(() => {
+      fitRequested.current = false;
+      void rfRef.current.fitView({ padding: 0.2, maxZoom: 1.2 });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [rfNodes]);
+
+  const legend = (
+    <>
+      <div className="flex flex-wrap gap-x-3 gap-y-1.5">
+        {(["begin", "goal", "intent", "fact", "finding", "hint", "digest"] as ExploreKind[]).map((k) => {
+          const m = typeMeta[k];
+          const Icon = m.icon;
+          return (
+            <span key={k} className="text-foreground inline-flex items-center gap-1.5">
+              <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
+                <Icon className="size-2.5 text-white" />
+              </span>
+              {kindLabel(k, domain)}
+            </span>
+          );
+        })}
+      </div>
+      <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1.5">
+        {Object.entries(relLabel).map(([k, v]) => (
+          <span key={k} className="inline-flex items-center gap-1.5">
+            <span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: relColor[k] }} />
+            {v}
+          </span>
+        ))}
+      </div>
+    </>
+  );
 
   return (
-    <div ref={wrapRef} className="h-full w-full">
+    <div
+      ref={wrapRef}
+      className="flex h-full w-full flex-col @container"
+      onWheelCapture={() => { followGraph.current = false; }}
+    >
+      {compact && (
+        <div className="bg-card flex shrink-0 items-center gap-1 border-b px-2 py-1.5 text-xs">
+          <div className="hidden flex-1 flex-wrap items-center gap-x-6 gap-y-2 pl-1 @[760px]:flex">
+            {legend}
+          </div>
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button variant="ghost" size="sm" className="@[760px]:hidden">
+                <ListIcon className="size-4" />
+                {t("Legend")}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="start" className="text-xs">{legend}</PopoverContent>
+          </Popover>
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            {groupCount > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => changeGroups(expanded?.size === 0 ? null : new Set())}
+              >
+                <Layers className="size-4" />
+                {expanded?.size === 0 ? t("Show all facts") : t("Group facts")}
+              </Button>
+            )}
+            <Button
+              variant={showMap ? "secondary" : "ghost"}
+              size="icon-sm"
+              title={t("Minimap")}
+              aria-label={t("Minimap")}
+              aria-pressed={showMap}
+              onClick={() => setShowMap((visible) => !visible)}
+            >
+              <MapIcon className="size-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              title={t("Reset layout")}
+              aria-label={t("Reset layout")}
+              onClick={() => {
+                followGraph.current = true;
+                fitRequested.current = true;
+                setReset((n) => n + 1);
+              }}
+            >
+              <LayoutGrid className="size-4" />
+            </Button>
+          </div>
+        </div>
+      )}
       <ReactFlow
         nodes={rfNodes}
         edges={rfEdges}
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
-        onNodeClick={(_, node) => setSelected(node.data.node)}
+        onMoveStart={(event) => { if (event) followGraph.current = false; }}
+        onNodeDragStart={() => { followGraph.current = false; }}
+        onNodeClick={(_, node) => {
+          if (node.data.members) changeGroups(new Set(expanded).add(node.data.node.id));
+          else setSelected(node.data.node);
+        }}
         nodeTypes={nodeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.2 }}
+        deleteKeyCode={null}
+        nodesConnectable={false}
         proOptions={{ hideAttribution: true }}
         onlyRenderVisibleElements
         panOnScroll
@@ -1316,50 +1319,34 @@ function ExplorationGraphInner({
         zoomOnDoubleClick={false}
         minZoom={0.1}
         maxZoom={2.5}
-        className="!bg-[#f0f2f7] dark:!bg-neutral-950"
+        className="min-h-0 flex-1 !bg-[#f0f2f7] dark:!bg-neutral-950"
       >
+        {compact && isEmpty && <Panel position="top-left" className="text-muted-foreground text-xs">{emptyHint}</Panel>}
         <Background variant={BackgroundVariant.Dots} gap={16} size={1} className="text-neutral-400/50 dark:text-neutral-700/60" />
         <Controls showInteractive={false} className="!rounded-lg !border !shadow-sm [&>button]:!border-border [&>button]:!bg-card [&>button:hover]:!bg-accent [&_svg]:!fill-foreground" />
-        <MiniMap
-          pannable
-          zoomable
-          className="!bg-card !rounded-lg !border !shadow-sm"
-          maskColor="rgb(148 163 184 / 0.18)"
-          nodeColor={(node) => {
-            const data = node.data as ExploreNodeData | undefined;
-            const k = data?.node ? viewKind(data.node) : "intent";
-            return typeMeta[k]?.hex ?? "#94a3b8";
-          }}
-          nodeStrokeWidth={0}
-          nodeBorderRadius={4}
-        />
-        <Panel position="top-left">
-          <div className="bg-card/95 flex flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
-            {isEmpty && <span className="text-muted-foreground">{emptyHint}</span>}
-            <div className="flex flex-wrap gap-x-3 gap-y-1.5">
-              {(["begin", "goal", "intent", "fact", "finding", "hint", "digest"] as ExploreKind[]).map((k) => {
-                const m = typeMeta[k];
-                const Icon = m.icon;
-                return (
-                  <span key={k} className="text-foreground inline-flex items-center gap-1.5">
-                    <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
-                      <Icon className="size-2.5 text-white" />
-                    </span>
-                    {kindLabel(k, domain)}
-                  </span>
-                );
-              })}
+        {(!compact || showMap) && (
+          <MiniMap
+            pannable
+            zoomable
+            className="!bg-card !rounded-lg !border !shadow-sm"
+            maskColor="rgb(148 163 184 / 0.18)"
+            nodeColor={(node) => {
+              const data = node.data as ExploreNodeData | undefined;
+              const k = data?.members ? "fact" : data?.node ? viewKind(data.node) : "intent";
+              return typeMeta[k]?.hex ?? "#94a3b8";
+            }}
+            nodeStrokeWidth={0}
+            nodeBorderRadius={4}
+          />
+        )}
+        {!compact && (
+          <Panel position="top-left">
+            <div className="bg-card/95 flex flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
+              {isEmpty && <span className="text-muted-foreground">{emptyHint}</span>}
+              {legend}
             </div>
-            <div className="border-border/60 text-muted-foreground flex flex-wrap gap-x-3 gap-y-1.5 border-t pt-2">
-              {Object.entries(relLabel).map(([k, v]) => (
-                <span key={k} className="inline-flex items-center gap-1.5">
-                  <span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: relColor[k] }} />
-                  {v}
-                </span>
-              ))}
-            </div>
-          </div>
-        </Panel>
+          </Panel>
+        )}
       </ReactFlow>
       <NodeDetailSheet
         node={selected}

@@ -39,6 +39,7 @@ import {
 
 interface ExitImpactSnapshot {
   status: "loading" | "ready" | "unknown";
+  taskMetricsAvailable?: boolean;
   runningTasks: number;
   runningSolverJobs: number;
   activeChatRuns: number;
@@ -441,7 +442,11 @@ function DesktopExitConfirmationDialog({
   const activeItems: string[] = [];
   if (impact.status === "ready") {
     if (impact.runningTasks > 0) {
-      activeItems.push(t("{count} active task(s) in progress", { count: impact.runningTasks }));
+      activeItems.push(
+        impact.taskMetricsAvailable
+          ? t("{count} active task(s) in progress", { count: impact.runningTasks })
+          : t("At least {count} active task(s) in progress", { count: impact.runningTasks }),
+      );
     }
     if (impact.runningSolverJobs > 0) {
       activeItems.push(t("{count} background solver job(s) running", { count: impact.runningSolverJobs }));
@@ -513,7 +518,10 @@ function DesktopExitConfirmationDialog({
                   ))}
                 </ul>
               )}
-              {impact.status === "ready" && activeItems.length === 0 && (
+              {impact.status === "ready" && !impact.taskMetricsAvailable && (
+                <p role="alert">{t("Task activity could not be fully checked. Exiting may interrupt work.")}</p>
+              )}
+              {impact.status === "ready" && impact.taskMetricsAvailable && activeItems.length === 0 && (
                 <p>{t("No active backend tasks or solver jobs were detected right now.")}</p>
               )}
             </div>
@@ -629,6 +637,7 @@ export function DesktopShellHost() {
           clearImpactTimer();
           setImpact({
             status: "ready",
+            taskMetricsAvailable: res.task_metrics_available === true,
             runningTasks: res.running_tasks ?? 0,
             runningSolverJobs: res.running_solver_jobs ?? 0,
             activeChatRuns: res.active_chat_runs ?? 0,

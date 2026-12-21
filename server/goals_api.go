@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -40,6 +41,46 @@ func keepPausedRequested(r *http.Request, bodyFlag bool) bool {
 		}
 	}
 	return false
+}
+
+// Keep the goal fields at the top level for existing clients. Admission is a
+// separate outcome. A failed follow-up must never invite a second INSERT.
+type goalWriteResult struct {
+	GoalDTO
+	Saved           bool   `json:"saved"`
+	ReadbackFailed  bool   `json:"readback_failed,omitempty"`
+	ResumeRequested bool   `json:"resume_requested"`
+	ResumeStatus    string `json:"resume_status"`
+	ResumeReason    string `json:"resume_reason,omitempty"`
+}
+
+func (s *Server) finishGoalWrite(t *Task, id int64, text, class string, keepPaused bool, notify func()) goalWriteResult {
+	result := goalWriteResult{Saved: true, ResumeRequested: !keepPaused, ResumeStatus: "not_requested"}
+	if !keepPaused {
+		notify()
+		queued, err := s.reviveTask(t)
+		switch {
+		case err != nil:
+			result.ResumeStatus = "failed"
+			result.ResumeReason = "admission_failed"
+			if errors.Is(err, errTaskAdmissionChanged) {
+				result.ResumeReason = "task_state_changed"
+			}
+		case queued:
+			result.ResumeStatus = "queued"
+			result.ResumeReason = "waiting_for_admission"
+		default:
+			// Admission does not guarantee that a worker has started processing.
+			result.ResumeStatus = "admitted"
+		}
+	}
+	if node, err := t.Store.GetNode(id); err == nil && node != nil {
+		result.GoalDTO = goalDTO(node)
+	} else {
+		result.ReadbackFailed = true
+		result.GoalDTO = GoalDTO{ID: i64s(id), Text: text, VulnClass: strings.TrimSpace(class)}
+	}
+	return result
 }
 
 // addGoal manually adds one goal: persist it (under the task root's spawns edge) → record
@@ -83,16 +124,8 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 	if of, _ := t.Store.OriginFactID(); of > 0 && id > 0 {
 		_ = t.Store.Link(of, db.RelSpawns, id) // goal descends from the task root (origin fact)
 	}
-	if !keepPausedRequested(r, body.KeepPaused) {
-		t.NotifyGoal([]string{text}) // record a "human added a goal: …" trigger and wake the planner
-		s.reviveTask(t)              // pull a completed/paused task back to running
-	}
-	node, _ := t.Store.GetNode(id)
-	if node == nil {
-		writeErr(w, 500, "failed to read the goal back after writing")
-		return
-	}
-	writeJSON(w, 200, goalDTO(node))
+	result := s.finishGoalWrite(t, id, text, body.VulnClass, keepPausedRequested(r, body.KeepPaused), func() { t.NotifyGoal([]string{text}) })
+	writeJSON(w, http.StatusOK, result)
 }
 
 // editGoal manually edits a goal's text (and vulnclass): update the store → record a "user
@@ -142,16 +175,8 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if !keepPausedRequested(r, body.KeepPaused) {
-		t.NotifyGoalEdited(oldText, text) // record a "human changed the goal from old to new" trigger and wake the planner
-		s.reviveTask(t)                   // same as add: revive the task to re-judge the new goal
-	}
-	updated, _ := t.Store.GetNode(gid)
-	if updated == nil {
-		writeErr(w, 500, "failed to read the goal back after update")
-		return
-	}
-	writeJSON(w, 200, goalDTO(updated))
+	result := s.finishGoalWrite(t, gid, text, body.VulnClass, keepPausedRequested(r, body.KeepPaused), func() { t.NotifyGoalEdited(oldText, text) })
+	writeJSON(w, http.StatusOK, result)
 }
 
 // deleteGoal manually deletes one goal (hard delete, cascades edges/anchors): delete from

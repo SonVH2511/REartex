@@ -14,6 +14,33 @@ import (
 // GetREReportFlowGraph returns the decoupled Report Flow record (if created)
 // along with its cached SVG and live drift status compared against Execution Flow.
 func (d *DB) GetREReportFlowGraph(taskID int64) (*re.ReportFlowRecord, string, error) {
+	rec, svg, _, err := d.readReportFlows(taskID, false)
+	return rec, svg, err
+}
+
+// LoadREReportFlows also returns the execution graph used for drift detection.
+// Callers needing both graphs must use this same version for fallback and metadata.
+func (d *DB) LoadREReportFlows(taskID int64) (*re.ReportFlowRecord, string, *re.FlowGraph, error) {
+	return d.readReportFlows(taskID, true)
+}
+
+func (d *DB) readReportFlows(taskID int64, needExecution bool) (*re.ReportFlowRecord, string, *re.FlowGraph, error) {
+	rec, svg, err := d.readReportFlowRecord(taskID)
+	if err != nil || (rec == nil && !needExecution) {
+		return rec, svg, nil, err
+	}
+	execFG, _, err := d.GetREFlowGraph(taskID)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if rec != nil && execFG != nil && len(execFG.Stages) > 0 {
+		rec.CurrentExecutionHash = re.ComputeFlowGraphHash(*execFG)
+		rec.SourceChanged = rec.SourceExecutionHash != "" && rec.CurrentExecutionHash != "" && rec.SourceExecutionHash != rec.CurrentExecutionHash
+	}
+	return rec, svg, execFG, nil
+}
+
+func (d *DB) readReportFlowRecord(taskID int64) (*re.ReportFlowRecord, string, error) {
 	var (
 		title      string
 		layout     string
@@ -38,7 +65,9 @@ WHERE task_id = $1`, taskID).Scan(
 	}
 	var fg re.FlowGraph
 	if len(rawJSON) > 0 {
-		_ = json.Unmarshal(rawJSON, &fg)
+		if err := json.Unmarshal(rawJSON, &fg); err != nil {
+			return nil, "", fmt.Errorf("decode report flow: %w", err)
+		}
 	}
 	fg.TaskID = taskID
 	if fg.Title == "" {
@@ -61,12 +90,6 @@ WHERE task_id = $1`, taskID).Scan(
 	if seededAt.Valid {
 		ts := seededAt.Time
 		rec.SeededAt = &ts
-	}
-	if execFG, _, eErr := d.GetREFlowGraph(taskID); eErr == nil && execFG != nil && len(execFG.Stages) > 0 {
-		rec.CurrentExecutionHash = re.ComputeFlowGraphHash(*execFG)
-		if rec.SourceExecutionHash != "" && rec.CurrentExecutionHash != "" && rec.SourceExecutionHash != rec.CurrentExecutionHash {
-			rec.SourceChanged = true
-		}
 	}
 	return rec, svgCache, nil
 }

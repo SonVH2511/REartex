@@ -8,53 +8,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/re"
 )
 
-type symNameCacheKey struct {
-	taskID     int64
-	artifactID int64
-}
-
-type symNameCacheEntry struct {
-	names    map[uint64]string
-	loadedAt time.Time
-}
-
-var reSymNameCache sync.Map // map[symNameCacheKey]symNameCacheEntry
-
-const reSymNameCacheTTL = 15 * time.Second
-
-func getRESymbolNameMapCached(pg *db.DB, taskID, aid int64) (map[uint64]string, error) {
-	key := symNameCacheKey{taskID: taskID, artifactID: aid}
-	if v, ok := reSymNameCache.Load(key); ok {
-		entry := v.(symNameCacheEntry)
-		if time.Since(entry.loadedAt) < reSymNameCacheTTL {
-			return entry.names, nil
-		}
-	}
-	names, err := pg.ListRESymbolNameMap(taskID, aid, 10000)
-	if err != nil {
-		return nil, err
-	}
-	reSymNameCache.Store(key, symNameCacheEntry{names: names, loadedAt: time.Now()})
-	return names, nil
-}
-
 func shouldMarkIDBOpSynced(idbSaved, opOK bool) bool {
 	return idbSaved && opOK
-}
-
-func shouldMarkBatchSynced(idbSaved bool, total, syncedCount, upsertErrors int) bool {
-	return idbSaved && total > 0 && syncedCount == total && upsertErrors == 0
-}
-
-func invalidateRESymbolNameCache(taskID, aid int64) {
-	reSymNameCache.Delete(symNameCacheKey{taskID: taskID, artifactID: aid})
 }
 
 func (s *Server) reGetArtifactLinearView(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +85,7 @@ func (s *Server) reGetArtifactLinearView(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusInternalServerError, "read xrefs in range failed: "+xErr.Error())
 		return
 	}
-	symNames, nErr := getRESymbolNameMapCached(pg, taskID, aid)
+	symNames, nErr := s.symbolNames.load(pg, taskID, aid)
 	if nErr != nil {
 		writeErr(w, http.StatusInternalServerError, "read symbol name map failed: "+nErr.Error())
 		return
@@ -505,11 +465,15 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 		// Instant task-scoped managed source overlay (~1ms, zero external decompiler relaunch).
 		allActive, _ := pg.ListActiveREIDBOpsAsc(taskID, aid)
 		for idx := range persisted {
-			_ = pg.MarkREIDBOpSynced(persisted[idx].ID, true)
+			if err := pg.MarkREIDBOpSynced(persisted[idx].ID, true); err != nil {
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("operation %d: mark synced failed: %v", persisted[idx].ID, err))
+				continue
+			}
 			persisted[idx].SyncedToIDB = true
+			resp.SyncedCount++
 		}
-		resp.SyncedToIDB = true
-		resp.SyncedCount = len(persisted)
+		resp.IDBWarning = strings.Join(resp.Warnings, "; ")
+		resp.SyncedToIDB = re.IDBBatchSynced(true, len(persisted), resp.SyncedCount, 0)
 		for _, symObj := range managedTargets {
 			re.ApplyManagedSourceOverlay(symObj, allActive)
 			pg.EnrichRESymbol(taskID, art, symObj)
@@ -533,39 +497,8 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 				allWarnings = append(allWarnings, "IDA database was not saved; operations remain pending sync")
 			}
 			allWarnings = append(allWarnings, mutRes.Warnings...)
-			resByID := make(map[int64]int, len(mutRes.Results))
-			for idx, rItem := range mutRes.Results {
-				if rItem.ID != 0 {
-					resByID[rItem.ID] = idx
-				}
-			}
-			syncedCount := 0
-			for idx := range persisted {
-				op := &persisted[idx]
-				rIdx := -1
-				if mapped, ok := resByID[op.ID]; ok {
-					rIdx = mapped
-				} else if idx < len(mutRes.Results) {
-					rIdx = idx
-				}
-				if rIdx < 0 {
-					allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: missing IDA result", op.OpKind, op.VA))
-					continue
-				}
-				rItem := mutRes.Results[rIdx]
-				if shouldMarkIDBOpSynced(mutRes.Saved, rItem.OK) {
-					if mErr := pg.MarkREIDBOpSynced(op.ID, true); mErr != nil {
-						allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: mark synced failed: %v", op.OpKind, op.VA, mErr))
-					} else {
-						op.SyncedToIDB = true
-						syncedCount++
-					}
-				} else if rItem.Error != "" {
-					allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error))
-				} else if mutRes.Saved {
-					allWarnings = append(allWarnings, fmt.Sprintf("%s@0x%x: operation rejected by IDA", rItem.OpKind, rItem.VA))
-				}
-			}
+			syncedCount, issues := re.RecordIDBSync(persisted, mutRes.Results, mutRes.Saved, pg.MarkREIDBOpSynced)
+			allWarnings = append(allWarnings, issues...)
 
 			// Persist refreshed Hex-Rays pseudocode + disasm + name + signature into task-scoped overrides
 			// (never mutate shared baseline re_symbols across tasks sharing the same binary SHA-256).
@@ -596,7 +529,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			resp.SyncedCount = syncedCount
-			resp.SyncedToIDB = shouldMarkBatchSynced(mutRes.Saved, len(persisted), syncedCount, upsertErrors)
+			resp.SyncedToIDB = len(issues) == 0 && re.IDBBatchSynced(mutRes.Saved, len(persisted), syncedCount, upsertErrors)
 			if len(allWarnings) > 0 {
 				resp.Warnings = allWarnings
 				resp.IDBWarning = strings.Join(allWarnings, "; ")
@@ -616,7 +549,6 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	invalidateRESymbolNameCache(taskID, aid)
 	resp.Ops = persisted
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -825,10 +757,12 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 				}
 				resp.TotalCount = 1
 				resp.SyncedCount = 0
-				if mutRes.Saved && okCount == 1 {
+				if len(mutRes.Results) != 1 {
+					allWarnings = append(allWarnings, fmt.Sprintf("expected one revert result, received %d", len(mutRes.Results)))
+				} else if shouldMarkIDBOpSynced(mutRes.Saved, okCount == 1 && mutRes.Results[0].Error == "") {
 					resp.SyncedCount = 1
 				}
-				resp.SyncedToIDB = shouldMarkBatchSynced(mutRes.Saved, 1, resp.SyncedCount, upsertErrors)
+				resp.SyncedToIDB = re.IDBBatchSynced(mutRes.Saved, 1, resp.SyncedCount, upsertErrors)
 				if len(allWarnings) > 0 {
 					resp.Warnings = allWarnings
 					resp.IDBWarning = strings.Join(allWarnings, "; ")
@@ -869,7 +803,6 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	invalidateRESymbolNameCache(taskID, aid)
 	writeJSON(w, http.StatusOK, resp)
 }
 

@@ -260,13 +260,13 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_create_intent",
-			Description: "Create a new investigation intent on a REartex task (default state='running').",
+			Description: "Record one question per intent (default state='running'). Attach its results to this intent. Open a separate intent when the question changes.",
 			InputSchema: objSchema(map[string]any{
 				"task_id":    intProp("REartex task ID"),
 				"summary":    strProp("Concise intent summary (what phase/question this intent investigates)"),
 				"rationale":  strProp("Why this investigation step matters"),
 				"priority":   intProp("Priority 1-10 (default 5)"),
-				"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Optional parent fact/finding node IDs"},
+				"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "For a follow-up, list the supporting fact id or finding_node_id values from this task, never finding_id or intent IDs. Use [] for an independent branch from Start. Omission defaults to Start and may return a warning."},
 				"state":      enumProp("Initial state (default: running)", "open", "running", "done", "blocked"),
 				"worker":     strProp("Worker label (default: external-brain)"),
 			}, "task_id", "summary"),
@@ -1118,6 +1118,7 @@ func (s *MCPServer) registerTools() {
 				"title":            strProp("Document or post title"),
 				"publisher":        strProp("Publishing organization or researcher"),
 				"url":              strProp("Canonical http(s) URL"),
+				"source_type":      enumProp("Optional source category (auto-inferred when omitted)", "vendor_blog", "advisory", "sandbox", "social_post", "dataset", "news", "report", "other"),
 				"published_at":     strProp("Publication date (e.g. 2026-06-02)"),
 				"updated_at_src":   strProp("Revision or erratum date"),
 				"accessed_at":      strProp("Date analyst read the source"),
@@ -1138,6 +1139,7 @@ func (s *MCPServer) registerTools() {
 				"title":            argStr(args, "title"),
 				"publisher":        argStr(args, "publisher"),
 				"url":              argStr(args, "url"),
+				"source_type":      argStr(args, "source_type"),
 				"published_at":     argStr(args, "published_at"),
 				"updated_at_src":   argStr(args, "updated_at_src"),
 				"accessed_at":      argStr(args, "accessed_at"),

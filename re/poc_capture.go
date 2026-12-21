@@ -341,58 +341,6 @@ func SanitizePoCSlug(title string) string {
 	return clean
 }
 
-// WritePoCPNGFile atomically writes `imgBytes` into `pocDir` (reusing `existingFilename` when
-// non-empty so saved report Markdown references stay intact, or generating a new timestamped name).
-func WritePoCPNGFile(pocDir, existingFilename, title string, imgBytes []byte) (string, error) {
-	if strings.TrimSpace(pocDir) == "" {
-		return "", errors.New("pocDir is required")
-	}
-	if len(imgBytes) == 0 {
-		return "", errors.New("empty PNG payload")
-	}
-	if err := os.MkdirAll(pocDir, 0o755); err != nil {
-		return "", err
-	}
-	fname := strings.TrimSpace(existingFilename)
-	if fname != "" {
-		base := filepath.Base(fname)
-		if base == "." || base == ".." || base != fname || strings.ContainsAny(base, `/\`) {
-			return "", errors.New("invalid existing PoC filename")
-		}
-		fname = base
-	} else {
-		fname = fmt.Sprintf("poc_%d_%s.png", time.Now().UnixMilli(), SanitizePoCSlug(title))
-	}
-	dst := filepath.Join(pocDir, fname)
-	tmp, err := os.CreateTemp(pocDir, ".poc-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(imgBytes); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return "", err
-	}
-	cleanup = false
-	return fname, nil
-}
-
 // RenderPoCToPNG captures a 2x-DPI authentic PNG screenshot of `payload` by driving the running
 // REartex server's `/poc-render` route (`<REPoCFrame>`) via `scripts/render_poc_png.py`.
 func RenderPoCToPNG(ctx context.Context, payload PoCCapturePayload, renderBaseURL string, scriptDir string) ([]byte, int, int, error) {

@@ -1433,6 +1433,8 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 	return nil
 }
 
+var errTaskAdmissionChanged = errors.New("task lifecycle changed before admission")
+
 // ApplyTaskAdmission atomically commits the lifecycle fields controlled by the
 // concurrency scheduler. Keeping status, paused and queue metadata in one UPDATE
 // prevents a failed resume from leaving a task half-revived (for example running
@@ -1498,7 +1500,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
 		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
+		return fmt.Errorf("%w (task %s, expected status %q)", errTaskAdmissionChanged, id, expectedStatus)
 	}
 	if err != nil {
 		return err
@@ -1897,38 +1899,17 @@ type taskFileDeleteStage struct {
 	done     bool
 }
 
-// stageTaskFiles atomically renames the task workspace, its command-output spill
-// directory and owned transcripts to a same-filesystem staging directory. The
-// trailing dash in the transcript prefix is significant: exploration 12 must not
-// match exploration 123.
+// stageTaskFiles atomically renames every task-owned directory enumerated by the
+// unified disk resource registry (workspace, spill, RE task dir / PoCs, solver
+// jobs, task-isolated IDA overlays, and transcripts) to a same-filesystem staging
+// directory. Shared content-addressed artifact blobs & base IDA caches are never staged.
 func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
 	stage := &taskFileDeleteStage{}
-	var targets []string
-	for _, dir := range []string{filepath.Join(dataDir, "tasks", taskID), agent.TaskSpillDir(dataDir, taskID)} {
-		if _, err := os.Lstat(dir); err == nil {
-			targets = append(targets, dir)
-		} else if !os.IsNotExist(err) {
-			return nil, err
-		}
-	}
-
-	transcriptDir := filepath.Join(dataDir, "transcripts")
-	entries, err := os.ReadDir(transcriptDir)
+	resources, err := enumerateTaskDiskResources(dataDir, taskID, explorationID)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, err
-		}
-		entries = nil
+		return nil, err
 	}
-	prefix := fmt.Sprintf("exp%d-", explorationID)
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || (!entry.IsDir() && !strings.HasSuffix(name, ".jsonl")) {
-			continue
-		}
-		targets = append(targets, filepath.Join(transcriptDir, name))
-	}
-	if len(targets) == 0 {
+	if len(resources) == 0 {
 		stage.done = true
 		return stage, nil
 	}
@@ -1941,16 +1922,16 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 	if err != nil {
 		return nil, err
 	}
-	for _, source := range targets {
-		staged := filepath.Join(stage.stageDir, fmt.Sprintf("%d-%s", len(stage.moves), filepath.Base(source)))
-		if err := os.Rename(source, staged); err != nil {
-			cause := fmt.Errorf("stage task file %s: %w", source, err)
+	for _, res := range resources {
+		staged := filepath.Join(stage.stageDir, fmt.Sprintf("%d-%s-%s", len(stage.moves), res.Kind, filepath.Base(res.Source)))
+		if err := os.Rename(res.Source, staged); err != nil {
+			cause := fmt.Errorf("stage task file %s: %w", res.Source, err)
 			if restoreErr := stage.rollback(); restoreErr != nil {
 				return nil, errors.Join(cause, fmt.Errorf("restore partially staged task files: %w", restoreErr))
 			}
 			return nil, cause
 		}
-		stage.moves = append(stage.moves, stagedTaskPath{source: source, staged: staged})
+		stage.moves = append(stage.moves, stagedTaskPath{source: res.Source, staged: staged})
 	}
 	stage.deleted = true
 	return stage, nil

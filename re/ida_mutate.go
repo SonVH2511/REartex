@@ -52,19 +52,21 @@ func ParseHexByteString(s string) ([]byte, string, error) {
 	return raw, strings.Join(parts, " "), nil
 }
 
+type IDBOpResult struct {
+	ID            int64  `json:"id"`
+	OpKind        string `json:"op_kind"`
+	VA            uint64 `json:"va"`
+	OK            bool   `json:"ok"`
+	Error         string `json:"error"`
+	OriginalBytes string `json:"original_bytes"`
+}
+
 type idaMutateScriptResult struct {
-	Saved     bool     `json:"saved"`
-	SaveError string   `json:"save_error"`
-	Warnings  []string `json:"warnings,omitempty"`
-	Results   []struct {
-		ID            int64  `json:"id"`
-		OpKind        string `json:"op_kind"`
-		VA            uint64 `json:"va"`
-		OK            bool   `json:"ok"`
-		Error         string `json:"error"`
-		OriginalBytes string `json:"original_bytes"`
-	} `json:"results"`
-	Symbols []Symbol `json:"symbols"`
+	Saved     bool          `json:"saved"`
+	SaveError string        `json:"save_error"`
+	Warnings  []string      `json:"warnings,omitempty"`
+	Results   []IDBOpResult `json:"results"`
+	Symbols   []Symbol      `json:"symbols"`
 }
 
 // ApplyIDBOps executes one or more IDA mutations against the cached .i64 database.

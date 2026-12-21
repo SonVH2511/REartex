@@ -109,6 +109,7 @@ ON CONFLICT (task_id, artifact_id) DO UPDATE SET role = EXCLUDED.role`,
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	d.inventoryChanged(0)
 	return &art, nil
 }
 
@@ -122,6 +123,9 @@ func (d *DB) SetTaskArtifactParent(taskID, artifactID, parentArtifactID int64) e
 UPDATE task_artifacts
 SET parent_artifact_id = $3
 WHERE task_id = $1 AND artifact_id = $2`, taskID, artifactID, parentArtifactID)
+	if err == nil {
+		d.inventoryChanged(taskID)
+	}
 	return err
 }
 
@@ -144,6 +148,7 @@ ON CONFLICT (task_id, artifact_id) DO UPDATE SET role=EXCLUDED.role`,
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrREArtifactNotFound
 	}
+	d.inventoryChanged(taskID)
 	return nil
 }
 
@@ -349,6 +354,7 @@ WHERE u.artifact_id = $1 AND u.kind = 'unwind_function' AND u.va IS NOT NULL
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	d.inventoryChanged(0)
 	return rec, nil
 }
 
@@ -583,6 +589,7 @@ ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	d.inventoryChanged(taskID)
 	return rec, nil
 }
 
@@ -787,6 +794,9 @@ UPDATE re_symbols SET
     source     = COALESCE(NULLIF($4, ''), source)
 WHERE artifact_id = $5 AND id = $6`,
 		utf8Clean(pseudocode), utf8Clean(disasm), utf8Clean(signature), utf8Clean(source), artifactID, symbolID)
+	if err == nil {
+		d.inventoryChanged(0)
+	}
 	return err
 }
 
@@ -897,6 +907,7 @@ RETURNING id, created_at, updated_at`,
 	if err != nil {
 		return nil, err
 	}
+	d.inventoryChanged(in.TaskID)
 	return &in, nil
 }
 
@@ -1205,6 +1216,9 @@ func (d *DB) DeleteREAnnotation(taskID, annotationID int64) (bool, error) {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		d.inventoryChanged(taskID)
+	}
 	return n > 0, nil
 }
 
@@ -1240,6 +1254,7 @@ RETURNING id, position`,
 	}
 	// Bump findings.evidence_version so stale report detection works identically to traffic bindings.
 	_, _ = d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id = $1`, b.FindingID)
+	d.inventoryChanged(taskID)
 	return &b, nil
 }
 

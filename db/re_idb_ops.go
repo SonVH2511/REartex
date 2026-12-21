@@ -220,8 +220,16 @@ func (d *DB) MarkREIDBOpReverted(taskID, artifactID, opID int64) error {
 }
 
 func (d *DB) MarkREIDBOpSynced(opID int64, synced bool) error {
-	_, err := d.Exec(`UPDATE re_idb_ops SET synced_to_idb = $2 WHERE id = $1`, opID, synced)
-	return err
+	res, err := d.Exec(`UPDATE re_idb_ops SET synced_to_idb = $2 WHERE id = $1 AND NOT reverted`, opID, synced)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrREIDBOpNotFound
+	}
+	return nil
 }
 
 // UpsertRESymbolOverrideForTask stores a task-scoped native symbol override keyed by
@@ -260,6 +268,7 @@ ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
 	if err != nil {
 		return nil, err
 	}
+	d.inventoryChanged(taskID)
 	if merged, gErr := d.GetRESymbolByVA(taskID, artifactID, *sym.VA); gErr == nil && merged != nil {
 		return merged, nil
 	}
@@ -286,6 +295,9 @@ ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
     signature = CASE WHEN EXCLUDED.signature <> '' THEN EXCLUDED.signature ELSE re_task_symbol_overrides.signature END`,
 		taskID, artifactID, int64(va), cleanName, cleanSig,
 	)
+	if err == nil {
+		d.inventoryChanged(taskID)
+	}
 	return err
 }
 
@@ -304,6 +316,7 @@ WHERE task_id = $1 AND artifact_id = $2 AND va = $3`,
 	); err != nil {
 		return err
 	}
+	d.inventoryChanged(taskID)
 	_, err := d.Exec(`
 DELETE FROM re_task_symbol_overrides
 WHERE task_id = $1 AND artifact_id = $2 AND va = $3
@@ -321,6 +334,9 @@ func (d *DB) DeleteRESymbolOverrideForTask(taskID, artifactID int64, va uint64) 
 	}
 	_, err := d.Exec(`DELETE FROM re_task_symbol_overrides WHERE task_id = $1 AND artifact_id = $2 AND va = $3`,
 		taskID, artifactID, int64(va))
+	if err == nil {
+		d.inventoryChanged(taskID)
+	}
 	return err
 }
 

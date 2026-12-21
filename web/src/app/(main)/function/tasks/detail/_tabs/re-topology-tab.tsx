@@ -67,6 +67,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { NAV_PRIORITY_SUBTAB, useAppNavHandler } from "@/lib/app-nav-history";
+import { expireTaskMetadata } from "@/lib/task-reads";
 import { setVisibleInterval } from "@/lib/polling";
 import {
   classifyDisasmSymbol,
@@ -2664,7 +2665,6 @@ function BinaryTopologyInner({
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<AnyTopoRFNode>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<RFEdge>([]);
 
-  const sigRef = React.useRef("");
   const flowSigRef = React.useRef("");
   const fetchSeqRef = React.useRef(0);
   const artifactsSeqRef = React.useRef(0);
@@ -2812,17 +2812,7 @@ function BinaryTopologyInner({
           const stages = fg?.stages ?? [];
           const edges = fg?.edges ?? [];
           const valid = fg && stages.length > 0 ? { ...fg, stages, edges } : null;
-          const nextSig = valid
-            ? JSON.stringify([
-                valid.title,
-                valid.updated_at ?? "",
-                stages.length,
-                edges.length,
-                valid.summary_bar ?? "",
-                prov?.backed_confirmed_stages ?? 0,
-                prov?.backed_confirmed_edges ?? 0,
-              ])
-            : "null";
+          const nextSig = JSON.stringify([valid, prov]);
           if (!silent || nextSig !== flowSigRef.current) {
             flowSigRef.current = nextSig;
             setFlowGraph(valid);
@@ -2849,22 +2839,15 @@ function BinaryTopologyInner({
         .reTaskTopology(taskId, { artifactId, focusVa: focusVa || undefined })
         .then((res) => {
           if (reqSeq !== fetchSeqRef.current) return;
-          const nextSig = JSON.stringify([
-            res.artifact_id,
-            res.focus_va,
-            res.nodes.length,
-            res.edges.length,
-            res.nodes.slice(0, 20).map((n) => [n.key, n.label, n.annotated]),
-          ]);
-          if (silent && nextSig === sigRef.current) return;
-          sigRef.current = nextSig;
-          setTopo(res);
+          // Compare the full response on background polls. Counts and the first
+          // page can stay identical when another node or edge changes.
+          setTopo((prev) => silent && prev && JSON.stringify(prev) === JSON.stringify(res) ? prev : res);
         })
         .catch(() => {
           /* preserve last good state */
         })
         .finally(() => {
-          if (!silent && reqSeq === fetchSeqRef.current) setLoading(false);
+          if (reqSeq === fetchSeqRef.current) setLoading(false);
         });
     },
     [taskId, artifactId, focusVa],
@@ -2877,7 +2860,7 @@ function BinaryTopologyInner({
     [refreshArtifacts, fetchFlow],
   );
   React.useEffect(() => {
-    void fetchHeader();
+    if (document.visibilityState !== "hidden") void fetchHeader();
     return setVisibleInterval(() => fetchHeader(true), 12000);
   }, [fetchHeader]);
 
@@ -2886,14 +2869,14 @@ function BinaryTopologyInner({
   const needsMap = viewMode === "callchain" || (viewMode === "architecture" && flowLoaded);
   React.useEffect(() => {
     if (!needsMap) return;
-    sigRef.current = "";
-    void fetchTopo();
+    if (document.visibilityState !== "hidden") void fetchTopo();
     return setVisibleInterval(() => fetchTopo(true), 12000);
   }, [fetchTopo, needsMap]);
 
   const [refreshing, setRefreshing] = React.useState(false);
   const refreshView = async () => {
     setRefreshing(true);
+    expireTaskMetadata(taskId);
     try {
       await Promise.all([fetchHeader(), needsMap ? fetchTopo() : undefined]);
     } finally {

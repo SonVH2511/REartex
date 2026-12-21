@@ -293,7 +293,11 @@ function TaskDetailInner() {
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const initialTab = searchParams.get("tab") || "sessions";
+  const initialSubTab = searchParams.get("subtab") || "";
   const [tab, setTab] = React.useState(initialTab);
+  const [reportSubTabJump, setReportSubTabJump] = React.useState<{ tab: string; nonce: number } | null>(
+    initialSubTab ? { tab: initialSubTab, nonce: 1 } : null,
+  );
   const tabRef = React.useRef(tab);
   tabRef.current = tab;
   const tabBackRef = React.useRef<string[]>([]);
@@ -483,6 +487,12 @@ function TaskDetailInner() {
   const isFullBleed = ["graph", "re-code", "re-topology", "re-coverage", "coverage"].includes(tab);
   const isViewportLockedTab = isFullBleed || tab === "sessions";
   const openTaskTab = (next: string) => {
+    if (next.startsWith("report:")) {
+      const sub = next.slice("report:".length);
+      if (sub) setReportSubTabJump({ tab: sub, nonce: Date.now() });
+      selectTab("report");
+      return;
+    }
     if (next === "re-topology") setReTopoJump(null);
     selectTab(next);
   };
@@ -659,6 +669,7 @@ function TaskDetailInner() {
         )}
         <TabsContent value="graph" className="mt-0 min-h-0 flex-1 flex-col data-[state=active]:flex data-[state=inactive]:hidden">
           <GraphTab
+            key={id}
             taskId={id}
             domain={task.domain}
             onJumpToTopology={
@@ -701,7 +712,12 @@ function TaskDetailInner() {
           <InterceptTab taskId={id} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} domain={task.domain} defaultTemplate={task.re_profile?.report_template} />
+          <ReportTab
+            taskId={id}
+            domain={task.domain}
+            defaultTemplate={task.re_profile?.report_template}
+            initialSubTab={reportSubTabJump}
+          />
         </TabsContent>
       </div>
     </Tabs>

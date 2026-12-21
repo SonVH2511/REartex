@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -107,6 +108,11 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	}
 	if err = os.Rename(f.Name(), path); err != nil {
 		return "", err
+	}
+	// Windows cannot flush a directory handle. The file was already
+	// flushed and closed before rename, just as for the archive journal.
+	if runtime.GOOS == "windows" {
+		return hash, nil
 	}
 	d, err := os.Open(filepath.Dir(path))
 	if err != nil {

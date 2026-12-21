@@ -362,13 +362,12 @@ func (s *Server) reconcileConcurrency() {
 //
 // Why revival must be explicit: the terminal-state gate of the planner/worker loops (engine.go)
 // swallows ordinary notifies — graph edits + Notify cannot wake a task judged complete; after a restart its goroutine may be gone, hence Run.
-func (s *Server) reviveTask(t *Task) {
-	if t == nil {
-		return
-	}
-	if _, err := s.admitTask(t, "resume"); err != nil {
+func (s *Server) reviveTask(t *Task) (bool, error) {
+	queued, err := s.admitTask(t, "resume")
+	if err != nil && t != nil {
 		log.Printf("[revive] task %s failed to revive: %v", t.ID, err)
 	}
+	return queued, err
 }
 
 // createGoals materializes the goal node(s) under the task root (rel objective).

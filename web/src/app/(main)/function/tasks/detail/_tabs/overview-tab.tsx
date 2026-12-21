@@ -5,6 +5,7 @@ import * as React from "react";
 import {
   ActivityIcon,
   AlertTriangleIcon,
+  BookOpenIcon,
   BugIcon,
   CheckIcon,
   ClockIcon,
@@ -41,6 +42,7 @@ import type {
   Task,
   TaskConstraint,
   TaskGoal,
+  GoalWriteResult,
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
@@ -112,23 +114,47 @@ function StatCard({
 function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelectTab?: (tab: string) => void }) {
   const [artifacts, setArtifacts] = React.useState<REArtifact[]>([]);
   const [topoStats, setTopoStats] = React.useState<RETopologyStats | null>(null);
+  const [inventoryState, setInventoryState] = React.useState<"loading" | "ready" | "error">("loading");
+  const [intelUnavailable, setIntelUnavailable] = React.useState(false);
+  const [intelCounts, setIntelCounts] = React.useState<{
+    sources: number;
+    claims: number;
+    lookups: number;
+    iocs: number;
+  } | null>(null);
 
   React.useEffect(() => {
     let alive = true;
-    const loadRE = () => {
-      const files = api
-        .reTaskArtifacts(taskId)
-        .then((list) => {
-          if (alive) setArtifacts(list);
-        })
-        .catch(() => {});
-      const inventory = api
-        .reTopologyStats(taskId)
-        .then((res) => {
-          if (alive) setTopoStats(res.stats);
-        })
-        .catch(() => {});
-      return Promise.all([files, inventory]);
+    let pending = false;
+    const loadRE = async () => {
+      if (pending || document.visibilityState === "hidden") return;
+      pending = true;
+      const [files, inventory, intel] = await Promise.allSettled([
+        api.reTaskArtifacts(taskId),
+        api.reTopologyStats(taskId),
+        api.reGetIntelSummary(taskId),
+      ]);
+      pending = false;
+      if (!alive) return;
+      if (files.status === "fulfilled" && inventory.status === "fulfilled" && inventory.value.stats) {
+        setArtifacts(files.value);
+        setTopoStats(inventory.value.stats);
+        setInventoryState("ready");
+      } else {
+        setArtifacts([]);
+        setTopoStats(null);
+        setInventoryState("error");
+      }
+      const counts = intel.status === "fulfilled" ? intel.value : null;
+      if (counts && [counts.sources, counts.claims, counts.ti_lookups, counts.iocs].every(
+        (n) => Number.isSafeInteger(n) && n >= 0,
+      )) {
+        setIntelCounts({ sources: counts.sources, claims: counts.claims, lookups: counts.ti_lookups, iocs: counts.iocs });
+        setIntelUnavailable(false);
+      } else {
+        setIntelCounts(null);
+        setIntelUnavailable(true);
+      }
     };
     void loadRE();
     const stop = setVisibleInterval(loadRE, 10000);
@@ -137,6 +163,8 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
       stop();
     };
   }, [taskId]);
+
+  const intelTotal = (intelCounts?.sources ?? 0) + (intelCounts?.claims ?? 0) + (intelCounts?.lookups ?? 0);
 
   const pct =
     topoStats && topoStats.total_functions > 0
@@ -174,12 +202,23 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
               <Button size="sm" variant="outline" onClick={() => onSelectTab("re-artifacts")}>
                 {t("Artifacts & metadata")}
               </Button>
+              {intelTotal > 0 && (
+                <Button size="sm" variant="outline" onClick={() => onSelectTab("report:intel")}>
+                  <BookOpenIcon className="mr-1 size-3.5" />
+                  {t("Intel & Sources")} ({intelTotal})
+                </Button>
+              )}
             </div>
           )}
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {topoStats && topoStats.total_functions > 0 ? (
+        {intelUnavailable && <p role="status" className="text-sm text-muted-foreground">{t("Intel counts unavailable")}</p>}
+        {inventoryState !== "ready" ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            {inventoryState === "error" ? t("Function inventory unavailable") : t("Loading...")}
+          </p>
+        ) : topoStats && topoStats.total_functions > 0 ? (
           <>
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
               <span className="text-2xl font-semibold tabular-nums">
@@ -222,6 +261,39 @@ function REBinaryOverviewCard({ taskId, onSelectTab }: { taskId: string; onSelec
                 })
               : t("No binary artifacts attached yet. Upload a target binary in the Artifacts & metadata tab.")}
           </p>
+        )}
+        {intelCounts && (intelTotal > 0 || intelCounts.iocs > 0) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {intelTotal > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectTab?.("report:intel")}
+                className="inline-flex items-center gap-1 rounded bg-sky-500/10 px-2 py-0.5 text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+              >
+                <BookOpenIcon className="size-3" />
+                <span className="font-medium tabular-nums">
+                  {t("{sources} TI sources · {claims} claims", {
+                    sources: intelCounts.sources,
+                    claims: intelCounts.claims,
+                  })}
+                </span>
+                {intelCounts.lookups > 0 && (
+                  <span className="text-muted-foreground">
+                    · {t("{count} TI lookups", { count: intelCounts.lookups })}
+                  </span>
+                )}
+              </button>
+            )}
+            {intelCounts.iocs > 0 && (
+              <button
+                type="button"
+                className="rounded bg-muted px-2 py-0.5 tabular-nums hover:underline"
+                onClick={() => onSelectTab?.("report:dossier")}
+              >
+                {t("IOCs")} {intelCounts.iocs}
+              </button>
+            )}
+          </div>
         )}
       </CardContent>
     </Card>
@@ -302,13 +374,31 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
     }
   }, [taskId]);
 
-  const addGoal = async () => {
+  const [goalNotice, setGoalNotice] = React.useState<{ taskId: string; message: string } | null>(null);
+
+  const showGoalResult = (result: GoalWriteResult) => {
+    let message = t("Goal saved.");
+    if (result.resume_status === "failed") {
+      message = result.resume_reason === "task_state_changed"
+        ? t("Goal saved. The task changed state before it could resume. Check its status before resuming.")
+        : t("Goal saved. The scheduler could not resume the task. You can retry from task controls.");
+    } else if (result.resume_status === "queued") {
+      message = t("Goal saved. The task is queued.");
+    } else if (result.resume_status === "not_requested") {
+      message = t("Goal saved without requesting a resume.");
+    }
+    if (result.readback_failed) message += " " + t("Refresh to see the latest goal details.");
+    setGoalNotice({ taskId, message });
+  };
+
+  const addGoal = async (keepPaused = false) => {
     const text = goalText.trim();
     if (!text) return;
     setGoalBusy(true);
     setGoalErr("");
+    setGoalNotice(null);
     try {
-      await api.addGoal(taskId, text, goalVuln.trim() || undefined);
+      showGoalResult(await api.addGoal(taskId, text, goalVuln.trim() || undefined, keepPaused));
       setGoalText("");
       setGoalVuln("");
       await loadGoals();
@@ -331,13 +421,14 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
     setEditVuln("");
   };
 
-  const saveEditGoal = async (g: TaskGoal) => {
+  const saveEditGoal = async (g: TaskGoal, keepPaused = false) => {
     const text = editText.trim();
     if (!text) return;
     setGoalBusy(true);
     setGoalErr("");
+    setGoalNotice(null);
     try {
-      await api.updateGoal(taskId, g.id, text, editVuln.trim() || undefined);
+      showGoalResult(await api.updateGoal(taskId, g.id, text, editVuln.trim() || undefined, keepPaused));
       cancelEditGoal();
       await loadGoals();
     } catch (e) {
@@ -563,7 +654,7 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
           </div>
         </CardContent>
       </Card>
-        {task?.domain === "re" && <REBinaryOverviewCard taskId={taskId} onSelectTab={onSelectTab} />}
+        {task?.domain === "re" && <REBinaryOverviewCard key={taskId} taskId={taskId} onSelectTab={onSelectTab} />}
       {/* Goal management: view/add/edit/delete this task's exploration goals. Adds and edits notify the planner and revive the task;
           deletes only notify the planner (no revival). A goal = a final deliverable/verifiable outcome, not an attack step or recon action. */}
       <Card>
@@ -571,13 +662,16 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
           <CardTitle className="flex items-center gap-2 text-base">
             <ListChecksIcon className="size-4 text-primary" /> {t("Goal management")}
             <span className="text-muted-foreground text-xs font-normal">
-              {t("(final verifiable goals, {count} in total; adds/edits notify the planner and revive the task)", {
+              {t("({count} total)", {
                 count: goals.length,
               })}
             </span>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
+          {!task.paused && (
+            <p className="text-xs text-muted-foreground">{t("Adding or editing a goal requests a task resume.")}</p>
+          )}
           {/* Add form */}
           <div className="flex flex-wrap items-center gap-2">
             <Input
@@ -605,8 +699,14 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
               disabled={goalBusy}
             />
             <Button size="sm" variant="outline" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal()}>
-              <PlusIcon className="size-3.5" /> {t("Add")}
+              <PlusIcon className="size-3.5" /> {task.paused ? t("Add and resume") : t("Add")}
             </Button>
+            {task.paused && (
+              <Button size="sm" variant="ghost" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal(true)}>
+                {t("Add and stay paused")}
+              </Button>
+            )}
+            {goalNotice?.taskId === taskId && <span role="status" className="text-xs">{goalNotice.message}</span>}
             {goalErr && <span className="text-xs text-red-500">{goalErr}</span>}
           </div>
           {/* Goal list */}
@@ -643,9 +743,16 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
                       className="h-6 shrink-0 px-1.5"
                       disabled={goalBusy || !editText.trim()}
                       onClick={() => void saveEditGoal(g)}
+                      aria-label={task.paused ? t("Save and resume") : t("Save")}
                     >
                       <CheckIcon className="size-3.5 text-emerald-500" />
+                      {task.paused && t("Save and resume")}
                     </Button>
+                    {task.paused && (
+                      <Button size="sm" variant="ghost" disabled={goalBusy || !editText.trim()} onClick={() => void saveEditGoal(g, true)}>
+                        {t("Save and stay paused")}
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -670,6 +777,7 @@ export function OverviewTab({ taskId, task, onSelectTab }: {
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
                       disabled={goalBusy}
+                      aria-label={t("Edit goal")}
                       onClick={() => startEditGoal(g)}
                     >
                       <PencilIcon className="size-3.5" />

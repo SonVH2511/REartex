@@ -2,6 +2,8 @@ package db
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,79 @@ import (
 	"strings"
 	"time"
 )
+
+// Re-read the archived data before compaction. Row counts alone miss edits and
+// equal-sized replacements. The streamed history stays bounded to one row.
+func verifySnapshotReadyForCompaction(tx *sql.Tx, taskID, expID int64, snapshot *TaskArchiveSnapshot) error {
+	for _, table := range RequiredArchiveTablesForVersion(snapshot.FormatVersion) {
+		if _, ok := snapshot.Tables[table]; !ok {
+			return fmt.Errorf("%w: table %q missing from snapshot", ErrTaskArchiveIncompleteSnapshot, table)
+		}
+	}
+	for _, q := range archiveTableQueries(taskID, expID) {
+		want, ok := snapshot.Tables[q.name]
+		count, counted := snapshot.DataCounts[q.name]
+		if !ok || !counted {
+			return fmt.Errorf("%w: missing table or count for %s", ErrTaskArchiveIncompleteSnapshot, q.name)
+		}
+		if q.name == "llm_records" && snapshot.StreamedTables[q.name] != "" {
+			if len(snapshot.llmRecordsDigest) != sha256.Size || !bytes.Equal(want, []byte("[]")) {
+				return fmt.Errorf("%w: missing streamed history proof", ErrTaskArchiveIncompleteSnapshot)
+			}
+			h := sha256.New()
+			n, err := streamArchiveRows(tx, h, q.query, q.args...)
+			if err != nil {
+				return fmt.Errorf("verify %s: %w", q.name, err)
+			}
+			if n != count || !bytes.Equal(h.Sum(nil), snapshot.llmRecordsDigest) {
+				return fmt.Errorf("%w: %s", ErrTaskArchiveSnapshotDrifted, q.name)
+			}
+			continue
+		}
+		match, err := matchesArchiveRows(tx, q, want, count)
+		if err != nil {
+			return fmt.Errorf("verify %s: %w", q.name, err)
+		}
+		if !match {
+			return fmt.Errorf("%w: %s", ErrTaskArchiveSnapshotDrifted, q.name)
+		}
+	}
+	return nil
+}
+
+// Compare against encodeArchiveRows' compact array one row at a time instead
+// of allocating a second copy of potentially large tables.
+func matchesArchiveRows(tx *sql.Tx, q archiveTableQuery, want []byte, count int64) (bool, error) {
+	rows, err := tx.Query("SELECT row_to_json(row_data)::text FROM ("+q.query+") row_data", q.args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	if len(want) < 2 || want[0] != '[' {
+		return false, nil
+	}
+	want = want[1:]
+	var n int64
+	for rows.Next() {
+		var raw sql.RawBytes
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			if len(want) == 0 || want[0] != ',' {
+				return false, nil
+			}
+			want = want[1:]
+		}
+		var ok bool
+		want, ok = bytes.CutPrefix(want, raw)
+		if !ok {
+			return false, nil
+		}
+		n++
+	}
+	return n == count && len(want) == 1 && want[0] == ']', rows.Err()
+}
 
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
@@ -32,7 +107,9 @@ func (d *DB) CompleteTaskArchive(
 	if err != nil {
 		return err
 	}
-	tx, err := d.Begin()
+	// Use the same MVCC snapshot for validation and DELETE. An update to a
+	// row after the check must cause a serialization failure, not a lost edit.
+	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return err
 	}
@@ -60,8 +137,12 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// Prevent task/asset ownership from changing while exclusivity is rechecked.
+	// Prevent task/asset ownership from changing while exclusivity and A01/A02
+	// completeness guards are checked prior to any destructive DELETE.
 	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	if err := verifySnapshotReadyForCompaction(tx, taskID, expID, snapshot); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
@@ -82,6 +163,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if err := compactTaskArchiveV4Tables(tx, taskID, expID); err != nil {
 		return err
 	}
 	for _, statement := range []struct {
@@ -134,7 +218,11 @@ WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compre
 		string(countsRaw), string(statsRaw), snapshot.FormatVersion); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.inventoryChanged(taskID)
+	return nil
 }
 
 // RestoreTaskArchive restores PostgreSQL rows from a verified manifest. It is
@@ -275,6 +363,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err := restoreFindingTrafficTx(tx, snapshot); err != nil {
 		return nil, fmt.Errorf("restore finding traffic: %w", err)
 	}
+	v4Warnings, err := restoreTaskArchiveV4Tables(tx, taskID, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, v4Warnings...)
 	if streamedLLMRecords != "" {
 		count, err := insertArchiveJSONSequenceRows(tx, "llm_records", llmRecords)
 		if err != nil {
@@ -298,7 +391,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if _, err := tx.Exec(`UPDATE task_archives SET warnings=$2,phase='database_restored',progress=85,error='' WHERE id=$1`, archiveID, string(warningsRaw)); err != nil {
 		return nil, err
 	}
-	return warnings, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return warnings, err
+	}
+	d.inventoryChanged(0)
+	return warnings, nil
 }
 
 func restoreExplorationStub(tx *sql.Tx, raw json.RawMessage, expID int64) error {
@@ -324,6 +421,8 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  coverage_enabled=archived.coverage_enabled,pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
+ domain=COALESCE(NULLIF(archived.domain,''), current.domain),
+ re_profile=COALESCE(archived.re_profile, current.re_profile),
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
  created_at=archived.created_at,updated_at=archived.updated_at
 FROM json_populate_record(NULL::tasks,$2::json) archived

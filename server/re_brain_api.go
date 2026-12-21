@@ -154,18 +154,6 @@ func (s *Server) brainCreateIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "summary is required")
 		return
 	}
-	for _, pid := range req.ParentIDs {
-		n, err := t.Store.GetNode(pid)
-		if err != nil || n == nil {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("parent_id %d not found in this task", pid))
-			return
-		}
-		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
-			writeErr(w, http.StatusBadRequest, fmt.Sprintf("parent_id %d has kind %q; intents must anchor on fact/finding nodes", pid, n.Kind))
-			return
-		}
-	}
-
 	priority := req.Priority
 	if priority <= 0 {
 		priority = 5
@@ -196,17 +184,14 @@ func (s *Server) brainCreateIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := t.Store.AddIntent(payload, priority, req.AssetIDs, worker)
+	id, remind, err := t.Store.RecordIntent(payload, priority, req.AssetIDs, worker, req.ParentIDs)
+	if errors.Is(err, db.ErrIntentParent) {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if len(req.ParentIDs) > 0 {
-		for _, pid := range req.ParentIDs {
-			_ = t.Store.Link(pid, db.RelDerivedFrom, id)
-		}
-	} else if originID, oErr := t.Store.OriginFactID(); oErr == nil && originID > 0 {
-		_ = t.Store.Link(originID, db.RelDerivedFrom, id)
 	}
 
 	switch state {
@@ -236,11 +221,15 @@ func (s *Server) brainCreateIntent(w http.ResponseWriter, r *http.Request) {
 	})
 	s.syncExternalBrainTaskStatus(t, state)
 	node, _ := t.Store.GetNode(id)
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"id":          id,
 		"node":        node,
 		"activity_id": act.ID,
-	})
+	}
+	if remind {
+		resp["warning"] = "Intent created as an independent branch. For follow-ups, supply parent_ids with the fact or finding node IDs that prompted the question. Use [] for an independent branch."
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 // syncExternalBrainTaskStatus keeps tasks.status in sync when an external brain or

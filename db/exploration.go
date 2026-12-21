@@ -227,12 +227,23 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
-	raw, _ := json.Marshal(payload)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	id, err := s.insertNode(tx, kind, payload, priority, state, origin, anchors)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+func (s *ExplorationStore) insertNode(tx *sql.Tx, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, err
+	}
 	// Validate fact anchors before creating a node. Key-share locks retain the
 	// checked assets through commit, closing the check/insert deletion race.
 	if kind == KindFact && len(anchors) > 0 {
@@ -252,7 +263,7 @@ VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
 			return 0, err
 		}
 	}
-	return id, tx.Commit()
+	return id, nil
 }
 
 func checkFactAnchorAssets(tx *sql.Tx, ids []int64) error {
@@ -295,6 +306,66 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 		origin = "planner"
 	}
 	return s.AddNode("intent", payload, priority, "open", origin, anchors)
+}
+
+var ErrIntentParent = errors.New("expected a fact or finding node in this task")
+
+// RecordIntent commits an external intent and its graph edges together.
+// An explicit empty list denotes an independent branch. An omitted list has
+// the same layout, but warrants a reminder if evidence already exists.
+func (s *ExplorationStore) RecordIntent(payload map[string]any, priority int, anchors []int64, worker string, parents []int64) (id int64, remind bool, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	if len(parents) == 0 {
+		var root sql.NullInt64
+		err = tx.QueryRow(`
+SELECT (SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND state='origin' ORDER BY id LIMIT 1),
+       EXISTS (SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND
+               ((kind='fact' AND state<>'origin') OR kind='finding'))`, s.expID).Scan(&root, &remind)
+		if err != nil {
+			return 0, false, err
+		}
+		remind = remind && parents == nil
+		if root.Valid {
+			parents = []int64{root.Int64}
+		}
+	}
+	id, err = s.insertNode(tx, KindIntent, payload, priority, "open", worker, anchors)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(parents) > 0 {
+		// Read parents only from this exploration. ANY also folds duplicate IDs.
+		rows, err := tx.Query(`
+INSERT INTO exploration_edges (exploration_id,src_id,rel,dst_id)
+SELECT exploration_id,id,$3,$4 FROM exploration_nodes
+WHERE exploration_id=$1 AND id=ANY($2::bigint[]) AND kind IN ('fact','finding')
+RETURNING src_id`, s.expID, parents, RelDerivedFrom, id)
+		if err != nil {
+			return 0, false, err
+		}
+		defer rows.Close()
+		linked := make(map[int64]bool, len(parents))
+		for rows.Next() {
+			var parent int64
+			if err := rows.Scan(&parent); err != nil {
+				return 0, false, err
+			}
+			linked[parent] = true
+		}
+		if err := rows.Err(); err != nil {
+			return 0, false, err
+		}
+		for _, parent := range parents {
+			if !linked[parent] {
+				return 0, false, fmt.Errorf("parent_id %d: %w", parent, ErrIntentParent)
+			}
+		}
+	}
+	return id, remind, tx.Commit()
 }
 
 // AddGoal writes a goal node (state open).

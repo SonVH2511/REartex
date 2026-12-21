@@ -1617,38 +1617,9 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 						warnings = append(warnings, "IDA database was not saved; operations remain pending sync")
 					}
 					warnings = append(warnings, mutRes.Warnings...)
-					resByID := make(map[int64]int, len(mutRes.Results))
-					for idx, rItem := range mutRes.Results {
-						if rItem.ID != 0 {
-							resByID[rItem.ID] = idx
-						}
-					}
-					for idx := range persisted {
-						op := &persisted[idx]
-						rIdx := -1
-						if mapped, ok := resByID[op.ID]; ok {
-							rIdx = mapped
-						} else if idx < len(mutRes.Results) {
-							rIdx = idx
-						}
-						if rIdx < 0 {
-							warnings = append(warnings, fmt.Sprintf("%s@0x%x: missing IDA result", op.OpKind, op.VA))
-							continue
-						}
-						rItem := mutRes.Results[rIdx]
-						if mutRes.Saved && rItem.OK {
-							if err := t.reDB.MarkREIDBOpSynced(op.ID, true); err != nil {
-								warnings = append(warnings, fmt.Sprintf("%s@0x%x: mark synced failed: %v", op.OpKind, op.VA, err))
-							} else {
-								op.SyncedToIDB = true
-								syncedCount++
-							}
-						} else if rItem.Error != "" {
-							warnings = append(warnings, fmt.Sprintf("%s@0x%x: %s", rItem.OpKind, rItem.VA, rItem.Error))
-						} else if mutRes.Saved {
-							warnings = append(warnings, fmt.Sprintf("%s@0x%x: operation rejected by IDA", rItem.OpKind, rItem.VA))
-						}
-					}
+					var issues []string
+					syncedCount, issues = re.RecordIDBSync(persisted, mutRes.Results, mutRes.Saved, t.reDB.MarkREIDBOpSynced)
+					warnings = append(warnings, issues...)
 					upsertErrors := 0
 					if mutRes.Saved {
 						for _, sym := range mutRes.Symbols {
@@ -1660,7 +1631,7 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 							}
 						}
 					}
-					synced = mutRes.Saved && len(persisted) > 0 && syncedCount == len(persisted) && upsertErrors == 0
+					synced = len(issues) == 0 && re.IDBBatchSynced(mutRes.Saved, len(persisted), syncedCount, upsertErrors)
 				}
 			}
 			if !idbSaved {
@@ -1677,6 +1648,7 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 				"total_count":       len(persisted),
 				"synced_count":      syncedCount,
 				"synced_to_i64":     synced,
+				"synced_to_idb":     synced,
 				"refreshed_symbols": refreshedCount,
 				"warning":           strings.Join(warnings, "; "),
 				"warnings":          warnings,

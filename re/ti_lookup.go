@@ -21,6 +21,7 @@ import (
 // TILookupRequest configures a strictly read-only Threat Intelligence / Public Sandbox
 // indicator lookup. Raw samples are NEVER uploaded to external services.
 type TILookupRequest struct {
+	RequestID     string   `json:"request_id,omitempty"`
 	Indicator     string   `json:"indicator"`                // hash (SHA256/SHA1/MD5), IP, IP:port, domain, URL, or tag
 	IndicatorType string   `json:"indicator_type,omitempty"` // auto | sha256 | sha1 | md5 | ip | ip_port | domain | url | tag
 	Sources       []string `json:"sources,omitempty"`        // optional subset: internetdb, threatfox, malwarebazaar, urlhaus, otx, virustotal, triage
@@ -41,17 +42,38 @@ type TISourceResult struct {
 
 // TILookupResult aggregates read-only TI/sandbox corroboration across sources.
 type TILookupResult struct {
-	Indicator      string            `json:"indicator"`
-	IndicatorType  string            `json:"indicator_type"`
-	Defanged       string            `json:"defanged"`
-	QueriedAt      string            `json:"queried_at"`
-	PolicyNote     string            `json:"policy_note"`
-	Families       []string          `json:"families,omitempty"`
-	Tags           []string          `json:"tags,omitempty"`
-	RelatedHashes  []string          `json:"related_hashes,omitempty"`
-	Sources        []TISourceResult  `json:"sources"`
-	PivotURLs      map[string]string `json:"pivot_urls"`
-	AnyHit         bool              `json:"any_hit"`
+	ID            int64             `json:"id,omitempty"`
+	Persisted     bool              `json:"persisted"`
+	PersistError  string            `json:"persist_error,omitempty"`
+	Indicator     string            `json:"indicator"`
+	IndicatorType string            `json:"indicator_type"`
+	Defanged      string            `json:"defanged"`
+	QueriedAt     string            `json:"queried_at"`
+	PolicyNote    string            `json:"policy_note"`
+	Families      []string          `json:"families,omitempty"`
+	Tags          []string          `json:"tags,omitempty"`
+	RelatedHashes []string          `json:"related_hashes,omitempty"`
+	Sources       []TISourceResult  `json:"sources"`
+	PivotURLs     map[string]string `json:"pivot_urls"`
+	AnyHit        bool              `json:"any_hit"`
+}
+
+// TILookupRecord is the persisted task-scoped snapshot of a read-only TI/sandbox lookup.
+type TILookupRecord struct {
+	ID            int64             `json:"id"`
+	TaskID        int64             `json:"task_id"`
+	Indicator     string            `json:"indicator"`
+	IndicatorType string            `json:"indicator_type"`
+	Defanged      string            `json:"defanged"`
+	AnyHit        bool              `json:"any_hit"`
+	Families      []string          `json:"families,omitempty"`
+	Tags          []string          `json:"tags,omitempty"`
+	RelatedHashes []string          `json:"related_hashes,omitempty"`
+	Sources       []TISourceResult  `json:"sources"`
+	PivotURLs     map[string]string `json:"pivot_urls,omitempty"`
+	PolicyNote    string            `json:"policy_note,omitempty"`
+	QueriedAt     string            `json:"queried_at"`
+	CreatedAt     time.Time         `json:"created_at"`
 }
 
 var (
@@ -150,23 +172,37 @@ func firstEnv(keys ...string) string {
 	return ""
 }
 
-// LookupThreatIntel runs strictly read-only Threat Intel & Public Sandbox queries
-// against public APIs (zero file upload). Refused on CTF tasks or network_policy=offline.
-func LookupThreatIntel(ctx context.Context, req TILookupRequest) (*TILookupResult, error) {
+var lookupRequestID = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,96}$`)
+
+// Validate applies the same request and policy checks before returning a saved response.
+func (req TILookupRequest) Validate() error {
 	if strings.EqualFold(strings.TrimSpace(req.Objective), ObjectiveCTF) {
-		return nil, errors.New("re_ti_lookup is disabled for CTF objectives (objective=ctf) to keep challenge solving self-contained")
+		return errors.New("re_ti_lookup is disabled for CTF objectives (objective=ctf) to keep challenge solving self-contained")
 	}
 	if normalizeSolverNetworkPolicy(req.NetworkPolicy) != "restricted" {
-		return nil, errors.New("re_ti_lookup blocked under network_policy=offline; switch the task RE network_policy to 'restricted' to authorize read-only Threat Intel & public sandbox lookups")
+		return errors.New("re_ti_lookup blocked under network_policy=offline; switch the task RE network_policy to 'restricted' to authorize read-only Threat Intel & public sandbox lookups")
 	}
 	ind := strings.TrimSpace(req.Indicator)
 	if ind == "" {
-		return nil, errors.New("indicator is required")
+		return errors.New("indicator is required")
 	}
 	if len(ind) > 512 {
-		return nil, errors.New("indicator exceeds 512-char safety bound (never pass raw file payloads)")
+		return errors.New("indicator exceeds 512-char safety bound (never pass raw file payloads)")
 	}
 
+	if req.RequestID != "" && !lookupRequestID.MatchString(req.RequestID) {
+		return errors.New("invalid request_id")
+	}
+	return nil
+}
+
+// LookupThreatIntel runs strictly read-only Threat Intel & Public Sandbox queries
+// against public APIs (zero file upload). Refused on CTF tasks or network_policy=offline.
+func LookupThreatIntel(ctx context.Context, req TILookupRequest) (*TILookupResult, error) {
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	ind := strings.TrimSpace(req.Indicator)
 	kind, norm, host := ClassifyTIIndicator(ind, req.IndicatorType)
 	wanted := map[string]bool{}
 	if len(req.Sources) > 0 {
@@ -275,10 +311,10 @@ func buildTIPivotURLs(kind, norm, host string) map[string]string {
 	q := url.QueryEscape(norm)
 	hq := url.QueryEscape(host)
 	pivots := map[string]string{
-		"threatfox":    "https://threatfox.abuse.ch/browse.php?search=ioc%3A" + q,
-		"threat_zone":  "https://app.threat.zone/submissions?search=" + q,
-		"triage":       "https://tria.ge/s?q=" + q,
-		"virustotal":   "https://www.virustotal.com/gui/search/" + q,
+		"threatfox":     "https://threatfox.abuse.ch/browse.php?search=ioc%3A" + q,
+		"threat_zone":   "https://app.threat.zone/submissions?search=" + q,
+		"triage":        "https://tria.ge/s?q=" + q,
+		"virustotal":    "https://www.virustotal.com/gui/search/" + q,
 		"malwarebazaar": "https://bazaar.abuse.ch/browse.php?search=" + q,
 	}
 	if kind == "sha256" || kind == "sha1" || kind == "md5" {
@@ -582,9 +618,9 @@ func queryAlienVaultOTX(ctx context.Context, client *http.Client, kind, norm, ho
 		PulseInfo struct {
 			Count  int `json:"count"`
 			Pulses []struct {
-				Name             string   `json:"name"`
-				Tags             []string `json:"tags"`
-				MalwareFamilies  []any    `json:"malware_families"`
+				Name            string   `json:"name"`
+				Tags            []string `json:"tags"`
+				MalwareFamilies []any    `json:"malware_families"`
 			} `json:"pulses"`
 		} `json:"pulse_info"`
 		ASN     string `json:"asn"`

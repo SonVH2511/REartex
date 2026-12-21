@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,6 +49,7 @@ func (s *Server) reUpsertIntelSource(w http.ResponseWriter, r *http.Request) {
 		Title          string `json:"title"`
 		Publisher      string `json:"publisher"`
 		URL            string `json:"url"`
+		SourceType     string `json:"source_type"`
 		PublishedAt    string `json:"published_at"`
 		UpdatedAtSrc   string `json:"updated_at_src"`
 		AccessedAt     string `json:"accessed_at"`
@@ -67,6 +69,7 @@ func (s *Server) reUpsertIntelSource(w http.ResponseWriter, r *http.Request) {
 		Title:          req.Title,
 		Publisher:      req.Publisher,
 		URL:            req.URL,
+		SourceType:     req.SourceType,
 		PublishedAt:    req.PublishedAt,
 		UpdatedAtSrc:   req.UpdatedAtSrc,
 		AccessedAt:     req.AccessedAt,
@@ -101,11 +104,40 @@ func (s *Server) reDeleteIntelSource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid source id")
 		return
 	}
-	if err := pg.DeleteREIntelSource(taskID, sid); err != nil {
+	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+	refs, err := pg.DeleteREIntelSourceChecked(taskID, sid, force)
+	if errors.Is(err, db.ErrIntelSourceInUse) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":                 fmt.Sprintf("source src:%d is referenced by %d claim(s); unlink claims first or pass ?force=1 to delete anyway", sid, len(refs)),
+			"code":                  "intel_source_in_use",
+			"source_id":             sid,
+			"referencing_claim_ids": refs,
+		})
+		return
+	}
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) reGetIntelSummary(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, _, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	summary, err := pg.GetREIntelSummary(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 func (s *Server) reListIntelClaims(w http.ResponseWriter, r *http.Request) {
@@ -132,23 +164,14 @@ func (s *Server) reListIntelClaims(w http.ResponseWriter, r *http.Request) {
 	for _, src := range sources {
 		srcMap[src.ID] = src
 	}
-	type claimWithMetrics struct {
-		re.IntelClaim
-		IndependentObservationCount int      `json:"independent_observation_count"`
-		UnresolvedSupportingLinks   int      `json:"unresolved_supporting_links,omitempty"`
-		ProvenanceLimits            []string `json:"provenance_limits,omitempty"`
+	for i := range claims {
+		prov := re.AnalyzeSupportingObservations(claims[i], srcMap)
+		cnt := prov.IndependentCount
+		claims[i].IndependentObservationCount = &cnt
+		claims[i].UnresolvedSupportingLinks = prov.UnresolvedSupportingLinks
+		claims[i].ProvenanceLimits = prov.ProvenanceLimits
 	}
-	enriched := make([]claimWithMetrics, 0, len(claims))
-	for _, cl := range claims {
-		prov := re.AnalyzeSupportingObservations(cl, srcMap)
-		enriched = append(enriched, claimWithMetrics{
-			IntelClaim:                  cl,
-			IndependentObservationCount: prov.IndependentCount,
-			UnresolvedSupportingLinks:   prov.UnresolvedSupportingLinks,
-			ProvenanceLimits:            prov.ProvenanceLimits,
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"claims": enriched})
+	writeJSON(w, http.StatusOK, map[string]any{"claims": claims})
 }
 
 func (s *Server) reUpsertIntelClaim(w http.ResponseWriter, r *http.Request) {
@@ -225,6 +248,46 @@ func (s *Server) reDeleteIntelClaim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.DeleteREIntelClaim(taskID, cid); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) reListTILookups(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, _, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	lookups, err := pg.ListRETILookups(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ti_lookups": lookups})
+}
+
+func (s *Server) reDeleteTILookup(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, _, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	lid, err := strconv.ParseInt(r.PathValue("lid"), 10, 64)
+	if err != nil || lid <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid lookup id")
+		return
+	}
+	if err := pg.DeleteRETILookup(taskID, lid); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}

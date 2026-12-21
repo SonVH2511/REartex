@@ -3,6 +3,7 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { clearTaskReads, taskRead, taskWritten } from "./task-reads";
 import { t } from "@/i18n";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
@@ -68,9 +69,14 @@ import type {
   REFlowGraph,
   REFlowTopologyDiagnostics,
   REIOC,
+  REIntelClaim,
+  REIntelEvidenceLink,
+  REIntelSource,
+  REIntelSummary,
   REMalwareDossier,
   REPoCMedia,
   REReportFlowRecord,
+  RETILookupRecord,
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
@@ -122,6 +128,7 @@ import type {
   TaskConstraint,
   TaskDomain,
   TaskGoal,
+  GoalWriteResult,
   TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
@@ -180,7 +187,8 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
+    if (typeof window !== "undefined" && token === getToken()) {
+      clearTaskReads();
       localStorage.removeItem("artex_token");
       document.cookie = "artex_token=; path=/; max-age=0";
       window.location.href = "/login";
@@ -206,6 +214,9 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
     throw new ApiError(message, r.status, payload);
+  }
+  if (init?.method && init.method !== "GET" && init.method !== "HEAD" && token === getToken()) {
+    taskWritten(path, init.body);
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -266,7 +277,7 @@ export function sseUrl(path: string): string {
   return token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`;
 }
 
-const get = <T>(p: string) => http<T>(p);
+const get = <T>(p: string, isCurrent?: () => boolean) => taskRead(p, getToken, () => http<T>(p), isCurrent);
 const post = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
 const put = <T>(p: string, body?: unknown) =>
@@ -490,12 +501,10 @@ export const api = {
   // All goals of this task (text/vulnclass/state).
   taskGoals: (id: string) =>
     get<{ goals: TaskGoal[] | null }>(`/tasks/${id}/goals`).then((response) => ({ goals: arr(response.goals) })),
-  // Manually add a goal: write it into the graph, notify the planner, revive the task.
-  addGoal: (id: string, text: string, vulnclass?: string) =>
-    post<TaskGoal>(`/tasks/${id}/goals`, { text, vulnclass: vulnclass ?? "" }),
-  // Manually edit goal text (and vulnclass): notify the planner it changed "from old to new", revive the task.
-  updateGoal: (id: string, goalId: string, text: string, vulnclass?: string) =>
-    patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "" }),
+  addGoal: (id: string, text: string, vulnclass?: string, keepPaused = false) =>
+    post<GoalWriteResult>(`/tasks/${id}/goals`, { text, vulnclass: vulnclass ?? "", keep_paused: keepPaused }),
+  updateGoal: (id: string, goalId: string, text: string, vulnclass?: string, keepPaused = false) =>
+    patch<GoalWriteResult>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "", keep_paused: keepPaused }),
   // Manually delete a goal (hard delete): notify the planner; deleting does not revive the task.
   deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${id}/goals/${goalId}`),
 
@@ -999,7 +1008,8 @@ export const api = {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     });
     if (r.status === 401) {
-      if (typeof window !== "undefined") {
+      if (typeof window !== "undefined" && token === getToken()) {
+        clearTaskReads();
         localStorage.removeItem("artex_token");
         document.cookie = "artex_token=; path=/; max-age=0";
         window.location.href = "/login";
@@ -1590,18 +1600,19 @@ export const api = {
       }
       throw new ApiError(msg, r.status);
     }
+    if (opts?.taskId && token === getToken()) taskWritten(`/tasks/${encodeURIComponent(opts.taskId)}/re/artifacts`);
     return (await r.json()) as REArtifact;
   },
   reTaskArtifacts: (taskId: string) =>
     get<{ artifacts: REArtifact[] }>(`/tasks/${encodeURIComponent(taskId)}/re/artifacts`).then((r) => arr(r.artifacts)),
   reTopologyStats: (taskId: string) =>
     get<Pick<REBinaryTopology, "stats">>(`/tasks/${encodeURIComponent(taskId)}/re/topology?view=stats`),
-  reTaskTopology: (taskId: string, params?: { artifactId?: number; focusVa?: string }) => {
+  reTaskTopology: (taskId: string, params?: { artifactId?: number; focusVa?: string }, isCurrent?: () => boolean) => {
     const qs = new URLSearchParams();
     if (params?.artifactId) qs.set("artifact_id", String(params.artifactId));
     if (params?.focusVa?.trim()) qs.set("focus_va", params.focusVa.trim());
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return get<REBinaryTopology>(`/tasks/${encodeURIComponent(taskId)}/re/topology${suffix}`).then((r) => ({
+    return get<REBinaryTopology>(`/tasks/${encodeURIComponent(taskId)}/re/topology${suffix}`, isCurrent).then((r) => ({
       ...r,
       nodes: arr(r.nodes),
       edges: arr(r.edges),
@@ -1783,6 +1794,9 @@ export const api = {
     get<REMalwareDossier>(`/tasks/${encodeURIComponent(taskId)}/re/dossier`).then((d) => ({
       iocs: arr(d.iocs),
       c2_commands: arr(d.c2_commands),
+      sources: arr(d.sources),
+      claims: arr(d.claims),
+      ti_lookups: arr(d.ti_lookups),
       flow_graph: d.flow_graph ?? null,
       report_flow: d.report_flow ?? null,
       pocs: arr(d.pocs),
@@ -1790,6 +1804,73 @@ export const api = {
       source_status: d.source_status ?? null,
       review_notice: d.review_notice ?? null,
     })),
+  reGetIntelSummary: (taskId: string) =>
+    get<REIntelSummary>(`/tasks/${encodeURIComponent(taskId)}/re/intel/summary`),
+  reListIntelSources: (taskId: string) =>
+    get<{ sources: REIntelSource[] }>(`/tasks/${encodeURIComponent(taskId)}/re/sources`).then((r) => arr(r.sources)),
+  reUpsertIntelSource: (
+    taskId: string,
+    body: {
+      id?: number;
+      title: string;
+      publisher: string;
+      url?: string;
+      source_type?: string;
+      published_at?: string;
+      updated_at_src?: string;
+      accessed_at?: string;
+      origin_type?: string;
+      cited_source_id?: number | null;
+      cited_source_ref?: string;
+      access_status?: string;
+      scope_note?: string;
+    },
+  ) => post<{ source: REIntelSource; evidence_ref: string }>(`/tasks/${encodeURIComponent(taskId)}/re/sources`, body),
+  reDeleteIntelSource: (taskId: string, sourceId: number, opts?: { force?: boolean }) =>
+    del<{ ok: boolean }>(
+      `/tasks/${encodeURIComponent(taskId)}/re/sources/${sourceId}${opts?.force ? "?force=1" : ""}`,
+    ),
+  reListIntelClaims: (taskId: string) =>
+    get<{ claims: REIntelClaim[] }>(`/tasks/${encodeURIComponent(taskId)}/re/claims`).then((r) => arr(r.claims)),
+  reUpsertIntelClaim: (
+    taskId: string,
+    body: {
+      id?: number;
+      statement: string;
+      subject: string;
+      timeframe?: string;
+      scope: string;
+      confidence?: string;
+      rationale?: string;
+      revision_trigger?: string;
+      category?: string;
+      evidence_links: REIntelEvidenceLink[];
+    },
+  ) =>
+    post<{
+      claim: REIntelClaim;
+      evidence_ref: string;
+      independent_observation_count: number;
+      unresolved_supporting_links?: number;
+      provenance_limits?: string[];
+    }>(`/tasks/${encodeURIComponent(taskId)}/re/claims`, body),
+  reDeleteIntelClaim: (taskId: string, claimId: number) =>
+    del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/claims/${claimId}`),
+  reListTILookups: (taskId: string) =>
+    get<{ ti_lookups: RETILookupRecord[] }>(`/tasks/${encodeURIComponent(taskId)}/re/ti-lookups`).then((r) =>
+      arr(r.ti_lookups),
+    ),
+  reRunTILookup: (
+    taskId: string,
+    body: {
+      request_id?: string;
+      indicator: string;
+      indicator_type?: string;
+      sources?: string[];
+    },
+  ) => post<RETILookupRecord>(`/tasks/${encodeURIComponent(taskId)}/re/ti-lookup`, body),
+  reDeleteTILookup: (taskId: string, lookupId: number) =>
+    del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/ti-lookups/${lookupId}`),
   reUpsertIOC: (
     taskId: string,
     body: {
@@ -1836,13 +1917,15 @@ export const api = {
   ) => post<REC2Command>(`/tasks/${encodeURIComponent(taskId)}/re/c2-commands`, body),
   reDeleteC2Command: (taskId: string, cmdId: number) =>
     del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/c2-commands/${cmdId}`),
-  reCoverageHandoff: (taskId: string) =>
+  reCoverageHandoff: (taskId: string, isCurrent?: () => boolean) =>
     get<import("./re-coverage").CoverageHandoff>(
       `/tasks/${encodeURIComponent(taskId)}/brain/handoff?view=coverage&goals_limit=1000&intents_limit=1000&facts_limit=1000`,
+      isCurrent,
     ),
-  reGetFlowGraph: (taskId: string, includeSvg = true) =>
+  reGetFlowGraph: (taskId: string, includeSvg = true, isCurrent?: () => boolean) =>
     get<{ flow_graph: REFlowGraph | null; svg: string; provenance?: import("./types").REFlowProvenanceSummary }>(
       `/tasks/${encodeURIComponent(taskId)}/re/flow${includeSvg ? "" : "?include_svg=0"}`,
+      isCurrent,
     ),
   reSaveFlowGraph: (taskId: string, fg: REFlowGraph, opts?: { strict?: boolean }) =>
     put<{
@@ -1953,6 +2036,7 @@ export const api = {
       const txt = await res.text().catch(() => res.statusText);
       throw new Error(txt || `PoC upload failed (${res.status})`);
     }
+    if (token === getToken()) taskWritten(`/tasks/${encodeURIComponent(taskId)}/re/pocs`);
     return (await res.json()) as REPoCMedia;
   },
   reCapturePoC: (
@@ -1995,12 +2079,13 @@ export const api = {
       image_base64: string;
     },
   ) => post<REPoCMedia>(`/tasks/${encodeURIComponent(taskId)}/re/pocs`, body),
-  reSetPoCApproval: (taskId: string, pocId: number, clientApproved: boolean) =>
+  reSetPoCApproval: (taskId: string, pocId: number, clientApproved: boolean, imageVersion = "") =>
     patch<REPoCMedia>(`/tasks/${encodeURIComponent(taskId)}/re/pocs/${pocId}`, {
       client_approved: clientApproved,
+      expected_image_version: imageVersion,
     }),
-  reDeletePoC: (taskId: string, pocId: number) =>
-    del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/pocs/${pocId}`),
+  reDeletePoC: (taskId: string, pocId: number, imageVersion = "") =>
+    del<{ ok: boolean }>(`/tasks/${encodeURIComponent(taskId)}/re/pocs/${pocId}?version=${encodeURIComponent(imageVersion)}`),
   reGetClientReport: (taskId: string) =>
     get<{ client_report: REClientReport | null }>(`/tasks/${encodeURIComponent(taskId)}/re/client-report`).then(
       (r) => r.client_report ?? null,
@@ -2056,6 +2141,7 @@ export const api = {
     })),
   desktopExitImpact: () =>
     get<{
+      task_metrics_available?: boolean;
       running_tasks: number;
       running_solver_jobs: number;
       active_chat_runs: number;

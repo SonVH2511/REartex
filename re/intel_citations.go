@@ -22,6 +22,7 @@ type IntelSource struct {
 	Title          string    `json:"title"`
 	Publisher      string    `json:"publisher"`
 	URL            string    `json:"url,omitempty"`
+	SourceType     string    `json:"source_type,omitempty"` // vendor_blog | advisory | sandbox | social_post | dataset | news | report | other
 	PublishedAt    string    `json:"published_at,omitempty"`
 	UpdatedAtSrc   string    `json:"updated_at_src,omitempty"`
 	AccessedAt     string    `json:"accessed_at,omitempty"`
@@ -72,10 +73,13 @@ type IntelClaim struct {
 	Confidence      string              `json:"confidence"` // high | moderate | low | insufficient
 	Rationale       string              `json:"rationale"`
 	RevisionTrigger string              `json:"revision_trigger,omitempty"`
-	Category        string              `json:"category"` // sample_direct | external_context | synthesis
-	EvidenceLinks   []IntelEvidenceLink `json:"evidence_links"`
-	CreatedAt       time.Time           `json:"created_at"`
-	UpdatedAt       time.Time           `json:"updated_at"`
+	Category                    string              `json:"category"` // sample_direct | external_context | synthesis
+	EvidenceLinks               []IntelEvidenceLink `json:"evidence_links"`
+	IndependentObservationCount *int                `json:"independent_observation_count,omitempty"`
+	UnresolvedSupportingLinks   int                 `json:"unresolved_supporting_links,omitempty"`
+	ProvenanceLimits            []string            `json:"provenance_limits,omitempty"`
+	CreatedAt                   time.Time           `json:"created_at"`
+	UpdatedAt                   time.Time           `json:"updated_at"`
 }
 
 // CitationMapEntry maps one human-readable footnote number ([1], [2], ...) back
@@ -210,11 +214,141 @@ func NormalizeIntelClaimCategory(raw string) string {
 	}
 }
 
+// NormalizeIntelSourceType normalizes an explicit external-source category.
+// Returns "" when raw is empty so callers can fall back to InferIntelSourceType.
+func NormalizeIntelSourceType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "vendor_blog", "blog", "research_blog", "research":
+		return "vendor_blog"
+	case "advisory", "cve", "cert", "bulletin", "press_release":
+		return "advisory"
+	case "sandbox", "ti_lookup", "malware_repo", "virustotal", "vt", "sample_repo":
+		return "sandbox"
+	case "social_post", "social", "tweet", "thread", "telegram", "forum":
+		return "social_post"
+	case "dataset", "feed", "kev", "ioc_list", "github", "repo":
+		return "dataset"
+	case "news", "media", "article", "press":
+		return "news"
+	case "report", "whitepaper", "pdf", "paper":
+		return "report"
+	case "other":
+		return "other"
+	default:
+		return "other"
+	}
+}
+
+// InferIntelSourceType derives a best-effort category from URL, publisher, and title
+// for legacy or uncategorized IntelSource rows.
+func InferIntelSourceType(rawURL, publisher, title string) string {
+	uLow := strings.ToLower(strings.TrimSpace(rawURL))
+	host := ""
+	path := ""
+	if uLow != "" {
+		if parsed, err := url.Parse(uLow); err == nil {
+			host = strings.ToLower(parsed.Hostname())
+			path = strings.ToLower(parsed.Path)
+		}
+	}
+	pubLow := strings.ToLower(strings.TrimSpace(publisher))
+	titleLow := strings.ToLower(strings.TrimSpace(title))
+
+	sandboxHosts := []string{
+		"virustotal.com", "bazaar.abuse.ch", "threatfox.abuse.ch", "urlhaus.abuse.ch",
+		"tria.ge", "any.run", "hybrid-analysis.com", "joesandbox.com", "otx.alienvault.com",
+		"threat.zone", "koodous.com", "shodan.io", "censys.io", "intezer.com", "unpac.me",
+		"malshare.com", "malwarebazaar", "sandbox",
+	}
+	for _, h := range sandboxHosts {
+		if strings.Contains(host, h) || strings.Contains(pubLow, h) {
+			return "sandbox"
+		}
+	}
+
+	socialHosts := []string{
+		"x.com", "twitter.com", "t.me", "telegram.", "mastodon.", "infosec.exchange",
+		"bsky.app", "reddit.com", "linkedin.com", "facebook.com",
+	}
+	for _, h := range socialHosts {
+		if host == h || strings.HasSuffix(host, "."+h) || strings.Contains(host, h) {
+			return "social_post"
+		}
+	}
+
+	if strings.Contains(host, "raw.githubusercontent.com") ||
+		strings.Contains(host, "github.com") ||
+		strings.Contains(host, "ipdeny.com") ||
+		strings.Contains(path, "kev") ||
+		strings.HasSuffix(path, ".json") ||
+		strings.HasSuffix(path, ".csv") ||
+		strings.Contains(titleLow, "kev") ||
+		strings.Contains(titleLow, "dataset") {
+		return "dataset"
+	}
+
+	if strings.Contains(host, "msrc.microsoft.com") ||
+		strings.Contains(host, "cisa.gov") ||
+		strings.Contains(host, "nvd.nist.gov") ||
+		strings.Contains(host, "cve.org") ||
+		strings.Contains(host, "cert.") ||
+		strings.Contains(path, "/advisories") ||
+		strings.Contains(path, "/advisory") ||
+		strings.Contains(path, "/update-guide/vulnerability") ||
+		strings.Contains(path, "/press-centrum") ||
+		strings.Contains(path, "/press-release") ||
+		strings.Contains(titleLow, "advisory") ||
+		strings.Contains(titleLow, "update guide") {
+		return "advisory"
+	}
+
+	newsHosts := []string{
+		"securityaffairs.com", "bleepingcomputer.com", "thehackernews.com",
+		"therecord.media", "darkreading.com", "krebsonsecurity.com", "nhandan.vn",
+		"reuters.com", "wired.com", "arstechnica.com", "cybernews.com", "infosecurity-magazine.com",
+	}
+	for _, h := range newsHosts {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return "news"
+		}
+	}
+
+	if strings.HasSuffix(path, ".pdf") || strings.Contains(titleLow, "whitepaper") {
+		return "report"
+	}
+
+	if strings.Contains(path, "/blog") ||
+		strings.Contains(path, "/research") ||
+		strings.Contains(path, "/posts/") ||
+		strings.Contains(path, "/vulntracking") ||
+		strings.HasPrefix(host, "unit42.") ||
+		strings.HasPrefix(host, "blog.") ||
+		strings.HasPrefix(host, "labs.") ||
+		strings.Contains(host, "eset.com") ||
+		strings.Contains(host, "microsoft.com") ||
+		strings.Contains(host, "crowdsec.net") ||
+		strings.Contains(host, "acronis.com") ||
+		strings.Contains(host, "darktrace.com") ||
+		strings.Contains(host, "huntress.com") ||
+		strings.Contains(host, "securelist.com") ||
+		strings.Contains(host, "welivesecurity.com") ||
+		strings.Contains(host, "sentinelone.com") ||
+		strings.Contains(host, "crowdstrike.com") ||
+		strings.Contains(host, "talosintelligence.com") {
+		return "vendor_blog"
+	}
+
+	return "other"
+}
+
 // ValidateAndNormalizeIntelSource validates and normalizes an IntelSource before persistence.
 func ValidateAndNormalizeIntelSource(src IntelSource) (IntelSource, error) {
 	src.Title = strings.TrimSpace(src.Title)
 	src.Publisher = strings.TrimSpace(src.Publisher)
 	src.URL = strings.TrimSpace(src.URL)
+	src.SourceType = NormalizeIntelSourceType(src.SourceType)
 	src.PublishedAt = strings.TrimSpace(src.PublishedAt)
 	src.UpdatedAtSrc = strings.TrimSpace(src.UpdatedAtSrc)
 	src.AccessedAt = strings.TrimSpace(src.AccessedAt)
@@ -232,6 +366,9 @@ func ValidateAndNormalizeIntelSource(src IntelSource) (IntelSource, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
 			return src, fmt.Errorf("intel source url must be a valid http(s) URL: %q", src.URL)
 		}
+	}
+	if src.SourceType == "" {
+		src.SourceType = InferIntelSourceType(src.URL, src.Publisher, src.Title)
 	}
 	src.OriginType = NormalizeIntelOriginType(src.OriginType)
 	src.AccessStatus = NormalizeIntelAccessStatus(src.AccessStatus)
@@ -365,6 +502,16 @@ func AnalyzeSupportingObservations(claim IntelClaim, sourcesByID map[int64]Intel
 		}
 
 		srcID := *lk.SourceID
+		// When the task's source inventory is supplied (even empty), a link whose carrier
+		// source_id was deleted/missing has broken passage traceability — regardless of
+		// whether it was original_observation or cited_secondary with a fallback origin ref.
+		if sourcesByID != nil {
+			if _, exists := sourcesByID[srcID]; !exists {
+				out.UnresolvedSupportingLinks++
+				addLimit(fmt.Sprintf("src:%d (%s): referenced source no longer exists in task", srcID, lk.Locator))
+				continue
+			}
+		}
 		switch origKind {
 		case "unknown":
 			out.UnresolvedSupportingLinks++

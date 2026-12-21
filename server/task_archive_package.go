@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
 )
@@ -117,34 +116,13 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 		return nil, err
 	}
 	stage.journal = archiveStageJournal{ArchiveID: archiveID, TaskID: taskID}
-	targets := []archiveFileMove{}
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
-	if _, err := os.Lstat(taskDir); err == nil {
-		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
-	} else if !os.IsNotExist(err) {
+	resources, err := enumerateTaskDiskResources(dataDir, taskID, explorationID)
+	if err != nil {
 		return nil, err
 	}
-	// The command-output spills of the task are packed and deleted with it.
-	spillDir := agent.TaskSpillDir(dataDir, taskID)
-	if _, err := os.Lstat(spillDir); err == nil {
-		targets = append(targets, archiveFileMove{Source: spillDir, Relative: filepath.Join("files", "spill", "tasks", taskID)})
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	transcriptDir := filepath.Join(dataDir, "transcripts")
-	entries, err := os.ReadDir(transcriptDir)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	prefix := fmt.Sprintf("exp%d-", explorationID)
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) || (!entry.IsDir() && !strings.HasSuffix(name, ".jsonl")) {
-			continue
-		}
-		targets = append(targets, archiveFileMove{
-			Source: filepath.Join(transcriptDir, name), Relative: filepath.Join("files", "transcripts", name),
-		})
+	targets := make([]archiveFileMove, 0, len(resources))
+	for _, res := range resources {
+		targets = append(targets, archiveFileMove{Source: res.Source, Relative: res.ArchiveRel})
 	}
 	// Persist the complete plan before the first rename. Recovery can therefore
 	// roll back any prefix of the moves after an abrupt process termination.
@@ -249,34 +227,20 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	if err != nil || numericTaskID <= 0 {
 		return nil, fmt.Errorf("invalid restore task id %q", taskID)
 	}
-	sources := []restoredArchivePath{}
-	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)
-	taskDir := filepath.Join(dataDir, "tasks", taskID)
-	hasWorkspace := false
-	if _, err := os.Lstat(workspace); err == nil {
-		sources = append(sources, restoredArchivePath{Source: workspace, Destination: taskDir})
-		hasWorkspace = true
-	} else if !os.IsNotExist(err) {
+	resources, err := taskResourcesAt(dataDir, taskID, 0, extractedDir)
+	if err != nil {
 		return nil, err
 	}
-	spill := filepath.Join(extractedDir, "files", "spill", "tasks", taskID)
-	spillDir := agent.TaskSpillDir(dataDir, taskID)
-	hasSpill := false
-	if _, err := os.Lstat(spill); err == nil {
-		sources = append(sources, restoredArchivePath{Source: spill, Destination: spillDir})
-		hasSpill = true
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	transcripts := filepath.Join(extractedDir, "files", "transcripts")
-	entries, err := os.ReadDir(transcripts)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	for _, entry := range entries {
-		sources = append(sources, restoredArchivePath{
-			Source: filepath.Join(transcripts, entry.Name()), Destination: filepath.Join(dataDir, "transcripts", entry.Name()),
-		})
+	sources := make([]restoredArchivePath, 0, len(resources))
+	var taskDir, spillDir string
+	for _, res := range resources {
+		sources = append(sources, restoredArchivePath{Source: filepath.Join(extractedDir, res.ArchiveRel), Destination: res.Source})
+		switch res.Kind {
+		case "workspace":
+			taskDir = res.Source
+		case "spill":
+			spillDir = res.Source
+		}
 	}
 	for _, move := range sources {
 		if _, err := os.Lstat(move.Destination); err == nil {
@@ -300,13 +264,13 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 			return nil, err
 		}
 	}
-	if hasWorkspace {
+	if taskDir != "" {
 		if err := shareRestoredTaskDir(priv, taskDir); err != nil {
 			_ = stage.rollback()
 			return nil, fmt.Errorf("restore the run directory ownership of %s: %w", taskDir, err)
 		}
 	}
-	if hasSpill {
+	if spillDir != "" {
 		if err := shareRestoredSpillDir(priv, spillDir); err != nil {
 			_ = stage.rollback()
 			return nil, fmt.Errorf("restore the spill directory ownership of %s: %w", spillDir, err)

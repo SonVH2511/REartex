@@ -50,6 +50,7 @@ var BuildVersion = "dev"
 // frontend.
 type Server struct {
 	topologyStats topologyStatsCache
+	symbolNames   symbolNameCache
 	toolIcons     toolIconCache
 	inventory     softwareInventoryStore
 
