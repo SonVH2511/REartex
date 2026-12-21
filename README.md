@@ -1,25 +1,22 @@
 <div align="center">
 
-<img src="web/public/logo.png" width="84" alt="REartex logo" />
+<img src="web/public/logo-mark.svg" width="124" alt="REartex logo" />
 
 # REartex
 
-**A self-hosted workspace for reverse engineering, malware analysis and threat intelligence.**
+**A self-hosted workspace for reverse engineering, malware analysis, and threat intelligence.**<br>
+Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core into a dedicated platform uniting binary analysis, public threat intelligence, and client-ready reporting for analysts and AI agents.
+
+**[How I built REartex ↗](https://sonvh2511.github.io/post/?slug=blog4)** (Vietnamese)
 
 [![License](https://img.shields.io/badge/license-AGPL--3.0-6b34db)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26.11-00ADD8)](go.mod)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)](docker-compose.yml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-218759)](cmd/reartex-mcp/)
 
-[Quick start](#quick-start) · [Malware & TI](#malware-analysis-and-threat-intelligence) · [Workspace tour](#screenshots) · [Windows desktop](#windows-desktop) · [Latest release](#latest-release)
+[Quick start](#quick-start) · [Showcase](#showcase-tasks) · [Screenshots](#screenshots) · [Installation](#installation) · [Latest release](#latest-release)
 
 </div>
-
-Trace a finding back to a function, compare it with public research and turn the evidence into a report. REartex keeps the binary, sources and analysis together so another analyst or AI agent can pick up the investigation.
-
-[![Client Report in split view with Markdown on the left and a preview of the findings and evidence table on the right](docs/images/reartex/report.png)](docs/images/reartex/report.png)
-
-*Client Report in split view. In this fictional case, the file contains a hostname. Whether the program contacted it remains an open question.*
 
 ## Features
 
@@ -103,6 +100,8 @@ Through the [MCP bridge](#external-agents), an agent can also prepare excerpts w
 ### Client Report
 
 Start with your own Markdown or preview **Draft from Dossier** in English or Vietnamese. The generated draft leaves out unverified indicators and unapproved figures. In **Split** view, check the text and the rendered report side by side.
+
+[![Client Report with the Markdown editor and a live preview of a fictional case](docs/images/reartex/report.png)](docs/images/reartex/report.png)
 
 Export a **Word document (.docx)** for editing or a **ZIP** with Markdown and its images. If an approved image or diagram changes, REartex asks for another review before final export. The export API also supports an audit copy with a citation table linking the text to the underlying records.
 
@@ -403,7 +402,6 @@ The export lands in `web/out/`. The running embedded UI changes after the backen
 
 ## Project references
 
-- [How I built REartex](https://sonvh2511.github.io/post/?slug=blog4) (in Vietnamese)
 - [Threat intelligence](skills/threat-intelligence/SKILL.md), [malware reports](skills/malware-report/SKILL.md) and [report diagrams](skills/malware-report-flow/SKILL.md)
 - [Analysis methodology](skills/re-methodology/SKILL.md) and [platform and runtime notes](skills/re-platforms-and-runtimes/SKILL.md)
 - [RE API guide](skills/re-artex-api/SKILL.md) and [MCP tool definitions](cmd/reartex-mcp/tools.go)
