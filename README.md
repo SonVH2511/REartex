@@ -47,11 +47,14 @@ The [showcase collection](examples/showcase/) includes 13 reverse engineering ch
 
 ## Latest Release
 
-**v1.5.0** · 21 December 2026
+**v1.5.0** · 21 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.5.0)
 
-- Added **Intel & Sources** under **Report** to track external publications, passage-linked analytical claims with independent observation counts, persisted TI lookup history, and lightweight Overview summaries.
-- Hardened task data lifecycle and write safety: Archive v4 preserves finding artifact bindings, retest history, RE task tables, and per-task disk files; PoC images are versioned on disk (`pocs/.versions`) and require re-approval when bytes change; report saves and ZIP/DOCX exports enforce unified version and asset checks across UI, API, and agents.
-- Improved **Exploration Graph** with transactional intent-to-evidence linking, follow-up guidance, automatic folding of three or more leaf facts per intent, reset layout, and minimap toggle, alongside coalesced task reads and revision-scoped cache invalidation.
+- **Intel & Sources workspace (`Report → Intel & Sources`)**: Track external publications by source type, link analytical claims to specific passages with deduplicated independent observation counts, and save read-only TI/sandbox lookup history with idempotent retries, conservative `+src` drafting, and transactional delete protection.
+- **Archive v4 & complete task lifecycle**: Archive, Restore, and Delete now share one ownership catalog covering finding artifact bindings, retest history, all 13 RE task tables, and per-task disk regions (PoCs, solver checkpoints, task-isolated `.i64` overlays) with per-file SHA-256 verification and pre-compaction checks.
+- **Versioned PoC media**: Captured and replaced PoC figures are stored as immutable SHA-256-verified revisions under `pocs/.versions/` before switching database pointers, preserving Markdown paths while requiring re-approval whenever image bytes change.
+- **Unified Client Report save & export checks**: UI saves, draft generation, and agent writes share one locked version/asset check (`expected_bundle_hash`), and ZIP/DOCX exports stage one verified asset snapshot.
+- **Honest status & safer task controls**: Strict ID-matched IDB batch sync (no positional guessing), separate **Save and stay paused** vs **Save and resume** Goal actions, and Desktop exit warnings when live task metrics cannot be read.
+- **Exploration Graph & faster reads**: Transactional intent-to-evidence linking with follow-up guidance, automatic folding of three or more leaf facts per intent (with per-group expand, **Reset layout**, and minimap toggle), lightweight Overview summaries, coalesced task reads, and revision-scoped cache invalidation.
 
 ## Malware analysis and threat intelligence
 
