@@ -1168,7 +1168,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"symbol_id":       oaInt("Target symbol ID (for symbol mode)", 101),
 				"va":              oaStr("Start virtual address (for va_range mode)", "0x140001200"),
 				"byte_len":        oaInt("Byte window length for va_range mode", 96),
-				"language":        oaStr("Rendering language (symbol: pseudocode|asm; va_range: asm|hexdump; snippet: json|http|powershell|shell|text|asm|hexdump|llvm)", "pseudocode"),
+				"language":        oaStr("Rendering language (symbol: pseudocode|asm|cfg|cfg_overview; va_range: asm|hexdump|cfg|cfg_overview; snippet: json|http|powershell|shell|text|asm|hexdump|llvm)", "pseudocode"),
 				"start_line":      oaInt("1-based start line slice", 1),
 				"end_line":        oaInt("1-based end line slice", 24),
 				"theme":           oaEnum("Render theme", []string{"light", "dark"}, "light"),

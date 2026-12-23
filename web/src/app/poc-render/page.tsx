@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { RECFGPocFrame } from "@/components/re-cfg-poc-frame";
 import { type PoCCallout, REPoCFrame, type REPoCFrameProps } from "@/components/re-poc-frame";
 import type { CodePaletteTheme } from "@/lib/re-code-palette";
 import type { DisasmCodeKind } from "@/lib/re-symbol-colors";
@@ -58,7 +59,7 @@ interface PoCRenderPayload {
   world_map?: ReportMap;
   snippet_language?: string;
   code: string;
-  language?: "pseudocode" | "asm" | "snippet" | "world-map";
+  language?: "pseudocode" | "asm" | "snippet" | "world-map" | "cfg" | "cfg_overview";
   symbol_name?: string;
   start_line?: number;
   end_line?: number;
@@ -86,7 +87,9 @@ declare global {
  * Capture PoC dialog and `RECodeViewer` (Functions & Annotations).
  */
 export default function PoCRenderPage() {
-  const [frame, setFrame] = React.useState<(REPoCFrameProps & { worldMap?: ReportMap }) | null>(null);
+  const [frame, setFrame] = React.useState<
+    (REPoCFrameProps & { worldMap?: ReportMap; cfgMode?: "cfg" | "cfg_overview" }) | null
+  >(null);
   const [ready, setReady] = React.useState(false);
   const resolveRef = React.useRef<((val: { ok: boolean; width: number; height: number }) => void) | null>(null);
 
@@ -101,10 +104,13 @@ export default function PoCRenderPage() {
       return new Promise((resolve) => {
         resolveRef.current = resolve;
         setReady(false);
+        const rawLang = payload?.language;
+        const cfgMode = rawLang === "cfg" || rawLang === "cfg_overview" ? rawLang : undefined;
         setFrame({
           code: String(payload?.code ?? ""),
-          worldMap: payload?.language === "world-map" ? payload.world_map : undefined,
-          language: payload?.language === "snippet" ? "snippet" : payload?.language === "asm" ? "asm" : "pseudocode",
+          worldMap: rawLang === "world-map" ? payload.world_map : undefined,
+          cfgMode,
+          language: rawLang === "snippet" ? "snippet" : rawLang === "asm" ? "asm" : "pseudocode",
           snippetLanguage: payload?.snippet_language,
           symbolName: payload?.symbol_name || undefined,
           startLine: Math.max(1, Number(payload?.start_line) || 1),
@@ -159,5 +165,21 @@ export default function PoCRenderPage() {
     return <div id="poc-boot" data-booted="1" style={{ width: 1, height: 1 }} />;
   }
   if (frame.worldMap) return <ReportWorldMap map={frame.worldMap} title={frame.code} ready={ready} />;
+  if (frame.cfgMode) {
+    return (
+      <RECFGPocFrame
+        id="poc-shot"
+        code={frame.code}
+        mode={frame.cfgMode}
+        symbolName={frame.symbolName}
+        theme={frame.theme}
+        widthPx={frame.autoWidth ? 0 : frame.widthPx}
+        highlightLines={frame.highlightLines}
+        callouts={frame.callouts}
+        symbolKinds={frame.symbolKinds}
+        ready={ready}
+      />
+    );
+  }
   return <REPoCFrame {...frame} id="poc-shot" ready={ready} />;
 }

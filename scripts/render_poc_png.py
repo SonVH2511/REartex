@@ -48,7 +48,7 @@ def render_with_python_playwright(payload: dict, out_png: pathlib.Path, render_u
                 return False, f"__renderPoC returned {res!r}"
             page.wait_for_selector('#poc-shot[data-poc-ready="1"]', timeout=10000)
             kind = payload.get("language")
-            if kind in ("world-map", "snippet") and page.locator("#poc-shot").get_attribute("data-poc-kind") != kind:
+            if kind in ("world-map", "snippet", "cfg", "cfg_overview") and page.locator("#poc-shot").get_attribute("data-poc-kind") != kind:
                 return False, "Print view does not support this illustration. Refresh the embedded UI."
             if kind == "world-map":
                 figure = payload["world_map"]
@@ -98,7 +98,7 @@ if (!pw) {
     const res = await page.evaluate(async (arg) => await window.__renderPoC(arg), payload);
     if (!res || !res.ok) throw new Error("__renderPoC failed: " + JSON.stringify(res));
     await page.waitForSelector('#poc-shot[data-poc-ready="1"]', { timeout: 10000 });
-    if (["world-map", "snippet"].includes(payload.language) &&
+    if (["world-map", "snippet", "cfg", "cfg_overview"].includes(payload.language) &&
         await page.locator("#poc-shot").getAttribute("data-poc-kind") !== payload.language) {
       throw new Error("Print view does not support this illustration. Refresh the embedded UI.");
     }

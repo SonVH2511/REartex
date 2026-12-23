@@ -185,6 +185,10 @@ export interface RESymbol {
   signature?: string;
   confidence?: string;
   source: string;
+  pseudocode_source?: string;
+  disasm_source?: string;
+  attrs?: Record<string, unknown>;
+  unsynced_idb_ops_count?: number;
 }
 
 export interface RESymbolCatalogCounts {
@@ -255,13 +259,18 @@ export type REIDBOpKind =
   | "retype_symbol"
   | "retype_lvar"
   | "set_comment"
+  | "set_func_comment"
+  | "define_type"
+  | "set_num_format"
   | "patch_bytes"
+  | "nop_range"
   | "undefine"
   | "make_code"
   | "make_func"
   | "make_data"
   | "make_offset"
-  | "make_string";
+  | "make_string"
+  | "idapython";
 
 export interface REIDBOp {
   id: number;

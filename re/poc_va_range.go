@@ -60,15 +60,6 @@ func BuildVARangePoCSource(ctx context.Context, blobPath string, am *AddressMap,
 	if pErr != nil {
 		return "", "", "", 0, fmt.Errorf("invalid va: %w", pErr)
 	}
-	if byteLen <= 0 {
-		byteLen = 128
-	}
-	if byteLen < 16 {
-		byteLen = 16
-	}
-	if byteLen > 1024 {
-		byteLen = 1024
-	}
 	lang := strings.ToLower(strings.TrimSpace(language))
 	if lang == "" {
 		lang = "asm"
@@ -76,8 +67,24 @@ func BuildVARangePoCSource(ctx context.Context, blobPath string, am *AddressMap,
 	if lang == "hex" {
 		lang = "hexdump"
 	}
-	if lang != "asm" && lang != "hexdump" {
-		return "", "", "", 0, errors.New("va_range language must be asm or hexdump")
+	if lang != "asm" && lang != "hexdump" && lang != "cfg" && lang != "cfg_overview" {
+		return "", "", "", 0, errors.New("va_range language must be asm, hexdump, cfg, or cfg_overview")
+	}
+	maxLen := 1024
+	if lang == "cfg" || lang == "cfg_overview" {
+		maxLen = 4096
+		if byteLen <= 0 {
+			byteLen = 512
+		}
+	}
+	if byteLen <= 0 {
+		byteLen = 128
+	}
+	if byteLen < 16 {
+		byteLen = 16
+	}
+	if byteLen > maxLen {
+		byteLen = maxLen
 	}
 
 	displayVA = parsedAddr
@@ -156,7 +163,7 @@ func BuildVARangePoCSource(ctx context.Context, blobPath string, am *AddressMap,
 		return FormatHexdumpSlice(buf[:n], displayVA), "snippet", "hexdump", displayVA, nil
 	}
 
-	// lang == "asm"
+	// lang == "asm" | "cfg" | "cfg_overview"
 	disasm, dErr := DisassembleFunctionSlice(ctx, blobPath, displayVA, uint64(byteLen))
 	if dErr != nil || strings.TrimSpace(disasm) == "" {
 		if dErr != nil {
@@ -164,5 +171,5 @@ func BuildVARangePoCSource(ctx context.Context, blobPath string, am *AddressMap,
 		}
 		return "", "", "", 0, fmt.Errorf("no instructions disassembled at 0x%x..0x%x; verify the VA is inside an executable section or use language='hexdump'", displayVA, displayVA+uint64(byteLen))
 	}
-	return disasm, "asm", "", displayVA, nil
+	return disasm, lang, "", displayVA, nil
 }

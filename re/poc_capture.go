@@ -360,7 +360,7 @@ func RenderPoCToPNG(ctx context.Context, payload PoCCapturePayload, renderBaseUR
 		return nil, 0, 0, errors.New("render base URL must be loopback HTTP")
 	}
 
-	if payload.Language != "asm" && payload.Language != "snippet" && payload.Language != "world-map" {
+	if payload.Language != "asm" && payload.Language != "snippet" && payload.Language != "world-map" && payload.Language != "cfg" && payload.Language != "cfg_overview" {
 		payload.Language = "pseudocode"
 	}
 	if payload.Theme != "dark" {
