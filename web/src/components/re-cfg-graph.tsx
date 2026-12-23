@@ -52,6 +52,11 @@ export { buildBasicBlocks };
 // static 2x-DPI CFG PoC renderer (`re-cfg-layout.ts`).
 // ---------------------------------------------------------------------------
 
+// Hovered block ID passed via Context so hovering never mutates React Flow's
+// node/edge arrays (which would drop React Flow v12 `measured` bounds and cause
+// rapid re-measure flicker loops).
+const HoveredNodeContext = React.createContext<string | null>(null);
+
 type IDAEdgeData = {
   kind: "true" | "false" | "uncond";
   isBack: boolean;
@@ -59,14 +64,14 @@ type IDAEdgeData = {
   exitBusY: number;
   entryBusY: number;
   corridorX?: number;
-  highlighted?: boolean;
-  dimmed?: boolean;
 };
 
 type IDARFEdge = RFEdge<IDAEdgeData, "idaOrtho">;
 
 function IDAOrthogonalEdge({
   id,
+  source,
+  target,
   sourceX,
   sourceY,
   targetX,
@@ -75,13 +80,21 @@ function IDAOrthogonalEdge({
   markerEnd,
   style,
 }: EdgeProps<IDARFEdge>) {
+  const hoveredNodeId = React.useContext(HoveredNodeContext);
+  const incident = hoveredNodeId !== null && (source === hoveredNodeId || target === hoveredNodeId);
+  const dimmed = hoveredNodeId !== null && !incident;
   const pts = computeRoutedEdgePoints(sourceX, sourceY, targetX, targetY, {
     exitBusY: data?.exitBusY ?? (sourceY + targetY) / 2,
     entryBusY: data?.entryBusY ?? (sourceY + targetY) / 2,
     corridorX: data?.corridorX,
   });
   const path = buildRoundedOrthogonalPath(pts, 5);
-  return <BaseEdge id={id} path={path} markerEnd={markerEnd} style={style} />;
+  const resolvedStyle: React.CSSProperties = {
+    ...style,
+    strokeWidth: incident ? 2.4 : 1.6,
+    opacity: dimmed ? 0.22 : 0.9,
+  };
+  return <BaseEdge id={id} path={path} markerEnd={markerEnd} style={resolvedStyle} />;
 }
 
 type CFGBlockNodeData = {
@@ -136,6 +149,8 @@ function clickableTargetForToken(tk: CodeToken): { va?: string; name?: string } 
 
 const CFGBlockNode = React.memo(function CFGBlockNode({ data }: NodeProps<IDARFNode>) {
   const { block, role, overview, showBytes, fontSize, inPorts, outPorts, width, highlighted, onNavigate } = data;
+  const hoveredNodeId = React.useContext(HoveredNodeContext);
+  const isHighlighted = Boolean(highlighted || hoveredNodeId === block.id);
   const codeFs = Math.max(11, fontSize - 1);
 
   return (
@@ -144,7 +159,7 @@ const CFGBlockNode = React.memo(function CFGBlockNode({ data }: NodeProps<IDARFN
       className={cn(
         "relative rounded-md border bg-background shadow-xs transition-shadow select-text",
         ROLE_BORDER[role],
-        highlighted && "ring-2 ring-amber-500/75 shadow-md",
+        isHighlighted && "ring-2 ring-amber-500/75 shadow-md",
       )}
     >
       {inPorts.map((p) => (
@@ -256,6 +271,12 @@ function RECFGGraphInner({ code, funcName, fontSize = 13, focusVa, onNavigate }:
   const { fitView } = rf;
   const rfRef = React.useRef(rf);
   rfRef.current = rf;
+  const onNavigateRef = React.useRef(onNavigate);
+  onNavigateRef.current = onNavigate;
+  const stableNavigate = React.useCallback((target: { va?: string; name?: string }) => {
+    onNavigateRef.current?.(target);
+  }, []);
+  const hasNavigate = Boolean(onNavigate);
   const wrapperRef = React.useRef<HTMLDivElement>(null);
   useTrackpadPinchZoom(wrapperRef, rfRef);
 
@@ -309,19 +330,17 @@ function RECFGGraphInner({ code, funcName, fontSize = 13, focusVa, onNavigate }:
           inPorts: layout.inPorts.get(blk.id) ?? [],
           outPorts: layout.outPorts.get(blk.id) ?? [],
           width: box.w,
-          highlighted: blk.id === focusBlockId || blk.id === hoveredNodeId,
-          onNavigate,
+          highlighted: blk.id === focusBlockId,
+          onNavigate: hasNavigate ? stableNavigate : undefined,
         },
       };
     });
-  }, [blocks, layout, overviewMode, showBytes, fontSize, focusBlockId, hoveredNodeId, onNavigate]);
+  }, [blocks, layout, overviewMode, showBytes, fontSize, focusBlockId, hasNavigate, stableNavigate]);
 
   const builtEdges = React.useMemo<IDARFEdge[]>(() => {
     const colorOf = (k: "true" | "false" | "uncond") =>
       k === "true" ? "#16a34a" : k === "false" ? "#dc2626" : "#2563eb";
     return layout.routed.map((rm) => {
-      const incident = hoveredNodeId !== null && (rm.edge.src === hoveredNodeId || rm.edge.dst === hoveredNodeId);
-      const dimmed = hoveredNodeId !== null && !incident;
       const stroke = colorOf(rm.edge.kind);
       return {
         id: rm.edge.id,
@@ -333,9 +352,9 @@ function RECFGGraphInner({ code, funcName, fontSize = 13, focusVa, onNavigate }:
         markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 14, height: 14 },
         style: {
           stroke,
-          strokeWidth: incident ? 2.4 : 1.6,
+          strokeWidth: 1.6,
           strokeDasharray: rm.isBack ? "5 3" : undefined,
-          opacity: dimmed ? 0.22 : 0.9,
+          opacity: 0.9,
         },
         data: {
           kind: rm.edge.kind,
@@ -344,12 +363,10 @@ function RECFGGraphInner({ code, funcName, fontSize = 13, focusVa, onNavigate }:
           exitBusY: rm.exitBusY,
           entryBusY: rm.entryBusY,
           corridorX: rm.corridorX,
-          highlighted: incident,
-          dimmed,
         },
       };
     });
-  }, [layout.routed, hoveredNodeId]);
+  }, [layout.routed]);
 
   const [nodes, setNodes, onNodesChange] = useNodesState<IDARFNode>(builtNodes);
   const [edgesState, setEdges, onEdgesChange] = useEdgesState<IDARFEdge>(builtEdges);
@@ -380,23 +397,24 @@ function RECFGGraphInner({ code, funcName, fontSize = 13, focusVa, onNavigate }:
   const m = layout.metrics;
 
   return (
-    <div ref={wrapperRef} className="relative h-full w-full bg-background">
-      <ReactFlow
-        nodes={nodes}
-        edges={edgesState}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        nodeTypes={NODE_TYPES}
-        edgeTypes={EDGE_TYPES}
-        onNodeMouseEnter={(_e, n) => setHoveredNodeId(n.id)}
-        onNodeMouseLeave={() => setHoveredNodeId(null)}
-        panOnScroll
-        panOnScrollMode={PanOnScrollMode.Free}
-        minZoom={0.08}
-        maxZoom={2.2}
-        fitView
-        proOptions={{ hideAttribution: true }}
-      >
+    <HoveredNodeContext.Provider value={hoveredNodeId}>
+      <div ref={wrapperRef} className="relative h-full w-full bg-background">
+        <ReactFlow
+          nodes={nodes}
+          edges={edgesState}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          nodeTypes={NODE_TYPES}
+          edgeTypes={EDGE_TYPES}
+          onNodeMouseEnter={(_e, n) => setHoveredNodeId(n.id)}
+          onNodeMouseLeave={() => setHoveredNodeId(null)}
+          panOnScroll
+          panOnScrollMode={PanOnScrollMode.Free}
+          minZoom={0.08}
+          maxZoom={2.2}
+          fitView
+          proOptions={{ hideAttribution: true }}
+        >
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} className="opacity-45" />
         <Controls showInteractive={false} />
         <MiniMap
@@ -454,9 +472,10 @@ function RECFGGraphInner({ code, funcName, fontSize = 13, focusVa, onNavigate }:
             <Maximize2Icon className="h-3 w-3" />
             Fit
           </Button>
-        </Panel>
-      </ReactFlow>
-    </div>
+          </Panel>
+        </ReactFlow>
+      </div>
+    </HoveredNodeContext.Provider>
   );
 }
 

@@ -213,6 +213,13 @@ func runLLVMObjdump(ctx context.Context, blobPath string, am *AddressMap, opts S
 			eHex := fmt.Sprintf("0x%x", va+0x300)
 			sArgs := append(append([]string{}, baseArgs...), "--start-address="+sHex, "--stop-address="+eHex, toolPath)
 			out, _, _ := runBoundedCmd(ctx, bin, sArgs...)
+			if len(extractObjdumpLines(out, 1)) == 0 {
+				// Fallback to -D on bounded ranges so executable sections without IMAGE_SCN_CNT_CODE still disassemble.
+				dArgs := []string{"-D", "--demangle", "--x86-asm-syntax=intel", "--start-address=" + sHex, "--stop-address=" + eHex, toolPath}
+				if outAll, _, _ := runBoundedCmd(ctx, bin, dArgs...); len(extractObjdumpLines(outAll, 1)) > 0 {
+					out = outAll
+				}
+			}
 			combined.WriteString(fmt.Sprintf("=== Slice @ %s .. %s ===\n", sHex, eHex))
 			combined.Write(out)
 			combined.WriteByte('\n')
@@ -257,6 +264,13 @@ func runLLVMObjdump(ctx context.Context, blobPath string, am *AddressMap, opts S
 	out, stderr, err := runBoundedCmd(ctx, bin, args...)
 	if err != nil && len(bytes.TrimSpace(out)) == 0 {
 		return nil, fmt.Errorf("llvm-objdump failed: %v (%s)", err, trimSnippet(stderr, 400))
+	}
+	if startAddr != "" && stopAddr != "" && len(extractObjdumpLines(out, 1)) == 0 {
+		// Bounded slice landed in a section without IMAGE_SCN_CNT_CODE (e.g. packed/custom executable section).
+		dArgs := []string{"-D", "--demangle", "--x86-asm-syntax=intel", "--start-address=" + startAddr, "--stop-address=" + stopAddr, toolPath}
+		if outAll, _, errAll := runBoundedCmd(ctx, bin, dArgs...); errAll == nil && len(extractObjdumpLines(outAll, 1)) > 0 {
+			out = outAll
+		}
 	}
 	text := string(out)
 	truncated := false
@@ -315,6 +329,23 @@ func disassembleRangeBounded(ctx context.Context, blobPath string, startVA, size
 	if err != nil && len(bytes.TrimSpace(out)) == 0 {
 		return "", err
 	}
+	kept := extractObjdumpLines(out, maxLines)
+	if len(kept) == 0 {
+		// Fallback to -D strictly within the bounded [startVA, startVA+span) range so custom/packed
+		// executable sections that omit IMAGE_SCN_CNT_CODE (0x20) still disassemble cleanly.
+		outAll, _, errAll := runBoundedCmd(cctx, bin, "-D", "--demangle", "--x86-asm-syntax=intel", "--start-address="+sHex, "--stop-address="+eHex, toolPath)
+		if errAll != nil && len(bytes.TrimSpace(outAll)) == 0 {
+			return "", errAll
+		}
+		kept = extractObjdumpLines(outAll, maxLines)
+	}
+	if maxLines > 0 && len(kept) >= maxLines {
+		kept = append(kept, fmt.Sprintf("  ; ... truncated at %d instructions (range size %d bytes)", maxLines, size))
+	}
+	return strings.Join(kept, "\n"), nil
+}
+
+func extractObjdumpLines(out []byte, maxLines int) []string {
 	lines := strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n")
 	var kept []string
 	for _, ln := range lines {
@@ -330,11 +361,10 @@ func disassembleRangeBounded(ctx context.Context, blobPath string, startVA, size
 		}
 		kept = append(kept, strings.TrimRight(ln, " \t"))
 		if maxLines > 0 && len(kept) >= maxLines {
-			kept = append(kept, fmt.Sprintf("  ; ... truncated at %d instructions (range size %d bytes)", maxLines, size))
 			break
 		}
 	}
-	return strings.Join(kept, "\n"), nil
+	return kept
 }
 
 // EnsureDisasmHasBytes inspects disassembly text (e.g. IDA headless lines like

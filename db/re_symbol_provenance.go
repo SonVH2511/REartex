@@ -794,6 +794,7 @@ func scanMergedRESymbol(row interface{ Scan(...any) error }) (re.Symbol, error) 
 	}
 	if hasOv {
 		ov = re.Symbol{
+			ID:            base.ID,
 			ArtifactID:    base.ArtifactID,
 			Kind:          oKind,
 			Name:          oName,

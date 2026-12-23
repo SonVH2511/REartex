@@ -80,6 +80,9 @@ func insertPoC(q queryRower, p re.PoCMedia) (*re.PoCMedia, error) {
 	if strings.TrimSpace(p.MimeType) == "" {
 		p.MimeType = "image/png"
 	}
+	if p.SymbolID != nil && *p.SymbolID <= 0 {
+		p.SymbolID = nil
+	}
 	err := q.QueryRow(`
 INSERT INTO re_poc_media(task_id, artifact_id, symbol_id, va, title, behavior_group, source_tool,
                          description, deobfuscated, filename, mime_type, width, height, evidence_ref, client_approved,image_version)

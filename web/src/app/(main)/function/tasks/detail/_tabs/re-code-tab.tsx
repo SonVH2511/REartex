@@ -817,10 +817,16 @@ export function RECodeTab({
 
       {/* Main Split: Function Catalog Sidebar + Read-Only Code/CFG Workspace */}
       <div className="min-h-0 flex-1">
-        <ResizablePanelGroup orientation="horizontal">
+        <ResizablePanelGroup orientation="horizontal" className="h-full min-h-0 min-w-0">
           {sidebarOpen && (
             <>
-              <ResizablePanel defaultSize={22} minSize={15} maxSize={38} className="flex min-h-0 flex-col border-r bg-muted/10">
+              <ResizablePanel
+                id="re-sym-sidebar"
+                defaultSize="24%"
+                minSize="220px"
+                maxSize="45%"
+                className="flex min-h-0 min-w-0 flex-col border-r bg-muted/10"
+              >
                 <div className="space-y-1.5 border-b p-2">
                   <div className="relative">
                     <SearchIcon className="pointer-events-none absolute top-2 left-2 h-3.5 w-3.5 text-muted-foreground" />
@@ -957,7 +963,11 @@ export function RECodeTab({
           )}
 
           {/* Right Pane: Tabs + Provenance Header + Code/CFG + Read-Only Footer Dock */}
-          <ResizablePanel defaultSize={sidebarOpen ? 78 : 100} className="flex min-h-0 flex-col">
+          <ResizablePanel
+            id="re-sym-workspace"
+            minSize="45%"
+            className="flex min-h-0 min-w-0 flex-col"
+          >
             {/* Open Function Tabs */}
             {openTabs.length > 0 && (
               <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b bg-muted/20 px-2 py-1">
@@ -1080,8 +1090,8 @@ export function RECodeTab({
                   onNavigate={(tgt) => void navigateToTarget(tgt)}
                 />
               ) : viewMode === "split" ? (
-                <ResizablePanelGroup orientation="horizontal">
-                  <ResizablePanel defaultSize={52} minSize={25} className="min-h-0">
+                <ResizablePanelGroup orientation="horizontal" className="h-full min-h-0 min-w-0">
+                  <ResizablePanel id="re-split-pseudo" defaultSize="52%" minSize="25%" className="min-h-0 min-w-0">
                     <RECodeViewer
                       code={selectedSym.pseudocode || ""}
                       language="pseudocode"
@@ -1099,7 +1109,7 @@ export function RECodeTab({
                     />
                   </ResizablePanel>
                   <ResizableHandle withHandle />
-                  <ResizablePanel defaultSize={48} minSize={25} className="min-h-0">
+                  <ResizablePanel id="re-split-disasm" defaultSize="48%" minSize="25%" className="min-h-0 min-w-0">
                     <RECodeViewer
                       code={selectedSym.disasm || ""}
                       language="asm"

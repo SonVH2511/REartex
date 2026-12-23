@@ -432,6 +432,7 @@ func probeIDALibPython(pythonBin string, pythonArgs []string, idaDir, pyPath str
 	defer cancel()
 	args := append(append([]string{}, pythonArgs...), "-c", "import idapro; print('ARTEX_IDALIB_OK')")
 	cmd := exec.CommandContext(ctx, pythonBin, args...)
+	HideCmdWindow(cmd)
 	cleanUsr, err := os.MkdirTemp("", "artex-idalib-probe-*")
 	if err == nil {
 		defer os.RemoveAll(cleanUsr)
@@ -506,6 +507,7 @@ func (p *idaSessionPool) getOrOpen(ctx context.Context, baseDir, workI64, blobPa
 
 	args := append(append([]string{}, rt.pythonArgs...), workerScript, sessI64)
 	cmd := exec.Command(rt.pythonBin, args...)
+	HideCmdWindow(cmd)
 	extraEnv := tempDirEnv(sessDir)
 	extraEnv = append(extraEnv,
 		"IDADIR="+rt.idaDir,

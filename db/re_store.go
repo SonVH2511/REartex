@@ -643,6 +643,21 @@ ORDER BY id DESC LIMIT 100`, artifactID, taskID)
 	return out, rows.Err()
 }
 
+// TaskOverlaySymbolIDOffset separates synthetic negative IDs for task-scoped
+// overlay-only symbols (-(TaskOverlaySymbolIDOffset + ov.id) <= -1_000_000_001)
+// from positive shared re_symbols.id values and synthetic dynamic import IDs
+// (-100_000 - idx). Values stay well within JavaScript Number.MAX_SAFE_INTEGER.
+const TaskOverlaySymbolIDOffset int64 = 1_000_000_000
+
+// TaskOverlayRowID extracts the underlying re_task_symbol_overrides.id from a
+// synthetic task-overlay symbol ID.
+func TaskOverlayRowID(symbolID int64) (int64, bool) {
+	if symbolID >= -TaskOverlaySymbolIDOffset {
+		return 0, false
+	}
+	return -symbolID - TaskOverlaySymbolIDOffset, true
+}
+
 // ListRESymbols returns symbols/functions for an authorized artifact with optional search and kind filter,
 // merged with any task-scoped symbol overrides so sibling tasks sharing a binary remain isolated.
 func (d *DB) ListRESymbols(taskID, artifactID int64, kind, query string, limit int) ([]re.Symbol, error) {
@@ -685,7 +700,7 @@ FROM (
     WHERE s.artifact_id = $1
     UNION ALL
     SELECT false AS has_base,
-           0::bigint AS b_id, ov.artifact_id AS b_artifact_id, NULL::bigint AS b_analysis_id,
+           -(1000000000::bigint + ov.id) AS b_id, ov.artifact_id AS b_artifact_id, NULL::bigint AS b_analysis_id,
            '' AS b_kind, '' AS b_name, '' AS b_demangled_name, '' AS b_section,
            NULL::bigint AS b_va, NULL::bigint AS b_rva, NULL::bigint AS b_file_offset, 0::bigint AS b_size,
            '' AS b_pseudocode, '' AS b_disasm, '' AS b_signature,
@@ -727,10 +742,40 @@ LIMIT $4`, artifactID, strings.TrimSpace(kind), qPattern, limit, taskID)
 }
 
 // GetRESymbol fetches a single symbol (including full pseudocode and disassembly) by ID,
-// overlaid with task-scoped symbol mutations when present.
+// overlaid with task-scoped symbol mutations when present. Supports both positive shared
+// re_symbols.id values and negative synthetic IDs (-(1000000000 + ov.id)) for task-overlay-only symbols.
 func (d *DB) GetRESymbol(taskID, artifactID, symbolID int64) (*re.Symbol, error) {
 	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
 		return nil, err
+	}
+	if ovID, ok := TaskOverlayRowID(symbolID); ok {
+		s, err := scanMergedRESymbol(d.QueryRow(`
+SELECT (s.id IS NOT NULL) AS has_base,
+       COALESCE(s.id, -(1000000000::bigint + ov.id)), ov.artifact_id, s.analysis_id,
+       COALESCE(s.kind, ''), COALESCE(s.name, ''), COALESCE(s.demangled_name, ''), COALESCE(s.section, ''),
+       s.va, s.rva, s.file_offset, COALESCE(s.size, 0),
+       COALESCE(s.pseudocode, ''), COALESCE(s.disasm, ''), COALESCE(s.signature, ''),
+       COALESCE(s.confidence, ''), COALESCE(s.source, ''), COALESCE(s.attrs, '{}'::jsonb),
+       true AS has_ov,
+       COALESCE(ov.kind, ''), COALESCE(ov.name, ''),
+       COALESCE(ov.demangled_name, ''), COALESCE(ov.section, ''),
+       ov.va, ov.rva, ov.file_offset, COALESCE(ov.size, 0),
+       COALESCE(ov.pseudocode, ''), COALESCE(ov.disasm, ''),
+       COALESCE(ov.signature, ''), COALESCE(ov.confidence, ''),
+       COALESCE(ov.source, ''), COALESCE(ov.attrs, '{}'::jsonb)
+FROM re_task_symbol_overrides ov
+LEFT JOIN re_symbols s
+       ON s.artifact_id = ov.artifact_id AND s.va = ov.va
+WHERE ov.task_id = $1 AND ov.artifact_id = $2 AND ov.id = $3
+ORDER BY s.id ASC NULLS LAST
+LIMIT 1`, taskID, artifactID, ovID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrRESymbolNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &s, nil
 	}
 	s, err := scanMergedRESymbol(d.QueryRow(`
 SELECT true AS has_base,
@@ -794,7 +839,7 @@ FROM (
     WHERE s.artifact_id = $1 AND s.va IS NOT NULL
     UNION ALL
     SELECT false AS has_base,
-           0::bigint AS b_id, ov.artifact_id AS b_artifact_id, NULL::bigint AS b_analysis_id,
+           -(1000000000::bigint + ov.id) AS b_id, ov.artifact_id AS b_artifact_id, NULL::bigint AS b_analysis_id,
            '' AS b_kind, '' AS b_name, '' AS b_demangled_name, '' AS b_section,
            NULL::bigint AS b_va, NULL::bigint AS b_rva, NULL::bigint AS b_file_offset, 0::bigint AS b_size,
            '' AS b_pseudocode, '' AS b_disasm, '' AS b_signature,
@@ -977,6 +1022,9 @@ func (d *DB) CreateREAnnotation(in re.Annotation) (*re.Annotation, error) {
 	}
 	if in.Author == "" {
 		in.Author = "analyst"
+	}
+	if in.SymbolID != nil && *in.SymbolID <= 0 {
+		in.SymbolID = nil
 	}
 	err := d.QueryRow(`
 INSERT INTO re_annotations(task_id, artifact_id, symbol_id, va, rva, file_offset, renamed_to, label, comment, status, evidence_ref, author)

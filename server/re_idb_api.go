@@ -245,7 +245,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			va = parsedVA
-		} else if in.SymbolID > 0 {
+		} else if in.SymbolID != 0 {
 			if symObj, sErr := pg.GetRESymbol(taskID, aid, in.SymbolID); sErr == nil && symObj != nil && symObj.VA != nil {
 				va = *symObj.VA
 			}
@@ -289,7 +289,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var existing *re.Symbol
-			if op.SymbolID != nil && *op.SymbolID > 0 {
+			if op.SymbolID != nil && *op.SymbolID != 0 {
 				existing, _ = pg.GetRESymbol(taskID, aid, *op.SymbolID)
 			}
 			if existing == nil && va > 0 {
@@ -297,7 +297,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 			}
 			if existing != nil {
 				op.OldValue = existing.Name
-				if op.SymbolID == nil {
+				if op.SymbolID == nil && existing.ID > 0 {
 					sid := existing.ID
 					op.SymbolID = &sid
 				}

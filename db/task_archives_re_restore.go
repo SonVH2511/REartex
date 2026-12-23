@@ -488,8 +488,17 @@ func restoreRERemappedRows(
 				}
 			}
 		}
-		if table == "re_task_symbol_overrides" && row["attrs"] == nil {
-			row["attrs"] = map[string]any{}
+		if table == "re_task_symbol_overrides" {
+			if row["attrs"] == nil {
+				row["attrs"] = map[string]any{}
+			}
+			if _, ok := jsonInt64(row["id"]); !ok {
+				var nextID int64
+				if err := tx.QueryRow(`SELECT nextval(pg_get_serial_sequence('re_task_symbol_overrides', 'id'))`).Scan(&nextID); err != nil {
+					return warnings, fmt.Errorf("allocate re_task_symbol_overrides.id: %w", err)
+				}
+				row["id"] = nextID
+			}
 		}
 		kept = append(kept, row)
 	}
@@ -500,7 +509,13 @@ func restoreRERemappedRows(
 	if err != nil {
 		return nil, err
 	}
-	return warnings, insertArchiveV4DirectRows(tx, table, enc)
+	if err := insertArchiveV4DirectRows(tx, table, enc); err != nil {
+		return warnings, err
+	}
+	if table == "re_task_symbol_overrides" {
+		_, _ = tx.Exec(`SELECT setval(pg_get_serial_sequence('re_task_symbol_overrides', 'id'), COALESCE((SELECT MAX(id) FROM re_task_symbol_overrides), 1), true)`)
+	}
+	return warnings, nil
 }
 
 // restoreREIntelSourcesTwoPass restores re_intel_sources preserving exact IDs

@@ -34,7 +34,8 @@ Run `re_inspect_artifact` and `re_run_static_provider(provider="die")` **before*
 4. **Mandatory Equivalence & Verify-After-Deobf Gate**:
    - Prove full bit-width equivalence in `z3`/`triton` for simplified expressions, or run concrete differential checks in `unicorn` (original vs patched across discriminating inputs) before trusting any cleanup.
    - Immediately after producing a deobfuscated/rebuilt child image or running `kuna --deobfuscate`, inspect 1–2 core functions via `re_get_symbol` (or Hex-Rays) to confirm pseudocode is neither truncated by false `__noreturn`/`JUMPOUT` nor bloated by unsimplified temps before relying on it or capturing PoCs.
-   - When `makefunc`/decompilation fails on raw stubs, trampolines, or anti-disassembly traps, capture authentic evidence with `re_capture_poc(mode="va_range", language="asm" | "hexdump")` or `mode="symbol", language="asm"`.
+   - **Never conflate behavioral comments on `JUMPOUT` stubs with recovered code**: renaming a `JUMPOUT(...)` stub or pasting an emulation summary comment into an IDB does **not** constitute code/CFG recovery. Single-path trace lifting/emulation proves only executed paths; full-function recovery requires multi-branch CFG/IR or decompiled C covering reachable branches and loops.
+   - When `makefunc`/decompilation fails on raw stubs, trampolines, or anti-disassembly traps, capture authentic evidence with `re_capture_poc(mode="va_range", language="asm" | "cfg" | "cfg_overview" | "hexdump")` or `mode="symbol", language="asm" | "cfg" | "cfg_overview"`.
 
 ---
 
@@ -42,7 +43,7 @@ Run `re_inspect_artifact` and `re_run_static_provider(provider="die")` **before*
 
 Solving the task objective does **not** by itself make a deobfuscated workspace reviewable without chat history. Before closing a packed/obfuscated task:
 1. **Separate raw vs derived**: preserve original artifacts untouched; distinguish provider output (`ida`/`kuna`/`llvm-objdump`) from analyst renames/comments and offline patches (recording exact patch counts, VA ranges, and `activity_id`).
-2. **State exact artifact completeness**: mark `partial_unpack` / `unverified` explicitly for unresolved IAT slots, relocations, indirect jumps, or obfuscated blocks instead of presenting a partial cleanup as complete.
+2. **State exact recovery coverage (no inflated "High" ratings on unresolved stubs)**: explicitly report `full_cfg_recovered` (functions with clean decompiled C or multi-branch simplified IR covering all reachable branches) vs `trace_only_probed` (single-path emulation/lifting) vs `unresolved_stubs` (still `JUMPOUT`/dispatcher-bound), plus `partial_unpack` / `unverified` bounds for unresolved IAT slots, relocations, or indirect jumps. If a goal asks to recover readable code for protected routines and most protected routines remain `JUMPOUT` stubs, mark `Artifact quality` as `Partial` rather than `High`.
 3. **Emit the compact 5-line closing handoff summary**: `Objective`, `Artifact quality`, `Human readability`, `Known limitations`, and `Evidence` refs.
 
 ---

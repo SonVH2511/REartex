@@ -381,7 +381,7 @@ FROM (
         OR s.va + GREATEST(CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END, 1) > $2
       )
     UNION ALL
-    SELECT 0::bigint AS id,
+    SELECT -(1000000000::bigint + ov.id) AS id,
            COALESCE(NULLIF(ov.kind, ''), 'function') AS kind,
            ov.name,
            ov.demangled_name,

@@ -1374,6 +1374,23 @@ export function RECodeViewer({
     return parseAsmDocument(code, symbolKinds);
   }, [code, isAsm, symbolKinds]);
 
+  const { addrColCh, mnemonicColCh } = React.useMemo(() => {
+    let maxAddr = 10;
+    let maxMnem = 7;
+    for (const r of asmRows) {
+      if ((r.type === "insn" || r.type === "label") && r.addr.length > maxAddr) {
+        maxAddr = r.addr.length;
+      }
+      if (r.type === "insn" && r.mnemonic.length > maxMnem) {
+        maxMnem = r.mnemonic.length;
+      }
+    }
+    return {
+      addrColCh: Math.min(Math.max(maxAddr, 10), 34),
+      mnemonicColCh: Math.min(Math.max(maxMnem + 1, 8), 16),
+    };
+  }, [asmRows]);
+
   const stickyScopes = React.useMemo<StickyScope[]>(() => {
     if (!code) return [];
     return isAsm ? extractAsmStickyScopes(asmRows) : extractCodeStickyScopes(code);
@@ -1657,7 +1674,10 @@ export function RECodeViewer({
                           (isMatch || isVaTarget) && "bg-amber-500/15",
                         )}
                       >
-                        <span className="w-[104px] shrink-0 select-none text-[11px] text-muted-foreground/75">
+                        <span
+                          style={{ minWidth: `${addrColCh}ch` }}
+                          className="shrink-0 select-none text-muted-foreground/75"
+                        >
                           {row.addr}
                         </span>
                         <span className="font-semibold text-[#0550ae] dark:text-[#79c0ff]">
@@ -1681,15 +1701,24 @@ export function RECodeViewer({
                           (isMatch || isVaTarget) && "bg-amber-500/15",
                         )}
                       >
-                        <span className="w-[104px] shrink-0 select-none text-[11px] text-muted-foreground/75">
+                        <span
+                          style={{ minWidth: `${addrColCh}ch` }}
+                          className="shrink-0 select-none text-muted-foreground/75"
+                        >
                           {row.addr}
                         </span>
                         {showBytes && (
-                          <span className="w-[126px] shrink-0 truncate text-[11px] text-muted-foreground/70">
+                          <span
+                            style={{ minWidth: "18ch" }}
+                            className="shrink-0 truncate text-muted-foreground/70"
+                          >
                             {bytesPreview}
                           </span>
                         )}
-                        <span className={cn("w-[76px] shrink-0 font-semibold", tokenClassName(row.opKind))}>
+                        <span
+                          style={{ minWidth: `${mnemonicColCh}ch` }}
+                          className={cn("shrink-0 font-semibold", tokenClassName(row.opKind))}
+                        >
                           {highlightSearchText(row.mnemonic, trimmedSearch)}
                         </span>
                         <span className="min-w-0">

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -42,6 +44,9 @@ func (s *Server) registerRERoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/re/artifacts/{aid}/export/{kind}", s.reExportArtifact)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/import", s.reImportArtifactAnalysis)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/analyze", s.reRunStaticProvider)
+	mux.HandleFunc("GET /api/tasks/{id}/re/analyze/jobs", s.reListAnalyzeJobs)
+	mux.HandleFunc("GET /api/tasks/{id}/re/analyze/jobs/{jid}", s.reGetAnalyzeJob)
+	mux.HandleFunc("POST /api/tasks/{id}/re/analyze/jobs/{jid}/cancel", s.reCancelAnalyzeJob)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/extract", s.reExtractArtifactArchive)
 	mux.HandleFunc("GET /api/tasks/{id}/re/annotations", s.reListTaskAnnotations)
 	mux.HandleFunc("POST /api/tasks/{id}/re/annotations", s.reCreateTaskAnnotation)
@@ -622,8 +627,9 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Synthetic dynamic import rows (sid <= -100000) synthesized from art.Metadata.Imports
-	if sid <= -100000 {
+	// Synthetic dynamic import rows (-999_999_999 .. -100_000) synthesized from art.Metadata.Imports.
+	// Values <= -1_000_000_001 are task-scoped overlay-only symbol IDs handled by pg.GetRESymbol.
+	if sid <= -100000 && sid > -db.TaskOverlaySymbolIDOffset {
 		impIdx := int(-sid - 100000)
 		if impIdx >= 0 && impIdx < len(art.Metadata.Imports) {
 			imp := art.Metadata.Imports[impIdx]
@@ -699,7 +705,7 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 						bestID = cs.ID
 					}
 				}
-				if bestID > 0 {
+				if bestID != 0 {
 					sym, err = pg.GetRESymbol(taskID, aid, bestID)
 				}
 			}
@@ -834,7 +840,7 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 			if hydratedDB && !pending {
 				var refreshed *re.Symbol
 				var rErr error
-				if sym.ID > 0 {
+				if sym.ID != 0 {
 					refreshed, rErr = pg.GetRESymbol(taskID, aid, sym.ID)
 				} else if sym.VA != nil {
 					refreshed, rErr = pg.GetRESymbolByVA(taskID, aid, *sym.VA)
@@ -1055,6 +1061,8 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 		Assertions      []string `json:"assertions"`
 		IntentID        int64    `json:"intent_id"`
 		Worker          string   `json:"worker"`
+		Async           bool     `json:"async"`
+		WaitSeconds     int      `json:"wait_seconds"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
@@ -1083,74 +1091,151 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	bundle, err := re.RunStaticProvider(r.Context(), req.Provider, blobPath, am, re.StaticRunOptions{
-		StartAddress:    req.StartAddress,
-		StopAddress:     req.StopAddress,
-		TargetAddresses: req.TargetAddresses,
-		TypeFilter:      req.TypeFilter,
-		Deobfuscate:     req.Deobfuscate,
-		Assertions:      req.Assertions,
-	})
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	rec, err := pg.InsertREAnalysisBundle(taskID, aid, "operator", bundle)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	extracted := make([]*re.Artifact, 0, len(bundle.Extracted))
-	for _, ex := range bundle.Extracted {
-		if len(ex.Data) == 0 {
-			continue
-		}
-		if _, _, pErr := blobs.Put(bytes.NewReader(ex.Data)); pErr != nil {
-			continue
-		}
-		if insp, iErr := re.InspectBytes(ex.Data, ex.Filename); iErr == nil {
-			if saved, sErr := pg.UpsertREArtifact(insp, taskID, "unpacked", bundle.Provider+"_unpack", nil); sErr == nil {
-				extracted = append(extracted, saved)
-			}
+
+	waitDur := analyzeJobDefaultWait
+	if req.Async {
+		waitDur = 0
+	} else if req.WaitSeconds > 0 {
+		waitDur = time.Duration(req.WaitSeconds) * time.Second
+		if waitDur > analyzeJobMaxWait {
+			waitDur = analyzeJobMaxWait
 		}
 	}
+
 	worker := strings.TrimSpace(req.Worker)
 	if worker == "" {
 		worker = "external-brain"
 	}
-	var nodeRef *int64
-	if req.IntentID > 0 {
-		v := req.IntentID
-		nodeRef = &v
-		if t != nil && t.Store != nil {
-			_ = t.Store.TouchIntentHeartbeat(req.IntentID)
+
+	job, alreadyRunning := s.reAnalyzeJobs().startOrJoin(
+		taskID, aid, req.Provider, req.TargetAddresses, req.Deobfuscate, analyzeJobHardTimeout,
+		func(runCtx context.Context) analyzeRunOutcome {
+			bundle, rErr := re.RunStaticProvider(runCtx, req.Provider, blobPath, am, re.StaticRunOptions{
+				StartAddress:    req.StartAddress,
+				StopAddress:     req.StopAddress,
+				TargetAddresses: req.TargetAddresses,
+				TypeFilter:      req.TypeFilter,
+				Deobfuscate:     req.Deobfuscate,
+				Assertions:      req.Assertions,
+			})
+			if rErr != nil {
+				return analyzeRunOutcome{Err: rErr, HTTPStatus: http.StatusBadRequest}
+			}
+			rec, iErr := pg.InsertREAnalysisBundle(taskID, aid, "operator", bundle)
+			if iErr != nil {
+				return analyzeRunOutcome{Err: iErr, HTTPStatus: http.StatusInternalServerError}
+			}
+			extracted := make([]*re.Artifact, 0, len(bundle.Extracted))
+			for _, ex := range bundle.Extracted {
+				if len(ex.Data) == 0 {
+					continue
+				}
+				if _, _, pErr := blobs.Put(bytes.NewReader(ex.Data)); pErr != nil {
+					continue
+				}
+				if insp, iErr := re.InspectBytes(ex.Data, ex.Filename); iErr == nil {
+					if saved, sErr := pg.UpsertREArtifact(insp, taskID, "unpacked", bundle.Provider+"_unpack", nil); sErr == nil {
+						extracted = append(extracted, saved)
+					}
+				}
+			}
+			var nodeRef *int64
+			if req.IntentID > 0 {
+				v := req.IntentID
+				nodeRef = &v
+				if t != nil && t.Store != nil {
+					_ = t.Store.TouchIntentHeartbeat(req.IntentID)
+				}
+			}
+			actSummary := fmt.Sprintf("re_analyze(%s, artifact=%d): %d symbols, %d xrefs", bundle.Provider, aid, len(bundle.Symbols), len(bundle.Xrefs))
+			actDetail := actSummary
+			if len(rec.Summary) > 0 {
+				if sb, jErr := json.Marshal(rec.Summary); jErr == nil {
+					actDetail = actSummary + "\n" + string(sb)
+				}
+			}
+			act := s.emitTaskActivity(t, db.Activity{
+				NodeID:    nodeRef,
+				Worker:    worker,
+				Kind:      "tool_result",
+				Tool:      "re_analyze_" + bundle.Provider,
+				ToolUseID: newServerToolUseID("re_analyze"),
+				Summary:   actSummary,
+				Detail:    actDetail,
+				Metadata:  stampExecutionOrigin(nil, re.ExecOriginBackend),
+			})
+			return analyzeRunOutcome{
+				HTTPStatus: http.StatusCreated,
+				Payload: map[string]any{
+					"activity_id":         act.ID,
+					"analysis_record":     rec,
+					"symbols_imported":    len(bundle.Symbols),
+					"xrefs_imported":      len(bundle.Xrefs),
+					"extracted_artifacts": extracted,
+					"sharing_notice":      bundle.SharingNotice,
+				},
+			}
+		},
+	)
+
+	writeAccepted := func(joined bool) {
+		snap := job.snapshot()
+		msg := fmt.Sprintf(
+			"Static analysis %s on artifact #%d is running in the background as job %s (NOT cancelled on HTTP timeout). Poll GET %s until status=='completed' (or POST %s to stop).",
+			snap.Provider, aid, snap.JobID, snap.PollURL, snap.CancelURL,
+		)
+		if joined {
+			msg = fmt.Sprintf(
+				"A %s analysis job (%s) is already running for artifact #%d (elapsed %.1fs); joined existing job instead of launching a duplicate worker. Poll GET %s.",
+				snap.Provider, snap.JobID, aid, snap.ElapsedSeconds, snap.PollURL,
+			)
 		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"job_id":          snap.JobID,
+			"status":          snap.Status,
+			"already_running": joined,
+			"provider":        snap.Provider,
+			"artifact_id":     snap.ArtifactID,
+			"elapsed_seconds": snap.ElapsedSeconds,
+			"poll_url":        snap.PollURL,
+			"cancel_url":      snap.CancelURL,
+			"job":             snap,
+			"next_action":     msg,
+		})
 	}
-	actSummary := fmt.Sprintf("re_analyze(%s, artifact=%d): %d symbols, %d xrefs", bundle.Provider, aid, len(bundle.Symbols), len(bundle.Xrefs))
-	actDetail := actSummary
-	if len(rec.Summary) > 0 {
-		if sb, jErr := json.Marshal(rec.Summary); jErr == nil {
-			actDetail = actSummary + "\n" + string(sb)
+
+	if alreadyRunning || waitDur == 0 {
+		writeAccepted(alreadyRunning)
+		return
+	}
+
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+		job.mu.RLock()
+		status := job.status
+		errMsg := job.errMsg
+		httpSt := job.httpStatus
+		res := job.result
+		job.mu.RUnlock()
+		if status == "completed" {
+			writeJSON(w, http.StatusCreated, res)
+			return
 		}
+		if httpSt <= 0 {
+			httpSt = http.StatusBadRequest
+		}
+		writeErr(w, httpSt, errMsg)
+		return
+	case <-timer.C:
+		writeAccepted(false)
+		return
+	case <-r.Context().Done():
+		// Client disconnected — intentionally keep the detached background analysis alive so
+		// the next retry joins via already_running=true without losing IDA/Ghidra progress.
+		return
 	}
-	act := s.emitTaskActivity(t, db.Activity{
-		NodeID:    nodeRef,
-		Worker:    worker,
-		Kind:      "tool_result",
-		Tool:      "re_analyze_" + bundle.Provider,
-		ToolUseID: newServerToolUseID("re_analyze"),
-		Summary:   actSummary,
-		Detail:    actDetail,
-		Metadata:  stampExecutionOrigin(nil, re.ExecOriginBackend),
-	})
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"activity_id":         act.ID,
-		"analysis_record":     rec,
-		"symbols_imported":    len(bundle.Symbols),
-		"xrefs_imported":      len(bundle.Xrefs),
-		"extracted_artifacts": extracted,
-		"sharing_notice":      bundle.SharingNotice,
-	})
 }
 
 // reExtractArtifactArchive unpacks an authorized compressed archive artifact

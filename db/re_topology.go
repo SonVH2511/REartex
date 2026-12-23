@@ -2677,7 +2677,7 @@ FROM (
            ON ov.task_id = $3 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
     WHERE s.artifact_id = $1
     UNION ALL
-    SELECT 0::bigint AS id,
+    SELECT -(1000000000::bigint + ov.id) AS id,
            COALESCE(NULLIF(ov.kind, ''), 'function') AS kind,
            ov.name,
            ov.demangled_name,

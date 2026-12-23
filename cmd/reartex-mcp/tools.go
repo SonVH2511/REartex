@@ -912,16 +912,18 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_run_provider",
-			Description: "Run a REartex built-in static analysis provider (die, upx, llvm-objdump, ida, ghidra, kuna, jadx, dnspy, rizin) on an artifact and earn a backend_executed activity_id.",
+			Description: "Run a REartex built-in static analysis provider (die, upx, llvm-objdump, ida, ghidra, kuna, jadx, dnspy, rizin) on an artifact and earn a backend_executed activity_id. Long-running whole-binary analyses automatically promote to HTTP 202 background jobs (deduplicated per artifact+provider; poll with reartex_analyze_job).",
 			InputSchema: objSchema(map[string]any{
 				"task_id":          intProp("REartex task ID"),
 				"artifact_id":      intProp("Artifact ID"),
 				"provider":         enumProp("Static provider to run", "die", "upx", "llvm-objdump", "ida", "ghidra", "kuna", "jadx", "dnspy", "rizin"),
 				"start_address":    strProp("Optional start hex VA (for llvm-objdump or kuna)"),
 				"stop_address":     strProp("Optional stop hex VA (for llvm-objdump)"),
-				"target_addresses": strProp("Optional comma-separated hex VAs"),
+				"target_addresses": strProp("Optional comma-separated hex VAs (recommended on large rebuilt binaries to inspect patched functions without re-analyzing static libraries)"),
 				"deobfuscate":      strProp("Optional kuna --deobfuscate mode (auto | off | devirtualize)"),
 				"assertions":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional inline kuna --assert directives (e.g. 'jumptable 0x...'; @file paths disallowed)"},
+				"async":            boolProp("If true, return HTTP 202 immediately with job_id while analysis runs in background"),
+				"wait_seconds":     intProp("Optional sync wait window in seconds (1..300, default 120) before auto-promoting to HTTP 202 background job"),
 				"intent_id":        intProp("Optional intent node ID"),
 				"worker":           strProp("Worker label (default: external-brain)"),
 			}, "task_id", "artifact_id", "provider"),
@@ -940,10 +942,43 @@ func (s *MCPServer) registerTools() {
 				"intent_id":        argInt64(args, "intent_id"),
 				"worker":           argStr(args, "worker"),
 			}
+			if argBool(args, "async", false) {
+				payload["async"] = true
+			}
+			if ws := argInt64(args, "wait_seconds"); ws > 0 {
+				payload["wait_seconds"] = ws
+			}
 			if rawAsserts, ok := args["assertions"]; ok && rawAsserts != nil {
 				payload["assertions"] = rawAsserts
 			}
-			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/analyze", tid, aid), payload, 240*time.Second)
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/analyze", tid, aid), payload, 320*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_analyze_job",
+			Description: "List, poll, or cancel background static-provider analysis jobs (HTTP 202 jobs from reartex_run_provider).",
+			InputSchema: objSchema(map[string]any{
+				"task_id": intProp("REartex task ID"),
+				"job_id":  strProp("Optional job ID to inspect or cancel; omit to list recent analyze jobs for the task"),
+				"action":  enumProp("Operation: status (default) or cancel", "status", "cancel"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			jid := strings.TrimSpace(argStr(args, "job_id"))
+			action := strings.ToLower(strings.TrimSpace(argStr(args, "action")))
+			if jid == "" {
+				return s.callAPI(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%d/re/analyze/jobs", tid), nil, 15*time.Second)
+			}
+			if action == "cancel" {
+				return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/analyze/jobs/%s/cancel", tid, jid), map[string]any{}, 15*time.Second)
+			}
+			return s.callAPI(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%d/re/analyze/jobs/%s", tid, jid), nil, 15*time.Second)
 		},
 	})
 
