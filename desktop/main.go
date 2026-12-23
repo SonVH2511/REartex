@@ -30,7 +30,7 @@ import (
 var logoMarkSVG string
 
 // Source version from VERSION. build-desktop.ps1 overrides via -ldflags -X main.version=...
-var version = "1.5.0"
+var version = "1.6.0"
 
 const (
 	appTitle          = "REartex"
