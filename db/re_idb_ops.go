@@ -240,32 +240,15 @@ func (d *DB) UpsertRESymbolOverrideForTask(taskID, artifactID int64, sym re.Symb
 	if d == nil || taskID <= 0 || artifactID <= 0 || sym.VA == nil {
 		return nil, errors.New("invalid task_id, artifact_id, or nil VA")
 	}
-	_, err := d.Exec(`
-INSERT INTO re_task_symbol_overrides(
-    task_id, artifact_id, va, kind, name, demangled_name, section,
-    rva, file_offset, size, pseudocode, disasm, signature, confidence, source
-)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
-    kind           = CASE WHEN EXCLUDED.kind <> ''           THEN EXCLUDED.kind           ELSE re_task_symbol_overrides.kind END,
-    name           = CASE WHEN EXCLUDED.name <> ''           THEN EXCLUDED.name           ELSE re_task_symbol_overrides.name END,
-    demangled_name = CASE WHEN EXCLUDED.demangled_name <> '' THEN EXCLUDED.demangled_name ELSE re_task_symbol_overrides.demangled_name END,
-    section        = CASE WHEN EXCLUDED.section <> ''        THEN EXCLUDED.section        ELSE re_task_symbol_overrides.section END,
-    rva            = COALESCE(EXCLUDED.rva, re_task_symbol_overrides.rva),
-    file_offset    = COALESCE(EXCLUDED.file_offset, re_task_symbol_overrides.file_offset),
-    size           = CASE WHEN EXCLUDED.size > 0             THEN EXCLUDED.size           ELSE re_task_symbol_overrides.size END,
-    pseudocode     = CASE WHEN EXCLUDED.pseudocode <> ''     THEN EXCLUDED.pseudocode     ELSE re_task_symbol_overrides.pseudocode END,
-    disasm         = CASE WHEN EXCLUDED.disasm <> ''         THEN EXCLUDED.disasm         ELSE re_task_symbol_overrides.disasm END,
-    signature      = CASE WHEN EXCLUDED.signature <> ''      THEN EXCLUDED.signature      ELSE re_task_symbol_overrides.signature END,
-    confidence     = CASE WHEN EXCLUDED.confidence <> ''     THEN EXCLUDED.confidence     ELSE re_task_symbol_overrides.confidence END,
-    source         = CASE WHEN EXCLUDED.source <> ''         THEN EXCLUDED.source         ELSE re_task_symbol_overrides.source END`,
-		taskID, artifactID, int64(*sym.VA),
-		utf8Clean(sym.Kind), utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
-		uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset), int64(sym.Size),
-		utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
-		utf8Clean(sym.Confidence), utf8Clean(sym.Source),
-	)
+	tx, err := d.Begin()
 	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := upsertTaskSymbolOverrideTx(tx, taskID, artifactID, sym, ""); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	d.inventoryChanged(taskID)
@@ -287,18 +270,24 @@ func (d *DB) UpsertRESymbolFieldOverrideForTask(taskID, artifactID int64, va uin
 	if cleanName == "" && cleanSig == "" {
 		return nil
 	}
-	_, err := d.Exec(`
-INSERT INTO re_task_symbol_overrides(task_id, artifact_id, va, name, signature)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
-    name      = CASE WHEN EXCLUDED.name <> ''      THEN EXCLUDED.name      ELSE re_task_symbol_overrides.name END,
-    signature = CASE WHEN EXCLUDED.signature <> '' THEN EXCLUDED.signature ELSE re_task_symbol_overrides.signature END`,
-		taskID, artifactID, int64(va), cleanName, cleanSig,
-	)
-	if err == nil {
-		d.inventoryChanged(taskID)
+	tx, err := d.Begin()
+	if err != nil {
+		return err
 	}
-	return err
+	defer tx.Rollback()
+	vaCopy := va
+	if err := upsertTaskSymbolOverrideTx(tx, taskID, artifactID, re.Symbol{
+		VA:        &vaCopy,
+		Name:      cleanName,
+		Signature: cleanSig,
+	}, "analyst"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.inventoryChanged(taskID)
+	return nil
 }
 
 // ClearRESymbolFieldOverrideForTask clears name and/or signature override fields for a task VA,

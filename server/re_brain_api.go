@@ -1378,7 +1378,7 @@ func (s *Server) reRunPythonSolve(w http.ResponseWriter, r *http.Request) {
 		PrimaryBlob:       primaryPath,
 		ArtifactBlobs:     blobMap,
 		Timeout:           timeout,
-		NetworkPolicy:     t.REProfile.NetworkPolicy,
+		NetworkPolicy:     t.REProfile.Normalized().NetworkPolicy,
 		CheckpointKey:     req.CheckpointKey,
 		StartActivityID:   startAct.ID,
 	}, onComplete)

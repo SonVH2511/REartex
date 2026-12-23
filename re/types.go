@@ -92,8 +92,20 @@ func (p Profile) Normalized() Profile {
 	if out.Objective == ObjectiveMalwareDefense {
 		out.IncludeIOCs = true
 	}
-	if out.NetworkPolicy != "restricted" {
+	switch strings.ToLower(strings.TrimSpace(out.NetworkPolicy)) {
+	case "restricted":
+		out.NetworkPolicy = "restricted"
+	case "offline":
 		out.NetworkPolicy = "offline"
+	default:
+		// Malware analysis tasks default to "restricted" (passive non-executing Stage-N
+		// retrieval into ARTEX_EXTRACT_DIR + read-only TI/OSINT, while keeping 100%
+		// static/no-execution guards active). Other RE objectives stay "offline" by default.
+		if out.Objective == ObjectiveMalwareDefense || out.ReportTemplate == TemplateMalwareReport {
+			out.NetworkPolicy = "restricted"
+		} else {
+			out.NetworkPolicy = "offline"
+		}
 	}
 	if strings.TrimSpace(out.PreferredProvider) == "" {
 		out.PreferredProvider = "go-native"
@@ -587,6 +599,9 @@ type IDBMutateResponse struct {
 	SyncedToIDB   bool      `json:"synced_to_idb"`
 	SyncedCount   int       `json:"synced_count"`
 	TotalCount    int       `json:"total_count"`
+	BackendMode   string    `json:"backend_mode,omitempty"`
+	ElapsedMs     int64     `json:"elapsed_ms,omitempty"`
+	ActivityID    int64     `json:"activity_id,omitempty"`
 	IDBWarning    string    `json:"idb_warning,omitempty"`
 	Warnings      []string  `json:"warnings,omitempty"`
 	Symbols       []*Symbol `json:"symbols,omitempty"`

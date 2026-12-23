@@ -290,6 +290,16 @@ For a supported tool, **Test** checks the selected installation. **Apply** makes
 
 [![Tool Manager showing tool icons, tags, versions and configuration status](docs/images/reartex/tool-manager.png)](docs/images/reartex/tool-manager.png)
 
+### Python RE & deobfuscation packages
+
+Install the analytical solver, deobfuscation, devirtualization, and Word/image export stack into the Python 3 interpreter shown in **Tool Manager → Python**:
+
+```sh
+pip install -r requirements-re.txt
+```
+
+The manifest in [requirements-re.txt](requirements-re.txt) covers binary parsing and patching (`pefile`, `pyelftools`, `lief`, `capstone`, `keystone-engine`), CPU emulation (`unicorn`), symbolic/IR/MBA lifting (`z3-solver`, `triton-library`, `pyvex`, `angr`), cryptanalysis (`pycryptodome`, `sympy`, `gmpy2`, `python-flint`, `galois`), and report rendering (`python-docx`, `pymupdf`, `Pillow`). On Windows, you can also install Linux-only or WSL packages (such as `fpylll`, `sagemath`, `triton-library`, `keystone-engine`, `lief`, `angr`) inside WSL and select `wsl_python` or `sage` in **Tool Manager**.
+
 ## External agents
 
 ### Read a task through MCP

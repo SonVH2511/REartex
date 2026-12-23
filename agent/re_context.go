@@ -94,7 +94,7 @@ func IsCompressedArchiveArtifact(filename, format, blobPath string) (bool, strin
 // archive containers like .rar/.zip/.7z (die is allowed for container triage).
 func IsBinaryDisassemblerProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "ida", "llvm-objdump", "objdump", "ghidra", "rizin", "upx", "dnspy", "jadx":
+	case "ida", "llvm-objdump", "objdump", "ghidra", "rizin", "upx", "dnspy", "jadx", "kuna":
 		return true
 	default:
 		return false

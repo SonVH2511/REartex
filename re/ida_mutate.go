@@ -62,11 +62,13 @@ type IDBOpResult struct {
 }
 
 type idaMutateScriptResult struct {
-	Saved     bool          `json:"saved"`
-	SaveError string        `json:"save_error"`
-	Warnings  []string      `json:"warnings,omitempty"`
-	Results   []IDBOpResult `json:"results"`
-	Symbols   []Symbol      `json:"symbols"`
+	Saved       bool          `json:"saved"`
+	SaveError   string        `json:"save_error"`
+	Warnings    []string      `json:"warnings,omitempty"`
+	Results     []IDBOpResult `json:"results"`
+	Symbols     []Symbol      `json:"symbols"`
+	BackendMode string        `json:"backend_mode,omitempty"`
+	ElapsedMs   int64         `json:"elapsed_ms,omitempty"`
 }
 
 // ApplyIDBOps executes one or more IDA mutations against the cached .i64 database.
@@ -103,6 +105,15 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 		return nil, err
 	}
 	cleanIDAUnpackedFragments(workDir, workI64)
+
+	// Fast path: REartex-managed persistent headless idalib session (~20-50ms vs ~5-15s idat64 cold start).
+	if sessRes, sErr := tryApplyIDBOpsViaSession(ctx, baseDir, workDir, workI64, blobPath, taskID, ops, scriptDir); sErr == nil && sessRes != nil {
+		return sessRes, nil
+	}
+
+	// Fallback path: cold idat64 subprocess (ensure no stale idalib session remains for this overlay).
+	invalidateIDASessionByBaseDir(baseDir, taskID)
+	tStart := time.Now()
 
 	tmpDir, err := MkdirScratchForBlob(blobPath, "artex-ida-mut-*")
 	if err != nil {
@@ -158,6 +169,8 @@ func ApplyIDBOpsForTask(ctx context.Context, blobPath string, taskID int64, ops 
 	if err := json.Unmarshal(rawOut, &parsed); err != nil {
 		return nil, fmt.Errorf("parse IDA mutator JSON: %w", err)
 	}
+	parsed.BackendMode = "idat64_batch"
+	parsed.ElapsedMs = time.Since(tStart).Milliseconds()
 	if parsed.Saved {
 		if !isValidIDBFile(saveTmp) {
 			parsed.Saved = false
@@ -408,10 +421,16 @@ def apply_artex_edits():
 		case "define_type":
 			sb.WriteString(fmt.Sprintf("    ida_typeinf.parse_decls(ida_typeinf.get_idati(), %q, None, ida_typeinf.HTI_DCL); applied += 1\n", strings.TrimSpace(op.NewValue)))
 		case "set_num_format":
-			fnName := map[string]string{"char": "op_chr", "hex": "op_hex", "dec": "op_dec", "bin": "op_bin", "oct": "op_oct"}[strings.ToLower(strings.TrimSpace(op.NewValue))]
-			if fnName != "" && op.VA != 0 {
+			nv := strings.TrimSpace(op.NewValue)
+			low := strings.ToLower(nv)
+			if strings.HasPrefix(low, "enum:") && op.VA != 0 {
+				spec := strings.TrimSpace(nv[5:])
+				sb.WriteString(fmt.Sprintf("    _tid = ida_typeinf.get_named_type_tid(%q); (ida_bytes.op_enum(0x%X, 1, _tid, 0) if _tid != idc.BADADDR else None); applied += 1\n", spec, op.VA))
+			} else if fnName := map[string]string{"char": "op_chr", "hex": "op_hex", "dec": "op_dec", "bin": "op_bin", "oct": "op_oct"}[low]; fnName != "" && op.VA != 0 {
 				sb.WriteString(fmt.Sprintf("    ida_bytes.%s(0x%X, 1); applied += 1\n", fnName, op.VA))
 			}
+		case "idapython":
+			sb.WriteString(fmt.Sprintf("    # Recorded idapython mutation at 0x%X (%s)\n", op.VA, op.Note))
 		}
 	}
 

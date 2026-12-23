@@ -1755,7 +1755,15 @@ export const api = {
   reRunStaticProvider: (
     taskId: string,
     artifactId: number,
-    body: { provider: string; start_address?: string; stop_address?: string; type_filter?: string },
+    body: {
+      provider: string;
+      start_address?: string;
+      stop_address?: string;
+      target_addresses?: string;
+      type_filter?: string;
+      deobfuscate?: string;
+      assertions?: string[];
+    },
   ) =>
     post<{ analysis_record: REAnalysisRecord; symbols_imported: number; xrefs_imported: number; sharing_notice?: string }>(
       `/tasks/${encodeURIComponent(taskId)}/re/artifacts/${artifactId}/analyze`,

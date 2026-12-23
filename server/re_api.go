@@ -36,6 +36,9 @@ func (s *Server) registerRERoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tasks/{id}/re/artifacts/{aid}/idb/ops", s.reListIDBOps)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/idb/mutate", s.reMutateIDB)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/idb/ops/{opID}/revert", s.reRevertIDBOp)
+	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/idb/session/exec", s.reExecIDASession)
+	mux.HandleFunc("GET /api/tasks/{id}/re/idb/sessions", s.reListIDASessions)
+	mux.HandleFunc("DELETE /api/tasks/{id}/re/idb/sessions", s.reCloseTaskIDASessions)
 	mux.HandleFunc("GET /api/tasks/{id}/re/artifacts/{aid}/export/{kind}", s.reExportArtifact)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/import", s.reImportArtifactAnalysis)
 	mux.HandleFunc("POST /api/tasks/{id}/re/artifacts/{aid}/analyze", s.reRunStaticProvider)
@@ -50,7 +53,10 @@ func (s *Server) registerRERoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) reProviders(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"providers": re.DiagnoseEnvironment()})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers": re.DiagnoseEnvironment(),
+		"idalib":    re.IDALibRuntimeInfo(),
+	})
 }
 
 func (s *Server) resolveLiveTaskID(r *http.Request) (int64, *Task, bool) {
@@ -751,6 +757,7 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 			useTaskOverride := hasActiveOps || hasTaskOv || sym.ID <= 0
 
 			// 1. Lazy Hex-Rays pseudocode + IDA disasm hydration from task-private (or baseline) .i64
+			hydratedDB := false
 			canHydrate := sym.Kind == "function" && sym.Pseudocode == "" && re.HasCachedIDADatabaseForTask(blobPath, taskID)
 			pending = canHydrate && sym.ID > 0 && r.URL.Query().Get("view") == "preview"
 			if canHydrate && !pending {
@@ -765,11 +772,13 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 								Disasm:     hyd.Disasm,
 								Signature:  hyd.Signature,
 								Source:     hyd.Source,
+								Attrs:      hyd.Attrs,
 							})
 							hasTaskOv = true
 						} else {
 							_ = pg.HydrateRESymbol(aid, sym.ID, hyd.Pseudocode, hyd.Disasm, hyd.Signature, hyd.Source)
 						}
+						hydratedDB = true
 						if hyd.Pseudocode != "" {
 							sym.Pseudocode = hyd.Pseudocode
 						}
@@ -795,12 +804,13 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 					// A temporary LLVM preview must never replace IDA's listing in storage.
 					if !pending {
 						if sym.ID > 0 && !useTaskOverride {
-							_ = pg.HydrateRESymbol(aid, sym.ID, "", asmText, "", "")
+							_ = pg.HydrateRESymbol(aid, sym.ID, "", asmText, "", "llvm-objdump")
 						} else {
 							vaCopy := *sym.VA
-							_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: asmText})
+							_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: asmText, Source: "llvm-objdump"})
 							hasTaskOv = true
 						}
+						hydratedDB = true
 					}
 					sym.Disasm = asmText
 				}
@@ -816,7 +826,21 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 						} else {
 							_, _ = pg.Exec(`UPDATE re_symbols SET disasm = $1 WHERE artifact_id = $2 AND id = $3`, enriched, aid, sym.ID)
 						}
+						hydratedDB = true
 					}
+				}
+			}
+			// Reload persisted provenance (Source, Confidence, Attrs) so API metadata matches PG 1:1.
+			if hydratedDB && !pending {
+				var refreshed *re.Symbol
+				var rErr error
+				if sym.ID > 0 {
+					refreshed, rErr = pg.GetRESymbol(taskID, aid, sym.ID)
+				} else if sym.VA != nil {
+					refreshed, rErr = pg.GetRESymbolByVA(taskID, aid, *sym.VA)
+				}
+				if rErr == nil && refreshed != nil {
+					sym = refreshed
 				}
 			}
 		}
@@ -1022,13 +1046,15 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Provider        string `json:"provider"`
-		StartAddress    string `json:"start_address"`
-		StopAddress     string `json:"stop_address"`
-		TargetAddresses string `json:"target_addresses"`
-		TypeFilter      string `json:"type_filter"`
-		IntentID        int64  `json:"intent_id"`
-		Worker          string `json:"worker"`
+		Provider        string   `json:"provider"`
+		StartAddress    string   `json:"start_address"`
+		StopAddress     string   `json:"stop_address"`
+		TargetAddresses string   `json:"target_addresses"`
+		TypeFilter      string   `json:"type_filter"`
+		Deobfuscate     string   `json:"deobfuscate"`
+		Assertions      []string `json:"assertions"`
+		IntentID        int64    `json:"intent_id"`
+		Worker          string   `json:"worker"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
@@ -1062,6 +1088,8 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 		StopAddress:     req.StopAddress,
 		TargetAddresses: req.TargetAddresses,
 		TypeFilter:      req.TypeFilter,
+		Deobfuscate:     req.Deobfuscate,
+		Assertions:      req.Assertions,
 	})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

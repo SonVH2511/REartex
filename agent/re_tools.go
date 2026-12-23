@@ -54,6 +54,7 @@ func (t *ToolSet) REWorkerTools() []actool.CoreTool {
 		t.reAnnotate(),
 		t.reListAnnotations(),
 		t.reIDBApplyOps(),
+		t.reIDBSessionExec(),
 		t.reImportAnalysis(),
 		t.reExtractArchive(),
 		t.reRunStaticProvider(),
@@ -152,6 +153,7 @@ func (t *ToolSet) REMainAgentTools() []actool.CoreTool {
 		t.reAnnotate(),
 		t.reListAnnotations(),
 		t.reIDBApplyOps(),
+		t.reIDBSessionExec(),
 		t.reImportAnalysis(),
 		t.reExtractArchive(),
 		t.reRunStaticProvider(),
@@ -606,6 +608,7 @@ func (t *ToolSet) reGetSymbol() actool.CoreTool {
 						hasActiveOps, _ := t.reDB.HasActiveREIDBOps(t.taskID, artID)
 						hasTaskOv, _ := t.reDB.HasTaskSymbolOverride(t.taskID, artID, *sym.VA)
 						useTaskOverride := hasActiveOps || hasTaskOv || sym.ID <= 0
+						hydratedDB := false
 						if sym.Kind == "function" && sym.Pseudocode == "" && re.HasCachedIDADatabaseForTask(blobPath, t.taskID) {
 							if bundle, hErr := re.HydrateIDASymbolForTask(ctx, blobPath, t.taskID, am, *sym.VA); hErr == nil && len(bundle.Symbols) > 0 {
 								hyd := bundle.Symbols[0]
@@ -618,10 +621,12 @@ func (t *ToolSet) reGetSymbol() actool.CoreTool {
 											Disasm:     hyd.Disasm,
 											Signature:  hyd.Signature,
 											Source:     hyd.Source,
+											Attrs:      hyd.Attrs,
 										})
 									} else {
 										_ = t.reDB.HydrateRESymbol(artID, sym.ID, hyd.Pseudocode, hyd.Disasm, hyd.Signature, hyd.Source)
 									}
+									hydratedDB = true
 									if hyd.Pseudocode != "" {
 										sym.Pseudocode = hyd.Pseudocode
 									}
@@ -637,12 +642,25 @@ func (t *ToolSet) reGetSymbol() actool.CoreTool {
 						if sym.Disasm == "" && sym.Kind == "function" {
 							if asmText, dErr := re.DisassembleFunctionSlice(ctx, blobPath, *sym.VA, sym.Size); dErr == nil && asmText != "" {
 								if sym.ID > 0 && !useTaskOverride {
-									_ = t.reDB.HydrateRESymbol(artID, sym.ID, "", asmText, "", "")
+									_ = t.reDB.HydrateRESymbol(artID, sym.ID, "", asmText, "", "llvm-objdump")
 								} else {
 									vaCopy := *sym.VA
-									_, _ = t.reDB.UpsertRESymbolOverrideForTask(t.taskID, artID, re.Symbol{VA: &vaCopy, Disasm: asmText})
+									_, _ = t.reDB.UpsertRESymbolOverrideForTask(t.taskID, artID, re.Symbol{VA: &vaCopy, Disasm: asmText, Source: "llvm-objdump"})
 								}
+								hydratedDB = true
 								sym.Disasm = asmText
+							}
+						}
+						if hydratedDB {
+							var refreshed *re.Symbol
+							var rErr error
+							if sym.ID > 0 {
+								refreshed, rErr = t.reDB.GetRESymbol(t.taskID, artID, sym.ID)
+							} else if sym.VA != nil {
+								refreshed, rErr = t.reDB.GetRESymbolByVA(t.taskID, artID, *sym.VA)
+							}
+							if rErr == nil && refreshed != nil {
+								sym = refreshed
 							}
 						}
 						if sym.Disasm != "" && am != nil {
@@ -920,14 +938,20 @@ func (t *ToolSet) reImportAnalysis() actool.CoreTool {
 
 func (t *ToolSet) reRunStaticProvider() actool.CoreTool {
 	return rwTool("re_run_static_provider",
-		"Run an installed read-only static analysis engine against an authorized artifact. Choose by artifact format, installed providers (check re_diagnose_providers), existing indexed symbols/decompilation (check re_inspect_artifact first so you do not needlessly re-index), and the question: (1) Triage/Unpack: 'die' + 'upx'; (2) Quick Localized Disassembly (when you don't need full decompilation yet): 'llvm-objdump' (Intel syntax, pass start_address..stop_address or target_addresses='0x...'); (3) Whole-Binary Native Decompilation: 'ida' (caches .i64, Hex-Rays, lazy re_get_symbol) or 'ghidra' (valid both for standard PE/ELF/Mach-O binaries when IDA is unavailable or Ghidra is already indexed, and for game ROMs / exotic MCU/DSP architectures); (4) Managed/Mobile: 'jadx' for APK/DEX, 'dnspy' for .NET, 'rizin' as lightweight fallback. Never run disassemblers/decompilers directly on compressed archive containers (.rar/.zip/.7z/.tar/.gz) — extract first or inspect extracted child artifacts / existing imported symbols.",
+		"Run an installed read-only static analysis engine against an authorized artifact. Choose by artifact format, installed providers (check re_diagnose_providers), existing indexed symbols/decompilation (check re_inspect_artifact first so you do not needlessly re-index), and the question: (1) Triage/Unpack: 'die' + 'upx'; (2) Quick Localized Disassembly (when you don't need full decompilation yet): 'llvm-objdump' (Intel syntax, pass start_address..stop_address or target_addresses='0x...'); (3) Whole-Binary Native Decompilation: 'ida' (caches .i64, Hex-Rays, lazy re_get_symbol) or 'ghidra' (valid both for standard PE/ELF/Mach-O binaries when IDA is unavailable or Ghidra is already indexed, and for game ROMs / exotic MCU/DSP architectures); (4) Fast Targeted Decompilation & VM Devirtualization: 'kuna' (pass target_addresses='0x...' with optional deobfuscate='devirtualize' for VMProtect/Themida/Tigress or assertions=['jumptable 0x...'] for resolved indirect jumps; without target_addresses lists discovered functions); (5) Managed/Mobile: 'jadx' for APK/DEX, 'dnspy' for .NET, 'rizin' as lightweight fallback. Never run disassemblers/decompilers directly on compressed archive containers (.rar/.zip/.7z/.tar/.gz) — extract first or inspect extracted child artifacts / existing imported symbols.",
 		obj(map[string]any{
 			"artifact_id":      idp("task-authorized artifact_id from re_list_artifacts"),
-			"provider":         str("static analyzer ID: llvm-objdump (Intel-syntax slice) | ida (whole-binary .i64 + Hex-Rays) | ghidra (whole-binary PE/ELF/Mach-O when IDA is unavailable/already indexed, plus ROMs/exotic ISAs) | die | upx | jadx | dnspy | rizin"),
-			"target_addresses": str("optional comma-separated hex VAs/RVAs (e.g. '0x6af65c,0x5cba30') — requests specific VAs for 'llvm-objdump', or prioritizes/hydrates specific functions in 'ida'"),
-			"start_address":    str("optional hex start VA for 'llvm-objdump' (defaults stop_address to start + 0x400 if omitted)"),
+			"provider":         str("static analyzer ID: llvm-objdump (Intel-syntax slice) | ida (whole-binary .i64 + Hex-Rays) | ghidra (whole-binary PE/ELF/Mach-O when IDA is unavailable/already indexed, plus ROMs/exotic ISAs) | kuna (targeted decompile + Pushan VM devirtualization / assertions) | die | upx | jadx | dnspy | rizin"),
+			"target_addresses": str("optional comma-separated hex VAs/RVAs (e.g. '0x6af65c,0x5cba30') — requests specific VAs for 'llvm-objdump' or 'kuna', or prioritizes/hydrates specific functions in 'ida'"),
+			"start_address":    str("optional hex start VA for 'llvm-objdump' (defaults stop_address to start + 0x400 if omitted) or single target VA for 'kuna'"),
 			"stop_address":     str("optional hex stop VA for 'llvm-objdump'"),
 			"type_filter":      str("optional .NET type name filter (for dnspy)"),
+			"deobfuscate":      str("optional 'kuna' --deobfuscate mode: 'auto' | 'off' | 'devirtualize' (requires target_addresses when selecting techniques)"),
+			"assertions": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "optional inline 'kuna' --assert directives (e.g. 'jumptable 0x1000e9ab 0x1000e9c0 0x1000ea10', 'import 0x140010000 CreateFileW'); @file paths are disallowed",
+			},
 		}, "artifact_id", "provider"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if err := t.requireREStore(); err != nil {
@@ -943,6 +967,8 @@ func (t *ToolSet) reRunStaticProvider() actool.CoreTool {
 				StartAddress    string          `json:"start_address"`
 				StopAddress     string          `json:"stop_address"`
 				TypeFilter      string          `json:"type_filter"`
+				Deobfuscate     string          `json:"deobfuscate"`
+				Assertions      []string        `json:"assertions"`
 			}
 			_ = json.Unmarshal(in, &a)
 			artID := pid(a.ArtifactID)
@@ -970,6 +996,8 @@ func (t *ToolSet) reRunStaticProvider() actool.CoreTool {
 				StartAddress:    a.StartAddress,
 				StopAddress:     a.StopAddress,
 				TypeFilter:      a.TypeFilter,
+				Deobfuscate:     a.Deobfuscate,
+				Assertions:      a.Assertions,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -1077,10 +1105,10 @@ func (t *ToolSet) reExtractArchive() actool.CoreTool {
 
 func (t *ToolSet) rePythonSolve() actool.CoreTool {
 	return rwTool("re_python_solve",
-		"Execute an analytical Python 3 script against authorized task artifact blobs with automatic background promotion (check probed backend packages & alternate runtimes in task context or GET /api/tasks/{id}/re/solver-env: native python includes python-flint/galois/gmpy2/sympy/z3/scipy/unicorn/capstone when installed; pass runtime='sage' for sage --python with SageMath+fpylll BKZ/Coppersmith/Groebner or runtime='wsl_python' for WSL fpylll when available). With auto_promote enabled, a job still running after wait_seconds (default 30s) returns promoted=true and job_id. The execution timeout still applies. The script must save and restore its own state using ARTEX_CHECKPOINT_FILE. Poll promoted jobs via re_python_solve_status or stop cleanly via re_python_solve_cancel. Target binaries are never executed as host OS processes and payloads are never auto-loaded into memory. Env vars provided: ARTEX_ARTIFACT_PATH, ARTEX_ARTIFACTS_JSON, ARTEX_EXTRACT_DIR, ARTEX_CHECKPOINT_DIR, ARTEX_CHECKPOINT_FILE, ARTEX_SOLVER_RUNTIME, ARTEX_SOLVER_JOB_ID, and ARTEX_NETWORK_POLICY.",
+		"Execute an analytical Python 3 script against authorized task artifact blobs with automatic background promotion (check probed backend packages & alternate runtimes in task context or GET /api/tasks/{id}/re/solver-env: native python includes python-flint/galois/gmpy2/sympy/z3/scipy/unicorn/capstone/keystone/triton/pyvex/angr/lief/pefile/pyelftools when installed; pass runtime='sage' for sage --python with SageMath+fpylll BKZ/Coppersmith/Groebner or runtime='wsl_python' for WSL Linux Python with fpylll/angr/triton/keystone/lief when available). With auto_promote enabled, a job still running after wait_seconds (default 30s) returns promoted=true and job_id. The execution timeout still applies. The script must save and restore its own state using ARTEX_CHECKPOINT_FILE. Poll promoted jobs via re_python_solve_status or stop cleanly via re_python_solve_cancel. Target binaries are never executed as host OS processes and payloads are never auto-loaded into memory. Env vars provided: ARTEX_ARTIFACT_PATH, ARTEX_ARTIFACTS_JSON, ARTEX_EXTRACT_DIR, ARTEX_CHECKPOINT_DIR, ARTEX_CHECKPOINT_FILE, ARTEX_SOLVER_RUNTIME, ARTEX_SOLVER_JOB_ID, and ARTEX_NETWORK_POLICY.",
 		obj(map[string]any{
-			"script":          str("complete Python 3 solver / bounded Unicorn emulator / custom VM lifter / header-repair / decryptor script (when runtime='sage', runs under sage --python with standard Python 3 syntax)"),
-			"runtime":         str("optional solver runtime: 'python' (default) | 'sage' (SageMath + fpylll via sage --python) | 'wsl_python' (WSL Python with fpylll); check solver-env first"),
+			"script":          str("complete Python 3 solver / bounded Unicorn emulator / Triton symbolic & MBA simplifier / Keystone+LIEF binary patcher / custom VM lifter / header-repair / decryptor script (when runtime='sage', runs under sage --python with standard Python 3 syntax)"),
+			"runtime":         str("optional solver runtime: 'python' (default) | 'sage' (SageMath + fpylll via sage --python) | 'wsl_python' (WSL Linux Python with fpylll/angr/triton/keystone/lief); check solver-env first"),
 			"artifact_id":     idp("optional primary task-authorized artifact_id (sets ARTEX_ARTIFACT_PATH)"),
 			"wait_seconds":    intp("optional sync wait window in seconds before auto-promoting to a background job (default 30, max 180)"),
 			"timeout_seconds": intp("optional total execution timeout in seconds (default 600, max 3600)"),
@@ -1487,7 +1515,7 @@ func (t *ToolSet) reDiagnoseProviders() actool.CoreTool {
 
 func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 	return rwTool("re_idb_apply_ops",
-		"Apply a batch of real IDA Pro (.i64) edits directly to the cached database and undoable ledger: rename_symbol (also refreshes up to 50 callers), rename_lvar, retype_symbol, retype_lvar, define_type, set_num_format (char|hex|dec|bin|oct|default), set_comment (use target_name='L<n>' for Hex-Rays pseudocode line), patch_bytes, undefine, make_code, make_func, make_data, make_offset, make_string.",
+		"Apply a batch of real IDA Pro (.i64) edits via REartex's managed persistent headless idalib session (with idat64 fallback) and undoable ledger: rename_symbol (also refreshes up to 50 callers), rename_lvar, retype_symbol, retype_lvar, define_type (C struct/enum or '#til ntapi'), set_num_format (char|hex|dec|bin|oct|default|enum:<EnumOrConstantName>, e.g. 'enum:STATUS_ACCESS_VIOLATION', 'enum:PAGE_EXECUTE_READWRITE'), set_comment (use target_name='L<n>' for Hex-Rays pseudocode line), patch_bytes, undefine, make_code, make_func, make_data, make_offset, make_string.",
 		obj(map[string]any{
 			"artifact_id": idp("task-authorized artifact_id"),
 			"ops": map[string]any{
@@ -1500,7 +1528,7 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 						"va":          str("virtual address (hex, e.g. 0x5cba30; optional/0 for define_type)"),
 						"func_va":     str("owning function start VA (recommended for rename_lvar / retype_lvar / set_num_format / L<n> set_comment)"),
 						"target_name": str("local var name (rename_lvar/retype_lvar), 'L<n>' pseudocode line (set_comment), or literal value / 'L<n>' / 'L<n>:0x...' (set_num_format)"),
-						"new_value":   str("new name, C type declaration, format (char|hex|dec|bin|oct|default), or comment text"),
+						"new_value":   str("new name, C type declaration, format (char|hex|dec|bin|oct|default|enum:<EnumOrConstantName>), or comment text"),
 						"hex_bytes":   str("hex bytes for patch_bytes (e.g. '90 90')"),
 						"size":        intp("byte length for undefine (default 1)"),
 						"note":        str("brief rationale"),
@@ -1592,6 +1620,12 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 					if op.ByteLen <= 0 {
 						op.ByteLen = 1
 					}
+				} else if kind == "set_num_format" {
+					normFmt, valid := re.NormalizeIDBNumFormat(op.NewValue)
+					if !valid {
+						return actool.Errorf(fmt.Sprintf("set_num_format invalid new_value %q (expected char|hex|dec|bin|oct|default|enum:<EnumOrConstantName>)", op.NewValue)), nil
+					}
+					op.NewValue = normFmt
 				}
 				saved, iErr := t.reDB.InsertREIDBOp(op)
 				if iErr != nil {
@@ -1605,12 +1639,16 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 			syncedCount := 0
 			var warnings []string
 			refreshedCount := 0
+			var backendMode string
+			var elapsedMs int64
 			if blobPath != "" {
 				mutRes, mErr := re.ApplyIDBOpsForTask(ctx, blobPath, t.taskID, persisted, "")
 				if mErr != nil {
 					warnings = append(warnings, mErr.Error())
 				} else {
 					idbSaved = mutRes.Saved
+					backendMode = mutRes.BackendMode
+					elapsedMs = mutRes.ElapsedMs
 					if mutRes.SaveError != "" {
 						warnings = append(warnings, mutRes.SaveError)
 					} else if !mutRes.Saved {
@@ -1649,8 +1687,107 @@ func (t *ToolSet) reIDBApplyOps() actool.CoreTool {
 				"synced_count":      syncedCount,
 				"synced_to_i64":     synced,
 				"synced_to_idb":     synced,
+				"backend_mode":      backendMode,
+				"elapsed_ms":        elapsedMs,
 				"refreshed_symbols": refreshedCount,
 				"warning":           strings.Join(warnings, "; "),
+				"warnings":          warnings,
+			})
+		})
+}
+
+func (t *ToolSet) reIDBSessionExec() actool.CoreTool {
+	return rwTool("re_idb_session_exec",
+		"Execute bounded IDAPython directly inside REartex's managed persistent headless idalib session on the task's isolated .i64 overlay (~15-50ms warm). Use mutate=false (default) for fast read-only IDB queries (structs, types, xrefs, microcode, ctree) or mutate=true to apply advanced IDA/Hex-Rays edits, commit an atomic .i64 snapshot, record an audit op, and sync refreshed pseudocode/ASM for refresh_vas and modified functions. Pre-loaded helpers: ida_*, idautils, idc, idaapi, hexrays, image_base, refresh_va(ea), apply_enum(func_ea, target, enum_spec), ensure_standard_tils().",
+		obj(map[string]any{
+			"artifact_id": idp("task-authorized artifact_id"),
+			"script":      str("IDAPython script to execute (max 32 KiB)"),
+			"mutate":      boolp("set true to persist .i64 changes and refresh symbols in DB (default false)"),
+			"refresh_vas": map[string]any{"type": "array", "items": str("hex VA of function to re-decompile & sync after mutate=true")},
+			"note":        str("brief rationale"),
+			"timeout_sec": intp("timeout in seconds (default 30, max 90)"),
+		}, "artifact_id", "script"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if err := t.requireREStore(); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			var a struct {
+				ArtifactID json.RawMessage `json:"artifact_id"`
+				Script     string          `json:"script"`
+				Mutate     bool            `json:"mutate"`
+				RefreshVAs []string        `json:"refresh_vas"`
+				Note       string          `json:"note"`
+				TimeoutSec int             `json:"timeout_sec"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid args: " + err.Error()), nil
+			}
+			artID := pid(a.ArtifactID)
+			if artID <= 0 || strings.TrimSpace(a.Script) == "" {
+				return actool.Errorf("artifact_id and non-empty script are required"), nil
+			}
+			art, _, err := t.reDB.GetTaskArtifact(t.taskID, artID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if t.reBlobs == nil {
+				return actool.Errorf("artifact blob store unavailable"), nil
+			}
+			blobPath, err := t.reBlobs.BlobPath(art.SHA256)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			res, err := re.ExecIDASessionScriptForTask(ctx, blobPath, t.taskID, re.IDASessionExecRequest{
+				Script:     a.Script,
+				Mutate:     a.Mutate,
+				RefreshVAs: a.RefreshVAs,
+				Note:       a.Note,
+				TimeoutSec: a.TimeoutSec,
+			}, "")
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			refreshed := 0
+			var warnings []string
+			if a.Mutate {
+				var firstVA uint64
+				if len(res.Symbols) > 0 && res.Symbols[0].VA != nil {
+					firstVA = *res.Symbols[0].VA
+				}
+				_, _ = t.reDB.InsertREIDBOp(re.IDBOp{
+					TaskID:      t.taskID,
+					ArtifactID:  artID,
+					OpKind:      "idapython",
+					VA:          firstVA,
+					NewValue:    strings.TrimSpace(a.Script),
+					SyncedToIDB: res.OK && res.Saved,
+					Author:      "ai",
+					Note:        strings.TrimSpace(a.Note),
+				})
+				if res.SaveError != "" {
+					warnings = append(warnings, res.SaveError)
+				}
+				if res.OK && res.Saved {
+					for _, sym := range res.Symbols {
+						if _, uErr := t.reDB.UpsertRESymbolOverrideForTask(t.taskID, artID, sym); uErr == nil {
+							refreshed++
+						} else {
+							warnings = append(warnings, uErr.Error())
+						}
+					}
+				}
+			}
+			return jsonResult(map[string]any{
+				"ok":                res.OK,
+				"error":             res.Error,
+				"stdout":            res.Stdout,
+				"stderr":            res.Stderr,
+				"saved":             res.Saved,
+				"save_error":        res.SaveError,
+				"backend_mode":      res.BackendMode,
+				"ida_version":       res.IDAVersion,
+				"elapsed_ms":        res.ElapsedMs,
+				"refreshed_symbols": refreshed,
 				"warnings":          warnings,
 			})
 		})

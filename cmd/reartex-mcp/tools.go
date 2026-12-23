@@ -237,7 +237,7 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_solver_env",
-			Description: "Inspect truthfully probed Python packages (z3, unicorn, capstone, sympy, gmpy2, etc.) and isolation mode on the REartex backend.",
+			Description: "Inspect truthfully probed Python packages (z3, unicorn, capstone, keystone, triton, pyvex, angr, lief, pefile, pyelftools, sympy, gmpy2, etc.), alternate runtimes (sage, wsl_python), and isolation mode on the REartex backend.",
 			InputSchema: objSchema(map[string]any{
 				"task_id": intProp("REartex task ID"),
 				"refresh": boolProp("Force re-probe instead of cached result"),
@@ -548,7 +548,7 @@ func (s *MCPServer) registerTools() {
 			InputSchema: objSchema(map[string]any{
 				"task_id":         intProp("REartex task ID"),
 				"script":          strProp("Python source code to execute on backend (when runtime='sage', runs under sage --python with standard Python 3 syntax)"),
-				"runtime":         strProp("Optional solver runtime: python (default) | sage (SageMath+fpylll) | wsl_python (WSL fpylll)"),
+				"runtime":         strProp("Optional solver runtime: python (default) | sage (SageMath+fpylll) | wsl_python (WSL Linux Python w/ fpylll/angr/triton/keystone/lief)"),
 				"intent_id":       intProp("Optional intent node ID"),
 				"artifact_id":     intProp("Optional artifact ID (exposes ARTEX_ARTIFACT_PATH)"),
 				"wait_seconds":    intProp("Sync wait window before auto-promoting to background job (default: 30, max: 180)"),
@@ -598,7 +598,7 @@ func (s *MCPServer) registerTools() {
 			InputSchema: objSchema(map[string]any{
 				"task_id":            intProp("REartex task ID"),
 				"script":             strProp("Python source code (required unless resume_from_job_id is set)"),
-				"runtime":            strProp("Optional solver runtime: python (default) | sage (SageMath+fpylll) | wsl_python"),
+				"runtime":            strProp("Optional solver runtime: python (default) | sage (SageMath+fpylll) | wsl_python (WSL Linux Python)"),
 				"intent_id":          intProp("Optional intent node ID"),
 				"artifact_id":        intProp("Optional artifact ID"),
 				"timeout_seconds":    intProp("Timeout in seconds (default 600, max 3600)"),
@@ -912,14 +912,16 @@ func (s *MCPServer) registerTools() {
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
 			Name:        "reartex_run_provider",
-			Description: "Run a REartex built-in static analysis provider (die, upx, llvm-objdump, ida, ghidra, jadx, dnspy, rizin) on an artifact and earn a backend_executed activity_id.",
+			Description: "Run a REartex built-in static analysis provider (die, upx, llvm-objdump, ida, ghidra, kuna, jadx, dnspy, rizin) on an artifact and earn a backend_executed activity_id.",
 			InputSchema: objSchema(map[string]any{
 				"task_id":          intProp("REartex task ID"),
 				"artifact_id":      intProp("Artifact ID"),
-				"provider":         enumProp("Static provider to run", "die", "upx", "llvm-objdump", "ida", "ghidra", "jadx", "dnspy", "rizin"),
-				"start_address":    strProp("Optional start hex VA (for llvm-objdump)"),
+				"provider":         enumProp("Static provider to run", "die", "upx", "llvm-objdump", "ida", "ghidra", "kuna", "jadx", "dnspy", "rizin"),
+				"start_address":    strProp("Optional start hex VA (for llvm-objdump or kuna)"),
 				"stop_address":     strProp("Optional stop hex VA (for llvm-objdump)"),
 				"target_addresses": strProp("Optional comma-separated hex VAs"),
+				"deobfuscate":      strProp("Optional kuna --deobfuscate mode (auto | off | devirtualize)"),
+				"assertions":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional inline kuna --assert directives (e.g. 'jumptable 0x...'; @file paths disallowed)"},
 				"intent_id":        intProp("Optional intent node ID"),
 				"worker":           strProp("Worker label (default: external-brain)"),
 			}, "task_id", "artifact_id", "provider"),
@@ -934,10 +936,14 @@ func (s *MCPServer) registerTools() {
 				"start_address":    argStr(args, "start_address"),
 				"stop_address":     argStr(args, "stop_address"),
 				"target_addresses": argStr(args, "target_addresses"),
+				"deobfuscate":      argStr(args, "deobfuscate"),
 				"intent_id":        argInt64(args, "intent_id"),
 				"worker":           argStr(args, "worker"),
 			}
-			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/analyze", tid, aid), payload, 180*time.Second)
+			if rawAsserts, ok := args["assertions"]; ok && rawAsserts != nil {
+				payload["assertions"] = rawAsserts
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/analyze", tid, aid), payload, 240*time.Second)
 		},
 	})
 
@@ -1368,9 +1374,102 @@ func (s *MCPServer) registerReportIllustrations() {
 		"primary": codes, "secondary": codes, "primary_label": strProp("Meaning of the primary group"), "secondary_label": strProp("Required if secondary is given"),
 	}, "primary", "primary_label")
 	add("reartex_render_snippet", "Illustrate a verbatim passage in the referenced record. For src or claim use a recorded evidence link excerpt. Creates unapproved media.", "capture", map[string]any{
-		"snippet": strProp("Exact excerpt, 1–90 lines"), "language": enumProp("Display syntax", "text", "json", "http", "shell", "powershell"),
+		"snippet": strProp("Exact excerpt, 1–90 lines"), "language": enumProp("Display syntax", "text", "json", "http", "shell", "powershell", "asm", "hexdump", "llvm"),
 		"highlight_lines": map[string]any{"type": "array", "items": intProp("1-based line in the excerpt")},
 		"callouts":        map[string]any{"type": "array", "items": objSchema(map[string]any{"line": intProp("1-based line"), "label": strProp("Analyst note"), "tone": enumProp("Color", "blue", "amber", "red", "green")}, "line", "label")},
 		"theme":           enumProp("Palette", "light", "dark"), "auto_width": boolProp("Fit the excerpt"), "width_px": intProp("Frame width in CSS pixels"),
 	}, "snippet", "language")
+
+	// Managed persistent headless IDA (idalib) & IDB mutation tools (100% logged in REartex Sessions & re_idb_ops)
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_idb_apply_ops",
+			Description: "Apply undoable IDA Pro (.i64) edits via REartex's managed persistent headless idalib session (with idat64 fallback), automatically syncing refreshed Hex-Rays pseudocode/ASM to PostgreSQL and logging to Sessions. Supports rename_symbol, rename_lvar, retype_symbol, retype_lvar, define_type (C struct/enum or '#til ntapi'), set_num_format (char|hex|dec|bin|oct|default|enum:<EnumOrConstantName> like 'enum:STATUS_ACCESS_VIOLATION' or 'enum:PAGE_EXECUTE_READWRITE'), set_comment ('L<n>' for pseudocode line), patch_bytes, undefine, make_code, make_func, make_data, make_offset, make_string.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":     intProp("REartex task ID"),
+				"artifact_id": intProp("Artifact ID in this task"),
+				"compact":     boolProp("Omit bulky refreshed symbol bodies from HTTP reply (still saved to DB)"),
+				"author":      strProp("Optional author label (default: external-brain)"),
+				"ops": map[string]any{
+					"type":        "array",
+					"description": "Ordered batch of IDA edits (max 100)",
+					"items": objSchema(map[string]any{
+						"op_kind":     enumProp("Mutation kind", "rename_symbol", "rename_lvar", "retype_symbol", "retype_lvar", "define_type", "set_num_format", "set_comment", "patch_bytes", "undefine", "make_code", "make_func", "make_data", "make_offset", "make_string"),
+						"va":          strProp("Target virtual address (hex, e.g. 0x10009d05; optional/0 for define_type)"),
+						"func_va":     strProp("Owning function start VA (recommended for rename_lvar/retype_lvar/set_num_format/L<n> set_comment)"),
+						"target_name": strProp("Local variable name, 'L<n>' line, or literal value / 'L<n>:0x...' for set_num_format"),
+						"new_value":   strProp("New name, C type declaration, number format (e.g. 'hex', 'enum:STATUS_ACCESS_VIOLATION'), or comment"),
+						"hex_bytes":   strProp("Hex bytes for patch_bytes"),
+						"size":        intProp("Byte length for undefine/make_data/make_offset/make_string"),
+						"note":        strProp("Brief rationale"),
+					}, "op_kind"),
+				},
+			}, "task_id", "artifact_id", "ops"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid, aid := argInt64(args, "task_id"), argInt64(args, "artifact_id")
+			if tid <= 0 || aid <= 0 {
+				return "task_id and artifact_id are required", true
+			}
+			author := argStr(args, "author")
+			if author == "" {
+				author = "external-brain"
+			}
+			payload := map[string]any{
+				"ops":     args["ops"],
+				"author":  author,
+				"compact": argBool(args, "compact", true),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/idb/mutate", tid, aid), payload, 90*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_idb_session_exec",
+			Description: "Execute bounded IDAPython directly inside REartex's managed persistent headless idalib session for a task's isolated .i64 overlay (~15-50ms warm). Every call is recorded in REartex Sessions (backend_executed); when mutate=true, commits an atomic .i64 snapshot, logs an idapython audit op, and syncs refreshed Hex-Rays pseudocode/ASM for refresh_vas and modified functions into PostgreSQL. Pre-loaded helpers: ida_*, idautils, idc, idaapi, hexrays, image_base, refresh_va(ea), apply_enum(func_ea, target, enum_spec), ensure_standard_tils().",
+			InputSchema: objSchema(map[string]any{
+				"task_id":     intProp("REartex task ID"),
+				"artifact_id": intProp("Artifact ID in this task"),
+				"script":      strProp("IDAPython script to execute (max 32 KiB)"),
+				"mutate":      boolProp("Set true to persist .i64 mutations and refresh touched symbols in DB (default: false read-only inspection)"),
+				"refresh_vas": map[string]any{"type": "array", "items": strProp("Function VAs (hex) to re-decompile and sync after mutate=true")},
+				"note":        strProp("Brief rationale logged in Sessions and IDB ledger"),
+				"timeout_sec": intProp("Timeout in seconds (default 30, max 90)"),
+				"compact":     boolProp("Omit refreshed symbol pseudocode/disasm from reply (still synced to DB)"),
+			}, "task_id", "artifact_id", "script"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid, aid := argInt64(args, "task_id"), argInt64(args, "artifact_id")
+			if tid <= 0 || aid <= 0 {
+				return "task_id and artifact_id are required", true
+			}
+			payload := map[string]any{
+				"script":      argStr(args, "script"),
+				"mutate":      argBool(args, "mutate", false),
+				"refresh_vas": args["refresh_vas"],
+				"note":        argStr(args, "note"),
+				"timeout_sec": argInt64(args, "timeout_sec"),
+				"compact":     argBool(args, "compact", true),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/idb/session/exec", tid, aid), payload, 100*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
+			Name:        "reartex_idb_sessions",
+			Description: "Inspect active REartex-managed persistent headless idalib sessions and runtime status for a task.",
+			InputSchema: objSchema(map[string]any{
+				"task_id": intProp("REartex task ID"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			return s.callAPI(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%d/re/idb/sessions", tid), nil, 15*time.Second)
+		},
+	})
 }

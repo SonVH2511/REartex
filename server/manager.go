@@ -1044,6 +1044,7 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	re.CloseAllIDASessions()
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
@@ -1168,6 +1169,9 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	// planning round (edge or heartbeat) already respects the new value.
 	task.PlanQuietMode = updated.PlanQuietMode
 	task.targetGate.Store(updated.TargetGate)
+	if patch.REProfile != nil {
+		task.REProfile = updated.REProfile
+	}
 	return task, nil
 }
 
@@ -1774,9 +1778,11 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		return result, err
 	}
 	if registered == nil {
+		re.InvalidateIDASessionsForTask(n)
 		m.forgetTask(id, n)
 		return result, nil
 	}
+	re.InvalidateIDASessionsForTask(n)
 
 	var fileStage *taskFileDeleteStage
 	if opts.DeleteFiles {

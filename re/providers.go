@@ -63,7 +63,11 @@ func ToolRoots() []string {
 			add(part)
 		}
 	}
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS == "windows" {
+		add(`D:\Tools`)
+		add(`C:\Tools`)
+		add(`C:\Program Files\LLVM\bin`)
+	} else {
 		add("/opt/tools")
 		add("/usr/local/bin")
 	}
@@ -189,6 +193,11 @@ func detectProvider(id string) (string, bool) {
 			[]string{"idat64", "idat64.exe", "idat", "idat.exe"},
 			[]string{"ida*/idat64.exe", "ida*/idat.exe", "ida*/idat64", "ida*/idat"})
 		return p, p != ""
+	case "kuna":
+		p := findToolBinary("KUNA_DIR",
+			[]string{"kuna", "kuna.exe"},
+			[]string{"kuna/kuna.exe", "kuna/kuna", "kuna*/kuna.exe", "kuna*/kuna"})
+		return p, p != ""
 	default:
 		return "", false
 	}
@@ -211,7 +220,7 @@ func DiagnoseEnvironment() []ProviderDiagnostic {
 	// Primary Native Decompiler: IDA Pro + Hex-Rays Headless (BYO local install — preferred over Ghidra!)
 	idaPath, idaOK := FindProviderBinary("ida")
 	idaStatus := ProviderConfigNotice
-	idaRem := "Set IDA_DIR or place IDA under ARTEX_TOOLS_DIR, or import JSON via re_import_analysis."
+	idaRem := "Set IDA_DIR or place IDA under ARTEX_TOOLS_DIR (e.g. <ARTEX_TOOLS_DIR>/ida), or import JSON via re_import_analysis."
 	if idaOK {
 		idaStatus = ProviderHealthy
 		idaRem = ""
@@ -253,6 +262,7 @@ func DiagnoseEnvironment() []ProviderDiagnostic {
 		license       string
 		hint          string
 	}{
+		{"kuna", "Kuna Static Decompiler & Devirtualizer (Pushan)", "native", []string{"functions", "decompile", "devirtualize", "vm-devirt", "assertions"}, "Apache-2.0 (Noelo-Lab/kuna CLI with Pushan devirtualizer; read-only subprocess boundary).", "kuna"},
 		{"rizin", "Rizin / Radare2 Static CLI", "native", []string{"functions", "disasm", "xrefs", "strings"}, "LGPL-3.0 (subprocess/JSON import boundary only).", "rizin"},
 		{"llvm-binutils", "LLVM / Binutils Disassembler", "native", []string{"disasm", "symbols", "relocations"}, "Apache-2.0 / GPL-3.0 CLI boundary.", "llvm-objdump"},
 		{"die", "Detect It Easy (DIE) Static Scanner", "metadata", []string{"packers", "compilers", "linkers", "protectors", "heuristics"}, "MIT (horsicq Detect-It-Easy CLI).", "diec"},

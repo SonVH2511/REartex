@@ -315,7 +315,7 @@ func (s *Server) launchPythonSolveJob(
 		PrimaryBlob:       primaryPath,
 		ArtifactBlobs:     blobMap,
 		Timeout:           timeout,
-		NetworkPolicy:     t.REProfile.NetworkPolicy,
+		NetworkPolicy:     t.REProfile.Normalized().NetworkPolicy,
 		CheckpointKey:     checkpointKey,
 		ResumeFromJobID:   resumeFromJobID,
 	}, cb)

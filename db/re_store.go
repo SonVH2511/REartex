@@ -76,17 +76,15 @@ RETURNING id, created_at`,
 	_ = tx.QueryRow(`SELECT count(*) FROM re_symbols WHERE artifact_id=$1 AND analysis_id IS NULL`, art.ID).Scan(&existingSyms)
 	if existingSyms == 0 && len(res.Symbols) > 0 {
 		for _, sym := range res.Symbols {
-			attrsJSON, _ := json.Marshal(sym.Attrs)
-			if len(attrsJSON) == 0 || string(attrsJSON) == "null" {
-				attrsJSON = []byte("{}")
-			}
+			stampNewSymbolProvenance(&sym, 0, "go-native")
+			attrsJSON := marshalSymbolAttrs(sym.Attrs)
 			_, err := tx.Exec(`
 INSERT INTO re_symbols(artifact_id, kind, name, demangled_name, section, va, rva, file_offset, size, pseudocode, disasm, signature, confidence, source, attrs)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 				art.ID, sym.Kind, utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
 				uint64PtrToNullInt64(sym.VA), uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset),
 				int64(sym.Size), utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
-				nzDefault(sym.Confidence, re.ConfidenceObserved), nzDefault(sym.Source, "go-native"), string(attrsJSON),
+				nzDefault(sym.Confidence, re.ConfidenceObserved), nzDefault(sym.Source, "go-native"), attrsJSON,
 			)
 			if err != nil {
 				return nil, err
@@ -268,38 +266,84 @@ ORDER BY CASE WHEN kind = 'function' THEN 0 ELSE 1 END, id ASC`, artifactID)
 		_ = fnRows.Close()
 	}
 
+	// Load only existing rows that collide by VA with incoming function symbols so
+	// provenance, analysis_id, confidence, and provider attrs merge cleanly without
+	// scanning unrelated pseudocode bodies on large artifacts.
+	collidingIDs := make([]int64, 0)
+	seenCollide := make(map[int64]bool)
+	for _, sym := range bundle.Symbols {
+		kind := nzDefault(sym.Kind, "function")
+		if kind == "function" && sym.VA != nil {
+			if existID, ok := existingByVA[*sym.VA]; ok && !seenCollide[existID] {
+				seenCollide[existID] = true
+				collidingIDs = append(collidingIDs, existID)
+			}
+		}
+	}
+	existingRows := make(map[int64]re.Symbol, len(collidingIDs))
+	if len(collidingIDs) > 0 {
+		erows, eErr := tx.Query(`
+SELECT id, artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size,
+       pseudocode, disasm, signature, confidence, source, attrs
+FROM re_symbols
+WHERE id = ANY($1)
+FOR UPDATE`, collidingIDs)
+		if eErr != nil {
+			return nil, eErr
+		}
+		for erows.Next() {
+			s, sErr := scanRESymbol(erows)
+			if sErr != nil {
+				_ = erows.Close()
+				return nil, sErr
+			}
+			existingRows[s.ID] = s
+		}
+		if err := erows.Err(); err != nil {
+			_ = erows.Close()
+			return nil, err
+		}
+		_ = erows.Close()
+	}
+
 	var toInsert []re.Symbol
 	for _, sym := range bundle.Symbols {
 		kind := nzDefault(sym.Kind, "function")
 		if kind == "function" && sym.VA != nil {
 			if existID, ok := existingByVA[*sym.VA]; ok {
-				if _, err := tx.Exec(`
+				if baseRow, found := existingRows[existID]; found {
+					merged := mergeSharedSymbol(baseRow, sym, rec.ID, rec.Provider)
+					if _, err := tx.Exec(`
 UPDATE re_symbols SET
     analysis_id    = $1,
-    kind           = 'function',
-    name           = CASE WHEN re_symbols.name = '' OR re_symbols.name LIKE 'sub_%' OR re_symbols.name LIKE 'fcn_%' OR re_symbols.name LIKE 'unwind_%' OR re_symbols.name LIKE 'fn_%' THEN $2 ELSE re_symbols.name END,
-    demangled_name = COALESCE(NULLIF($3, ''), re_symbols.demangled_name),
-    section        = COALESCE(NULLIF($4, ''), re_symbols.section),
-    rva            = COALESCE($5, re_symbols.rva),
-    file_offset    = COALESCE($6, re_symbols.file_offset),
-    size           = CASE WHEN $7 > 0 THEN $7 ELSE re_symbols.size END,
-    pseudocode     = COALESCE(NULLIF($8, ''), re_symbols.pseudocode),
-    disasm         = COALESCE(NULLIF($9, ''), re_symbols.disasm),
-    signature      = COALESCE(NULLIF($10, ''), re_symbols.signature),
-    confidence     = $11,
-    source         = $12
-WHERE id = $13`,
-					rec.ID, utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
-					uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset), int64(sym.Size),
-					utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
-					nzDefault(sym.Confidence, re.ConfidenceObserved), utf8Clean(nzDefault(sym.Source, rec.Provider)),
-					existID,
-				); err != nil {
-					return nil, err
+    kind           = $2,
+    name           = $3,
+    demangled_name = $4,
+    section        = $5,
+    rva            = $6,
+    file_offset    = $7,
+    size           = $8,
+    pseudocode     = $9,
+    disasm         = $10,
+    signature      = $11,
+    confidence     = $12,
+    source         = $13,
+    attrs          = $14
+WHERE id = $15`,
+						merged.AnalysisID, utf8Clean(merged.Kind), utf8Clean(merged.Name), utf8Clean(merged.DemangledName),
+						utf8Clean(merged.Section), uint64PtrToNullInt64(merged.RVA), uint64PtrToNullInt64(merged.FileOffset),
+						int64(merged.Size), utf8Clean(merged.Pseudocode), utf8Clean(merged.Disasm), utf8Clean(merged.Signature),
+						nzDefault(merged.Confidence, re.ConfidenceObserved), utf8Clean(nzDefault(merged.Source, rec.Provider)),
+						marshalSymbolAttrs(merged.Attrs), existID,
+					); err != nil {
+						return nil, err
+					}
+					existingRows[existID] = merged
+					continue
 				}
-				continue
 			}
 		}
+		stampNewSymbolProvenance(&sym, rec.ID, rec.Provider)
 		toInsert = append(toInsert, sym)
 	}
 
@@ -322,15 +366,11 @@ WHERE id = $13`,
 			fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
 				base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8,
 				base+9, base+10, base+11, base+12, base+13, base+14, base+15, base+16)
-			attrsJSON, _ := json.Marshal(sym.Attrs)
-			if len(attrsJSON) == 0 || string(attrsJSON) == "null" {
-				attrsJSON = []byte("{}")
-			}
 			args = append(args,
 				artifactID, rec.ID, nzDefault(sym.Kind, "function"), utf8Clean(sym.Name), utf8Clean(sym.DemangledName),
 				utf8Clean(sym.Section), uint64PtrToNullInt64(sym.VA), uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset),
 				int64(sym.Size), utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
-				nzDefault(sym.Confidence, re.ConfidenceObserved), utf8Clean(nzDefault(sym.Source, rec.Provider)), string(attrsJSON),
+				nzDefault(sym.Confidence, re.ConfidenceObserved), utf8Clean(nzDefault(sym.Source, rec.Provider)), marshalSymbolAttrs(sym.Attrs),
 			)
 		}
 		if _, err := tx.Exec(sb.String(), args...); err != nil {
@@ -553,31 +593,14 @@ RETURNING id, created_at`,
 		if sym.VA == nil {
 			continue
 		}
-		if _, err := tx.Exec(`
-INSERT INTO re_task_symbol_overrides(
-    task_id, artifact_id, va, kind, name, demangled_name, section,
-    rva, file_offset, size, pseudocode, disasm, signature, confidence, source
-)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
-    kind           = CASE WHEN EXCLUDED.kind <> ''           THEN EXCLUDED.kind           ELSE re_task_symbol_overrides.kind END,
-    name           = CASE WHEN EXCLUDED.name <> ''           THEN EXCLUDED.name           ELSE re_task_symbol_overrides.name END,
-    demangled_name = CASE WHEN EXCLUDED.demangled_name <> '' THEN EXCLUDED.demangled_name ELSE re_task_symbol_overrides.demangled_name END,
-    section        = CASE WHEN EXCLUDED.section <> ''        THEN EXCLUDED.section        ELSE re_task_symbol_overrides.section END,
-    rva            = COALESCE(EXCLUDED.rva, re_task_symbol_overrides.rva),
-    file_offset    = COALESCE(EXCLUDED.file_offset, re_task_symbol_overrides.file_offset),
-    size           = CASE WHEN EXCLUDED.size > 0             THEN EXCLUDED.size           ELSE re_task_symbol_overrides.size END,
-    pseudocode     = CASE WHEN EXCLUDED.pseudocode <> ''     THEN EXCLUDED.pseudocode     ELSE re_task_symbol_overrides.pseudocode END,
-    disasm         = CASE WHEN EXCLUDED.disasm <> ''         THEN EXCLUDED.disasm         ELSE re_task_symbol_overrides.disasm END,
-    signature      = CASE WHEN EXCLUDED.signature <> ''      THEN EXCLUDED.signature      ELSE re_task_symbol_overrides.signature END,
-    confidence     = CASE WHEN EXCLUDED.confidence <> ''     THEN EXCLUDED.confidence     ELSE re_task_symbol_overrides.confidence END,
-    source         = CASE WHEN EXCLUDED.source <> ''         THEN EXCLUDED.source         ELSE re_task_symbol_overrides.source END`,
-			taskID, artifactID, int64(*sym.VA),
-			utf8Clean(nzDefault(sym.Kind, "function")), utf8Clean(sym.Name), utf8Clean(sym.DemangledName), utf8Clean(sym.Section),
-			uint64PtrToNullInt64(sym.RVA), uint64PtrToNullInt64(sym.FileOffset), int64(sym.Size),
-			utf8Clean(sym.Pseudocode), utf8Clean(sym.Disasm), utf8Clean(sym.Signature),
-			utf8Clean(nzDefault(sym.Confidence, re.ConfidenceObserved)), utf8Clean(nzDefault(sym.Source, rec.Provider)),
-		); err != nil {
+		symCopy := sym
+		if strings.TrimSpace(symCopy.Kind) == "" {
+			symCopy.Kind = "function"
+		}
+		if strings.TrimSpace(symCopy.Confidence) == "" {
+			symCopy.Confidence = re.ConfidenceObserved
+		}
+		if err := upsertTaskSymbolOverrideTx(tx, taskID, artifactID, symCopy, rec.Provider); err != nil {
 			return nil, err
 		}
 	}
@@ -634,46 +657,59 @@ func (d *DB) ListRESymbols(taskID, artifactID int64, kind, query string, limit i
 		qPattern = "%" + strings.ToLower(strings.TrimSpace(query)) + "%"
 	}
 	rows, err := d.Query(`
-SELECT id, artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size,
-       pseudocode, disasm, signature, confidence, source, attrs
+SELECT has_base, b_id, b_artifact_id, b_analysis_id, b_kind, b_name, b_demangled_name, b_section,
+       b_va, b_rva, b_file_offset, b_size, b_pseudocode, b_disasm, b_signature, b_confidence, b_source, b_attrs,
+       has_ov, o_kind, o_name, o_demangled_name, o_section,
+       o_va, o_rva, o_file_offset, o_size, o_pseudocode, o_disasm, o_signature, o_confidence, o_source, o_attrs
 FROM (
-    SELECT s.id, s.artifact_id, s.analysis_id,
-           COALESCE(NULLIF(ov.kind, ''), s.kind) AS kind,
-           COALESCE(NULLIF(ov.name, ''), s.name) AS name,
-           COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name) AS demangled_name,
-           COALESCE(NULLIF(ov.section, ''), s.section) AS section,
-           s.va,
-           COALESCE(ov.rva, s.rva) AS rva,
-           COALESCE(ov.file_offset, s.file_offset) AS file_offset,
-           CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END AS size,
-           COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) AS pseudocode,
-           COALESCE(NULLIF(ov.disasm, ''), s.disasm) AS disasm,
-           COALESCE(NULLIF(ov.signature, ''), s.signature) AS signature,
-           COALESCE(NULLIF(ov.confidence, ''), s.confidence) AS confidence,
-           COALESCE(NULLIF(ov.source, ''), s.source) AS source,
-           s.attrs
+    SELECT true AS has_base,
+           s.id AS b_id, s.artifact_id AS b_artifact_id, s.analysis_id AS b_analysis_id,
+           s.kind AS b_kind, s.name AS b_name, s.demangled_name AS b_demangled_name, s.section AS b_section,
+           s.va AS b_va, s.rva AS b_rva, s.file_offset AS b_file_offset, s.size AS b_size,
+           s.pseudocode AS b_pseudocode, s.disasm AS b_disasm, s.signature AS b_signature,
+           s.confidence AS b_confidence, s.source AS b_source, s.attrs AS b_attrs,
+           (ov.va IS NOT NULL) AS has_ov,
+           COALESCE(ov.kind, '') AS o_kind, COALESCE(ov.name, '') AS o_name,
+           COALESCE(ov.demangled_name, '') AS o_demangled_name, COALESCE(ov.section, '') AS o_section,
+           ov.va AS o_va, ov.rva AS o_rva, ov.file_offset AS o_file_offset, COALESCE(ov.size, 0) AS o_size,
+           COALESCE(ov.pseudocode, '') AS o_pseudocode, COALESCE(ov.disasm, '') AS o_disasm,
+           COALESCE(ov.signature, '') AS o_signature, COALESCE(ov.confidence, '') AS o_confidence,
+           COALESCE(ov.source, '') AS o_source, COALESCE(ov.attrs, '{}'::jsonb) AS o_attrs,
+           COALESCE(NULLIF(ov.kind, ''), s.kind) AS eff_kind,
+           COALESCE(NULLIF(ov.name, ''), s.name) AS eff_name,
+           COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name) AS eff_demangled_name,
+           s.va AS eff_va
     FROM re_symbols s
     LEFT JOIN re_task_symbol_overrides ov
            ON ov.task_id = $5 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
     WHERE s.artifact_id = $1
     UNION ALL
-    SELECT 0::bigint AS id, ov.artifact_id, NULL::bigint AS analysis_id,
-           COALESCE(NULLIF(ov.kind, ''), 'function') AS kind,
-           ov.name, ov.demangled_name, ov.section,
-           ov.va, ov.rva, ov.file_offset, ov.size,
-           ov.pseudocode, ov.disasm, ov.signature,
-           COALESCE(NULLIF(ov.confidence, ''), 'observed') AS confidence,
-           COALESCE(NULLIF(ov.source, ''), 'ida') AS source,
-           '{}'::jsonb AS attrs
+    SELECT false AS has_base,
+           0::bigint AS b_id, ov.artifact_id AS b_artifact_id, NULL::bigint AS b_analysis_id,
+           '' AS b_kind, '' AS b_name, '' AS b_demangled_name, '' AS b_section,
+           NULL::bigint AS b_va, NULL::bigint AS b_rva, NULL::bigint AS b_file_offset, 0::bigint AS b_size,
+           '' AS b_pseudocode, '' AS b_disasm, '' AS b_signature,
+           '' AS b_confidence, '' AS b_source, '{}'::jsonb AS b_attrs,
+           true AS has_ov,
+           ov.kind AS o_kind, ov.name AS o_name,
+           ov.demangled_name AS o_demangled_name, ov.section AS o_section,
+           ov.va AS o_va, ov.rva AS o_rva, ov.file_offset AS o_file_offset, ov.size AS o_size,
+           ov.pseudocode AS o_pseudocode, ov.disasm AS o_disasm,
+           ov.signature AS o_signature, ov.confidence AS o_confidence,
+           ov.source AS o_source, COALESCE(ov.attrs, '{}'::jsonb) AS o_attrs,
+           COALESCE(NULLIF(ov.kind, ''), 'function') AS eff_kind,
+           ov.name AS eff_name,
+           ov.demangled_name AS eff_demangled_name,
+           ov.va AS eff_va
     FROM re_task_symbol_overrides ov
     WHERE ov.task_id = $5 AND ov.artifact_id = $1
       AND NOT EXISTS (
         SELECT 1 FROM re_symbols s2 WHERE s2.artifact_id = ov.artifact_id AND s2.va = ov.va
       )
 ) merged
-WHERE ($2 = '' OR kind = $2)
-  AND ($3 = '%' OR LOWER(name) LIKE $3 OR LOWER(demangled_name) LIKE $3)
-ORDER BY va ASC NULLS LAST, id ASC
+WHERE ($2 = '' OR eff_kind = $2)
+  AND ($3 = '%' OR LOWER(eff_name) LIKE $3 OR LOWER(eff_demangled_name) LIKE $3)
+ORDER BY eff_va ASC NULLS LAST, b_id ASC
 LIMIT $4`, artifactID, strings.TrimSpace(kind), qPattern, limit, taskID)
 	if err != nil {
 		return nil, err
@@ -681,7 +717,7 @@ LIMIT $4`, artifactID, strings.TrimSpace(kind), qPattern, limit, taskID)
 	defer rows.Close()
 	out := []re.Symbol{}
 	for rows.Next() {
-		s, err := scanRESymbol(rows)
+		s, err := scanMergedRESymbol(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -696,22 +732,19 @@ func (d *DB) GetRESymbol(taskID, artifactID, symbolID int64) (*re.Symbol, error)
 	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
 		return nil, err
 	}
-	s, err := scanRESymbol(d.QueryRow(`
-SELECT s.id, s.artifact_id, s.analysis_id,
-       COALESCE(NULLIF(ov.kind, ''), s.kind),
-       COALESCE(NULLIF(ov.name, ''), s.name),
-       COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name),
-       COALESCE(NULLIF(ov.section, ''), s.section),
-       s.va,
-       COALESCE(ov.rva, s.rva),
-       COALESCE(ov.file_offset, s.file_offset),
-       CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END,
-       COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode),
-       COALESCE(NULLIF(ov.disasm, ''), s.disasm),
-       COALESCE(NULLIF(ov.signature, ''), s.signature),
-       COALESCE(NULLIF(ov.confidence, ''), s.confidence),
-       COALESCE(NULLIF(ov.source, ''), s.source),
-       s.attrs
+	s, err := scanMergedRESymbol(d.QueryRow(`
+SELECT true AS has_base,
+       s.id, s.artifact_id, s.analysis_id,
+       s.kind, s.name, s.demangled_name, s.section,
+       s.va, s.rva, s.file_offset, s.size,
+       s.pseudocode, s.disasm, s.signature, s.confidence, s.source, s.attrs,
+       (ov.va IS NOT NULL) AS has_ov,
+       COALESCE(ov.kind, ''), COALESCE(ov.name, ''),
+       COALESCE(ov.demangled_name, ''), COALESCE(ov.section, ''),
+       ov.va, ov.rva, ov.file_offset, COALESCE(ov.size, 0),
+       COALESCE(ov.pseudocode, ''), COALESCE(ov.disasm, ''),
+       COALESCE(ov.signature, ''), COALESCE(ov.confidence, ''),
+       COALESCE(ov.source, ''), COALESCE(ov.attrs, '{}'::jsonb)
 FROM re_symbols s
 LEFT JOIN re_task_symbol_overrides ov
        ON ov.task_id = $3 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
@@ -731,48 +764,65 @@ func (d *DB) GetRESymbolByVA(taskID, artifactID int64, targetVA uint64) (*re.Sym
 	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
 		return nil, err
 	}
-	s, err := scanRESymbol(d.QueryRow(`
-SELECT id, artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size,
-       pseudocode, disasm, signature, confidence, source, attrs
+	s, err := scanMergedRESymbol(d.QueryRow(`
+SELECT has_base, b_id, b_artifact_id, b_analysis_id, b_kind, b_name, b_demangled_name, b_section,
+       b_va, b_rva, b_file_offset, b_size, b_pseudocode, b_disasm, b_signature, b_confidence, b_source, b_attrs,
+       has_ov, o_kind, o_name, o_demangled_name, o_section,
+       o_va, o_rva, o_file_offset, o_size, o_pseudocode, o_disasm, o_signature, o_confidence, o_source, o_attrs
 FROM (
-    SELECT s.id, s.artifact_id, s.analysis_id,
-           COALESCE(NULLIF(ov.kind, ''), s.kind) AS kind,
-           COALESCE(NULLIF(ov.name, ''), s.name) AS name,
-           COALESCE(NULLIF(ov.demangled_name, ''), s.demangled_name) AS demangled_name,
-           COALESCE(NULLIF(ov.section, ''), s.section) AS section,
-           s.va,
-           COALESCE(ov.rva, s.rva) AS rva,
-           COALESCE(ov.file_offset, s.file_offset) AS file_offset,
-           CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END AS size,
-           COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) AS pseudocode,
-           COALESCE(NULLIF(ov.disasm, ''), s.disasm) AS disasm,
-           COALESCE(NULLIF(ov.signature, ''), s.signature) AS signature,
-           COALESCE(NULLIF(ov.confidence, ''), s.confidence) AS confidence,
-           COALESCE(NULLIF(ov.source, ''), s.source) AS source,
-           s.attrs
+    SELECT true AS has_base,
+           s.id AS b_id, s.artifact_id AS b_artifact_id, s.analysis_id AS b_analysis_id,
+           s.kind AS b_kind, s.name AS b_name, s.demangled_name AS b_demangled_name, s.section AS b_section,
+           s.va AS b_va, s.rva AS b_rva, s.file_offset AS b_file_offset, s.size AS b_size,
+           s.pseudocode AS b_pseudocode, s.disasm AS b_disasm, s.signature AS b_signature,
+           s.confidence AS b_confidence, s.source AS b_source, s.attrs AS b_attrs,
+           (ov.va IS NOT NULL) AS has_ov,
+           COALESCE(ov.kind, '') AS o_kind, COALESCE(ov.name, '') AS o_name,
+           COALESCE(ov.demangled_name, '') AS o_demangled_name, COALESCE(ov.section, '') AS o_section,
+           ov.va AS o_va, ov.rva AS o_rva, ov.file_offset AS o_file_offset, COALESCE(ov.size, 0) AS o_size,
+           COALESCE(ov.pseudocode, '') AS o_pseudocode, COALESCE(ov.disasm, '') AS o_disasm,
+           COALESCE(ov.signature, '') AS o_signature, COALESCE(ov.confidence, '') AS o_confidence,
+           COALESCE(ov.source, '') AS o_source, COALESCE(ov.attrs, '{}'::jsonb) AS o_attrs,
+           COALESCE(NULLIF(ov.kind, ''), s.kind) AS eff_kind,
+           s.va AS eff_va,
+           CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END AS eff_size,
+           (COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) <> '') AS eff_has_pseudo,
+           (COALESCE(NULLIF(ov.disasm, ''), s.disasm) <> '') AS eff_has_disasm
     FROM re_symbols s
     LEFT JOIN re_task_symbol_overrides ov
            ON ov.task_id = $3 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
     WHERE s.artifact_id = $1 AND s.va IS NOT NULL
     UNION ALL
-    SELECT 0::bigint AS id, ov.artifact_id, NULL::bigint AS analysis_id,
-           COALESCE(NULLIF(ov.kind, ''), 'function') AS kind,
-           ov.name, ov.demangled_name, ov.section,
-           ov.va, ov.rva, ov.file_offset, ov.size,
-           ov.pseudocode, ov.disasm, ov.signature,
-           COALESCE(NULLIF(ov.confidence, ''), 'observed') AS confidence,
-           COALESCE(NULLIF(ov.source, ''), 'ida') AS source,
-           '{}'::jsonb AS attrs
+    SELECT false AS has_base,
+           0::bigint AS b_id, ov.artifact_id AS b_artifact_id, NULL::bigint AS b_analysis_id,
+           '' AS b_kind, '' AS b_name, '' AS b_demangled_name, '' AS b_section,
+           NULL::bigint AS b_va, NULL::bigint AS b_rva, NULL::bigint AS b_file_offset, 0::bigint AS b_size,
+           '' AS b_pseudocode, '' AS b_disasm, '' AS b_signature,
+           '' AS b_confidence, '' AS b_source, '{}'::jsonb AS b_attrs,
+           true AS has_ov,
+           ov.kind AS o_kind, ov.name AS o_name,
+           ov.demangled_name AS o_demangled_name, ov.section AS o_section,
+           ov.va AS o_va, ov.rva AS o_rva, ov.file_offset AS o_file_offset, ov.size AS o_size,
+           ov.pseudocode AS o_pseudocode, ov.disasm AS o_disasm,
+           ov.signature AS o_signature, ov.confidence AS o_confidence,
+           ov.source AS o_source, COALESCE(ov.attrs, '{}'::jsonb) AS o_attrs,
+           COALESCE(NULLIF(ov.kind, ''), 'function') AS eff_kind,
+           ov.va AS eff_va,
+           ov.size AS eff_size,
+           (ov.pseudocode <> '') AS eff_has_pseudo,
+           (ov.disasm <> '') AS eff_has_disasm
     FROM re_task_symbol_overrides ov
     WHERE ov.task_id = $3 AND ov.artifact_id = $1
       AND NOT EXISTS (
         SELECT 1 FROM re_symbols s2 WHERE s2.artifact_id = ov.artifact_id AND s2.va = ov.va
       )
 ) merged
-WHERE va = $2 OR (kind = 'function' AND size > 0 AND va <= $2 AND va + size > $2)
-ORDER BY CASE WHEN va = $2 THEN 0 ELSE 1 END ASC,
-         CASE WHEN kind = 'function' THEN 0 ELSE 1 END ASC,
-         size ASC
+WHERE eff_va = $2 OR (eff_kind = 'function' AND eff_size > 0 AND eff_va <= $2 AND eff_va + eff_size > $2)
+ORDER BY CASE WHEN eff_va = $2 THEN 0 ELSE 1 END ASC,
+         CASE WHEN eff_kind = 'function' THEN 0 ELSE 1 END ASC,
+         CASE WHEN eff_va = $2 THEN CASE WHEN eff_has_pseudo THEN 0 WHEN eff_has_disasm THEN 1 ELSE 2 END ELSE 0 END ASC,
+         CASE WHEN eff_va = $2 THEN CASE WHEN eff_size > 0 THEN 0 ELSE 1 END ELSE 0 END ASC,
+         CASE WHEN eff_va = $2 THEN b_id ELSE eff_size END ASC
 LIMIT 1`, artifactID, int64(targetVA), taskID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrRESymbolNotFound
@@ -783,21 +833,53 @@ LIMIT 1`, artifactID, int64(targetVA), taskID))
 	return &s, nil
 }
 
-// HydrateRESymbol persists lazily decompiled Hex-Rays pseudocode and disassembly
-// onto an existing symbol row so subsequent lookups return immediately from PG.
+// HydrateRESymbol persists lazily decompiled Hex-Rays pseudocode and/or disassembly
+// onto an existing symbol row while preserving per-field source provenance and
+// clearing stale pseudocode diagnostics when pseudocode changes.
 func (d *DB) HydrateRESymbol(artifactID, symbolID int64, pseudocode, disasm, signature, source string) error {
-	_, err := d.Exec(`
-UPDATE re_symbols SET
-    pseudocode = COALESCE(NULLIF($1, ''), pseudocode),
-    disasm     = COALESCE(NULLIF($2, ''), disasm),
-    signature  = COALESCE(NULLIF($3, ''), signature),
-    source     = COALESCE(NULLIF($4, ''), source)
-WHERE artifact_id = $5 AND id = $6`,
-		utf8Clean(pseudocode), utf8Clean(disasm), utf8Clean(signature), utf8Clean(source), artifactID, symbolID)
-	if err == nil {
-		d.inventoryChanged(0)
+	tx, err := d.Begin()
+	if err != nil {
+		return err
 	}
-	return err
+	defer tx.Rollback()
+
+	base, err := scanRESymbol(tx.QueryRow(`
+SELECT id, artifact_id, analysis_id, kind, name, demangled_name, section, va, rva, file_offset, size,
+       pseudocode, disasm, signature, confidence, source, attrs
+FROM re_symbols
+WHERE artifact_id = $1 AND id = $2
+FOR UPDATE`, artifactID, symbolID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	merged := mergeSharedSymbol(base, re.Symbol{
+		Pseudocode: pseudocode,
+		Disasm:     disasm,
+		Signature:  signature,
+		Source:     source,
+	}, 0, "")
+	if _, err := tx.Exec(`
+UPDATE re_symbols SET
+    pseudocode = $1,
+    disasm     = $2,
+    signature  = $3,
+    source     = $4,
+    attrs      = $5
+WHERE artifact_id = $6 AND id = $7`,
+		utf8Clean(merged.Pseudocode), utf8Clean(merged.Disasm), utf8Clean(merged.Signature),
+		utf8Clean(merged.Source), marshalSymbolAttrs(merged.Attrs), artifactID, symbolID,
+	); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.inventoryChanged(0)
+	return nil
 }
 
 func scanRESymbol(row interface{ Scan(...any) error }) (re.Symbol, error) {

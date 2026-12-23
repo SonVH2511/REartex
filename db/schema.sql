@@ -1721,6 +1721,7 @@ CREATE TABLE IF NOT EXISTS re_task_symbol_overrides (
     signature      TEXT NOT NULL DEFAULT '',
     confidence     TEXT NOT NULL DEFAULT '',
     source         TEXT NOT NULL DEFAULT '',
+    attrs          JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (task_id, artifact_id, va)
 );

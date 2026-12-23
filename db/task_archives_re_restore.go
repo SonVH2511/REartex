@@ -488,6 +488,9 @@ func restoreRERemappedRows(
 				}
 			}
 		}
+		if table == "re_task_symbol_overrides" && row["attrs"] == nil {
+			row["attrs"] = map[string]any{}
+		}
 		kept = append(kept, row)
 	}
 	if len(kept) == 0 {

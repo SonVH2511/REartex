@@ -16,7 +16,7 @@ import (
 // Only supported adapters have a runner. The client cannot supply flags or a
 // shell command. A WSL executable is passed as an argument to --exec.
 var adapterPrograms = map[string]string{
-	"ida": "idat(64)?", "ghidra": "analyzeheadless", "die": "diec", "jadx": "jadx",
+	"ida": "idat(64)?", "ghidra": "analyzeheadless", "kuna": "kuna", "die": "diec", "jadx": "jadx",
 	"ilspy": "dnspy[.]console|ilspycmd", "rizin": "rizin|radare2|r2",
 	"llvm-binutils": "(llvm-)?objdump(-[0-9]+)?", "upx": "upx", "yara": "yara|yr",
 	"python": "python([0-9]+([.][0-9]+)?)?|py", "sage": "sage", "wsl_python": "python3([.][0-9]+)?",

@@ -562,7 +562,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Summary: "Run a Python script on the REartex backend (200 on completion, 202 with job_id for a running job when auto_promote is enabled, 409 on checkpoint_key conflict). The execution timeout still applies.",
 			RequestSchema: oaObj(map[string]any{
 				"script":          oaStr("Python source code to execute on backend", "import os; print('bytes=' + str(os.path.getsize(os.environ['ARTEX_ARTIFACT_PATH'])))"),
-				"runtime":         oaStr("Optional solver runtime: python (default, native with flint/galois/gmpy2/z3) | sage (sage --python with SageMath+fpylll) | wsl_python (Linux Python with fpylll)", "python"),
+				"runtime":         oaStr("Optional solver runtime: python (default, native with unicorn/capstone/keystone/triton/pyvex/angr/lief/flint/galois/gmpy2/z3) | sage (sage --python with SageMath+fpylll) | wsl_python (Linux Python with fpylll/angr/triton/keystone/lief)", "python"),
 				"intent_id":       oaInt("Optional linked intent node ID", 271),
 				"artifact_id":     oaInt("Optional artifact ID (exposes ARTEX_ARTIFACT_PATH)", 43),
 				"wait_seconds":    oaInt("Sync wait window before auto-promoting to a background job (default 30, max 180)", 30),
@@ -797,12 +797,44 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			}, "id", "artifact_id", "provider"),
 		},
 		{
+			Group:          "Discovery & Session Handoff",
+			Method:         "GET",
+			Path:           "/api/re/providers",
+			Summary:        "List static analysis providers (ida, persistent idalib runtime, kuna, ghidra, die, upx, llvm-objdump, jadx, dnspy, rizin) and availability status",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"providers": oaArr(map[string]any{"type": "object"}, "Detected provider status entries"),
+				"idalib":    map[string]any{"type": "object", "description": "Persistent headless IDA idalib runtime status and active session count"},
+			}, "providers"),
+		},
+		{
+			Group:   "Discovery & Session Handoff",
+			Method:  "PATCH",
+			Path:    "/api/tasks/{id}",
+			Summary: "Update task metadata, including RE network_policy ('offline' | 'restricted') and re_profile",
+			RequestSchema: oaObj(map[string]any{
+				"name":            oaStr("Optional task display name", "Malware Analysis: Sample"),
+				"pinned":          oaBool("Optional pin flag"),
+				"plan_quiet_mode": oaBool("Optional planner quiet mode toggle"),
+				"target_gate":     oaBool("Optional target gate toggle"),
+				"network_policy":  oaEnum("RE network policy override (malware_defensive defaults to 'restricted'; other RE objectives default to 'offline')", []string{"offline", "restricted"}, "restricted"),
+				"re_profile":      map[string]any{"type": "object", "description": "Optional full RE profile replacement"},
+			}),
+			RequestExample: map[string]any{"network_policy": "restricted"},
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"id":         oaStr("Task ID", "42"),
+				"name":       oaStr("Updated task name", "Malware Analysis: Sample"),
+				"re_profile": map[string]any{"type": "object"},
+			}, "id"),
+		},
+		{
 			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
 			Method:  "POST",
 			Path:    "/api/tasks/{id}/re/artifacts/{aid}/analyze",
-			Summary: "Run a built-in static provider (die|upx|llvm-objdump|ida|ghidra|jadx|dnspy|rizin) and earn backend_executed activity_id",
+			Summary: "Run a built-in static provider (die|upx|llvm-objdump|ida|kuna|ghidra|jadx|dnspy|rizin) and earn backend_executed activity_id",
 			RequestSchema: oaObj(map[string]any{
-				"provider":         oaEnum("Static analysis provider", []string{"die", "upx", "llvm-objdump", "ida", "ghidra", "jadx", "dnspy", "rizin"}, "die"),
+				"provider":         oaEnum("Static analysis provider", []string{"die", "upx", "llvm-objdump", "ida", "kuna", "ghidra", "jadx", "dnspy", "rizin"}, "die"),
 				"start_address":    oaStr("Optional start hex VA (for llvm-objdump)", "0x140001000"),
 				"stop_address":     oaStr("Optional stop hex VA", "0x140001400"),
 				"target_addresses": oaStr("Optional comma-separated hex VAs", "0x140001000,0x140001200"),
@@ -838,6 +870,119 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"extracted_count":     oaInt("Number of extracted artifacts ingested", 1),
 				"extracted_artifacts": oaArr(map[string]any{"type": "object"}, "Extracted child artifacts"),
 			}, "activity_id", "extracted_count", "extracted_artifacts"),
+		},
+		{
+			Group:          "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/artifacts/{aid}/idb/ops",
+			Summary:        "List recorded reversible IDB mutation operations (including idapython session exec entries) for this artifact",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"ops": oaArr(map[string]any{"type": "object"}, "Persisted RE IDB ledger operations"),
+			}, "ops"),
+		},
+		{
+			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/artifacts/{aid}/idb/mutate",
+			Summary: "Apply a batch of reversible IDB mutations (rename/retype symbols & lvars, define_type structs/enums, set_num_format with hex or IDA M-key enum:<Name>, comments, patches) via persistent idalib session with transparent idat64 fallback",
+			RequestSchema: oaObj(map[string]any{
+				"ops": oaArr(oaObj(map[string]any{
+					"op_kind":   oaEnum("IDB mutation kind", []string{"rename_symbol", "retype_symbol", "rename_lvar", "retype_lvar", "set_comment", "set_func_comment", "define_type", "set_num_format", "patch_bytes", "nop_range", "make_code", "make_func", "make_data"}, "rename_symbol"),
+					"va":        oaFlexAddr("Target virtual address (optional for define_type)", "0x140001200"),
+					"new_value": oaStr("New name, prototype, C struct/enum declaration, format ('hex'|'dec'|'char'|'enum:STATUS_ACCESS_VIOLATION'), or comment", "verify_gate"),
+					"target":    oaStr("Optional target local variable name or operand index for lvar/num_format ops", "v3"),
+					"note":      oaStr("Optional audit note", "Clean VEH handler signature"),
+				}, "op_kind"), "Ordered batch of up to 100 IDB mutations"),
+				"author":  oaStr("Optional author label", "external-brain"),
+				"compact": oaBool("When true, omit full disasm/pseudocode bodies from refreshed symbol summaries"),
+			}, "ops"),
+			RequestExample: map[string]any{
+				"author": "external-brain",
+				"ops": []map[string]any{
+					{"op_kind": "rename_symbol", "va": "0x140001200", "new_value": "verify_gate"},
+					{"op_kind": "set_num_format", "va": "0x140001240", "new_value": "enum:STATUS_ACCESS_VIOLATION"},
+				},
+			},
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"synced_to_idb": oaBool("True when all applied ops synced into the task .i64 overlay"),
+				"synced_count":  oaInt("Number of ops synced to .i64", 2),
+				"total_count":   oaInt("Total ops submitted", 2),
+				"backend_mode":  oaStr("Execution backend used ('idalib_session' | 'idat64_batch')", "idalib_session"),
+				"elapsed_ms":    oaInt("Execution duration in milliseconds", 950),
+				"activity_id":   oaInt("Recorded backend_executed activity ID in Sessions log", 2107),
+				"ops":           oaArr(map[string]any{"type": "object"}, "Persisted IDB op rows"),
+				"warnings":      oaArr(oaStr("Warning detail"), "Optional non-fatal warnings"),
+			}, "synced_to_idb", "synced_count", "total_count"),
+		},
+		{
+			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/artifacts/{aid}/idb/ops/{opID}/revert",
+			Summary: "Revert a previously applied IDB mutation op in the task ledger and .i64 overlay (logged to Sessions)",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"reverted":      oaBool("True when the op was reverted"),
+				"synced_to_idb": oaBool("True when the revert synced to the task .i64"),
+				"activity_id":   oaInt("Recorded backend_executed activity ID", 2108),
+			}, "reverted"),
+		},
+		{
+			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/artifacts/{aid}/idb/session/exec",
+			Summary: "Run targeted read-only or mutating IDAPython inside the persistent headless idalib session (100% logged to Sessions; mutate=true persists an 'idapython' audit op and refreshes requested VAs)",
+			RequestSchema: oaObj(map[string]any{
+				"script":      oaStr("IDAPython script to execute against the open headless idalib database", "import idautils; print(len(list(idautils.Functions())))"),
+				"mutate":      oaBool("False (default) for read-only queries; true to save .i64 changes atomically and record an 'idapython' ledger op"),
+				"refresh_vas": oaArr(oaStr("Hex VA to re-hydrate into task symbol overrides after mutate=true", "0x140001200"), "Optional VAs to refresh in PostgreSQL"),
+				"note":        oaStr("Audit note shown in Sessions log", "Inspect function count"),
+				"timeout_sec": oaInt("Optional timeout in seconds", 60),
+				"compact":     oaBool("Omit full disasm/pseudocode from returned refreshed symbols"),
+				"author":      oaStr("Optional author label", "external-brain"),
+				"intent_id":   oaInt("Optional linked intent ID", 271),
+			}, "script"),
+			RequestExample: map[string]any{
+				"script": "import idautils; print(len(list(idautils.Functions())))",
+				"mutate": false,
+				"note":   "Count indexed functions",
+			},
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"ok":              oaBool("True when script completed without exception"),
+				"stdout":          oaStr("Captured stdout"),
+				"stderr":          oaStr("Captured stderr"),
+				"saved":           oaBool("True when mutate=true changes were saved to .i64"),
+				"op_id":           oaInt("Recorded 'idapython' op ID when mutate=true", 0),
+				"activity_id":     oaInt("Recorded backend_executed activity ID in Sessions log", 2109),
+				"backend_mode":    oaStr("Session backend mode", "idalib_session"),
+				"elapsed_ms":      oaInt("Execution duration in milliseconds", 12),
+				"refreshed_count": oaInt("Number of refreshed symbol overrides", 0),
+			}, "ok", "activity_id"),
+		},
+		{
+			Group:          "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:         "GET",
+			Path:           "/api/tasks/{id}/re/idb/sessions",
+			Summary:        "List active warm persistent idalib sessions for this task and runtime diagnostics",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"idalib":   map[string]any{"type": "object"},
+				"sessions": oaArr(map[string]any{"type": "object"}, "Active idalib session descriptors"),
+			}, "idalib", "sessions"),
+		},
+		{
+			Group:          "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:         "DELETE",
+			Path:           "/api/tasks/{id}/re/idb/sessions",
+			Summary:        "Close and release active persistent idalib sessions for this task",
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"closed":   oaBool("True when task sessions were closed"),
+				"task_id":  oaInt("Task ID", 42),
+				"sessions": oaArr(map[string]any{"type": "object"}, "Remaining sessions for this task"),
+			}, "closed", "task_id"),
 		},
 		{
 			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
@@ -1013,6 +1158,45 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			}), ResponseStatus: "200", ResponseSchema: reportResponse, ExtraResponses: reportConflict,
 		},
 		{
+			Group:   "Malware Intelligence & Client Report",
+			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/pocs/capture",
+			Summary: "Render and save a clean code/ASM/hexdump/snippet PoC figure (modes: symbol, va_range for non-function raw ASM/hexdump, or snippet) with soft quality_warnings",
+			RequestSchema: oaObj(map[string]any{
+				"mode":            oaEnum("Capture mode", []string{"symbol", "va_range", "snippet"}, "symbol"),
+				"artifact_id":     oaInt("Target artifact ID (required for symbol and va_range modes)", 43),
+				"symbol_id":       oaInt("Target symbol ID (for symbol mode)", 101),
+				"va":              oaStr("Start virtual address (for va_range mode)", "0x140001200"),
+				"byte_len":        oaInt("Byte window length for va_range mode", 96),
+				"language":        oaStr("Rendering language (symbol: pseudocode|asm; va_range: asm|hexdump; snippet: json|http|powershell|shell|text|asm|hexdump|llvm)", "pseudocode"),
+				"start_line":      oaInt("1-based start line slice", 1),
+				"end_line":        oaInt("1-based end line slice", 24),
+				"theme":           oaEnum("Render theme", []string{"light", "dark"}, "light"),
+				"highlight_lines": oaArr(oaInt("1-based line number", 10), "Optional highlighted lines"),
+				"callouts":        oaArr(map[string]any{"type": "object"}, "Optional inline callout badges"),
+				"title":           oaStr("Figure caption/title", "Exception Dispatcher — Symbolic Status Checks"),
+				"behavior_group":  oaStr("Optional behavior category", "defense_evasion"),
+				"evidence_ref":    oaStr("Same-task evidence ref", "fact:10"),
+				"replace_poc_id":  oaInt("Optional existing PoC ID to replace in-place (bumps image_version)", 12),
+			}, "title", "evidence_ref"),
+			RequestExample: map[string]any{
+				"mode":         "va_range",
+				"artifact_id":  43,
+				"va":           "0x140001200",
+				"byte_len":     96,
+				"language":     "asm",
+				"title":        "Dispatch Entry Stub (ASM)",
+				"evidence_ref": "fact:10",
+			},
+			ResponseStatus: "201",
+			ResponseSchema: oaObj(map[string]any{
+				"id":               oaInt("Saved PoC ID", 15),
+				"filename":         oaStr("Stored asset filename", "poc_example.png"),
+				"image_version":    oaStr("Version token for approval/preview/deletion", "sha256:abc..."),
+				"quality_warnings": oaArr(oaStr("Soft pseudocode cleanliness warning"), "Advisories for raw negative constants, unrenamed vars, or sub_* calls"),
+			}, "id", "filename", "image_version"),
+		},
+		{
 			Group: "Malware Intelligence & Client Report", Method: "GET", Path: "/api/tasks/{id}/re/pocs/{pid}/image",
 			Summary: "Read the requested image revision", QueryParams: []string{"version=reviewed image_version"},
 			ResponseMIME: "image/*", ResponseSchema: map[string]any{"type": "string", "format": "binary"}, ExtraResponses: imageConflict,
@@ -1158,7 +1342,7 @@ func renderBrainDocsMarkdown() string {
 ## 1. Choose Your Interface
 1. **MCP Server (Recommended — native typed tool schemas, zero guessing)**:
    Run ` + "`reartex-mcp.exe`" + ` (built from ` + "`./cmd/reartex-mcp`" + `) over stdio with env vars ` + "`ARTEX_URL`" + ` (` + "`http://127.0.0.1:8787`" + `) and ` + "`ARTEX_TOKEN`" + ` (or ` + "`ARTEX_USER`" + ` + ` + "`ARTEX_PASS`" + `).
-   All 37 REartex tools (` + "`reartex_handoff`" + `, ` + "`reartex_list_activities`" + `, ` + "`reartex_get_activity`" + `, ` + "`reartex_extract_archive`" + `, ` + "`reartex_record_fact`" + `, ` + "`reartex_set_flow`" + `, ` + "`reartex_get_report_flow`" + `, ` + "`reartex_set_report_flow`" + `, ` + "`reartex_seed_report_flow`" + `, ` + "`reartex_run_solve`" + `, ` + "`reartex_job_start`" + `, ` + "`reartex_annotate`" + `, ` + "`reartex_import_analysis`" + `, ` + "`reartex_record_finding`" + `, ` + "`reartex_prove_goal`" + `, ...) expose full JSON Schemas and resources (` + "`reartex://docs/api`" + `, ` + "`reartex://docs/openapi`" + `, ` + "`reartex://skills/<name>`" + `).
+   All 42 REartex tools (` + "`reartex_handoff`" + `, ` + "`reartex_list_activities`" + `, ` + "`reartex_get_activity`" + `, ` + "`reartex_extract_archive`" + `, ` + "`reartex_record_fact`" + `, ` + "`reartex_set_flow`" + `, ` + "`reartex_get_report_flow`" + `, ` + "`reartex_set_report_flow`" + `, ` + "`reartex_seed_report_flow`" + `, ` + "`reartex_run_solve`" + `, ` + "`reartex_job_start`" + `, ` + "`reartex_annotate`" + `, ` + "`reartex_idb_apply_ops`" + `, ` + "`reartex_idb_session_exec`" + `, ` + "`reartex_idb_sessions`" + `, ` + "`reartex_import_analysis`" + `, ` + "`reartex_record_finding`" + `, ` + "`reartex_prove_goal`" + `, ...) expose full JSON Schemas and resources (` + "`reartex://docs/api`" + `, ` + "`reartex://docs/openapi`" + `, ` + "`reartex://skills/<name>`" + `).
 2. **1-Line Stdlib CLI (` + "`scripts/reartex_cli.py`" + `)**:
    Commands: ` + "`docs`" + `, ` + "`tasks`" + `, ` + "`handoff`" + `, ` + "`solver-env`" + `, ` + "`skill`" + `, ` + "`list-activities`" + `, ` + "`get-activity`" + `, ` + "`log-activity`" + `, ` + "`log-fact`" + `, ` + "`log-finding`" + `, ` + "`run-solve`" + `, ` + "`job-start`" + `, ` + "`job-status`" + `, ` + "`job-cancel`" + `, ` + "`job-resume`" + `, ` + "`get-flow`" + `, ` + "`set-flow`" + `, ` + "`annotate`" + `, ` + "`import-analysis`" + `, ` + "`update-intent`" + `.
 3. **Raw HTTP API**:
@@ -1172,7 +1356,8 @@ func renderBrainDocsMarkdown() string {
    - Record one question per intent. Link its results as they become available. For a follow-up, set **parent_ids** to the fact **id** or **finding_node_id** values that prompted it. Do not use finding_id, intent IDs or the most recent result by default.
    - Use **parent_ids: []** for an independent question from Start. Omitting the field also starts a branch and may return a warning when evidence exists. A 201 response means the intent was created.
 4. **Analyze, Unpack & Verify on Backend**:
-   - Inspect artifacts/bytes/strings/symbols/xrefs via ` + "`GET /api/tasks/{id}/re/artifacts/...`" + ` or run static providers via ` + "`POST .../analyze`" + `.
+   - Inspect artifacts/bytes/strings/symbols/xrefs via ` + "`GET /api/tasks/{id}/re/artifacts/...`" + ` or run static providers (` + "`die`" + `, ` + "`ida`" + `, ` + "`kuna`" + `, ` + "`ghidra`" + `, ` + "`rizin`" + `, ` + "`jadx`" + `, ` + "`dnspy`" + `, ` + "`llvm-objdump`" + `) via ` + "`POST .../analyze`" + `.
+   - Clean up IDA databases interactively via ` + "`POST /api/tasks/{id}/re/artifacts/{aid}/idb/mutate`" + ` (supports ` + "`define_type`" + `, ` + "`rename_lvar`" + `/` + "`retype_lvar`" + `, and ` + "`set_num_format`" + ` with ` + "`hex`" + ` or IDA M-key ` + "`enum:<Name>`" + `) or targeted ` + "`POST .../idb/session/exec`" + ` over the persistent headless ` + "`idalib`" + ` session pool (100% audited in Sessions; inspect/release via ` + "`GET/DELETE /api/tasks/{id}/re/idb/sessions`" + `). Malware tasks default to ` + "`network_policy: \"restricted\"`" + ` (adjustable via ` + "`PATCH /api/tasks/{id}`" + `).
    - After statically unpacking/decrypting a packed executable, do not stop at raw decrypted bytes with a wiped ` + "`.idata`" + `: reconstruct a **complete, handoff-ready** unpacked binary (` + "`re-packers-and-obfuscation`" + ` §2C.1 — restore OEP, rebuild valid Import Directory/IAT + ` + "`IMAGE_IMPORT_BY_NAME`" + `, and patch verified packer-redirected indirect ` + "`call`" + `/` + "`jmp`" + ` API wrappers back to real IAT slots with an auditable patch note and zero fabrication) and register it as a child artifact (either via ` + "`ARTEX_EXTRACT_DIR`" + ` inside ` + "`/re/solve`" + ` or ` + "`POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack`" + `), then run an integrated analyzer (` + "`ida`" + `/` + "`ghidra`" + `/` + "`rizin`" + `/` + "`jadx`" + `/` + "`llvm-objdump`" + `) on that unpacked child artifact so Byte viewer, Functions & annotations, Call Map (` + "`API / Import`" + `), and report PoCs work on cleanly resolved code/data. Mark genuinely unrecoverable imports explicitly as ` + "`partial_unpack`" + `.
    - When importing external static analysis via ` + "`POST .../import`" + ` (isolated to this task by default; ` + "`va`" + `/` + "`from_va`" + `/` + "`to_va`" + ` accept hex strings or ` + "`uint64`" + `), always include caller->callee ` + "`xrefs[]`" + `, function byte ` + "`size`" + `, and ` + "`disasm`" + `/` + "`pseudocode`" + ` when available, and check the returned ` + "`warnings`" + ` array.
    - Run critical verification / solver scripts on backend via ` + "`POST /api/tasks/{id}/re/solve`" + ` (may return HTTP 202) or ` + "`POST /api/tasks/{id}/re/solve/jobs`" + ` (async, script-managed checkpoints) to record ` + "`backend_executed`" + ` provenance + ` + "`activity_id`" + `.

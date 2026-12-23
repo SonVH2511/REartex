@@ -317,6 +317,7 @@ type handoffPayload struct {
 	SolverJobs      []re.SolverJob         `json:"solver_jobs,omitempty"`
 	SolverEnv       re.PythonSolverEnv     `json:"solver_env"`
 	SolverEnvLine   string                 `json:"solver_env_summary"`
+	DeobfKits       *re.DeobfKitsInfo      `json:"deobf_kits,omitempty"`
 	Pagination      map[string]any         `json:"pagination,omitempty"`
 	Counts          map[string]int         `json:"counts"`
 }
@@ -950,6 +951,10 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 	skills := s.listHandoffSkills(t.Domain)
 	solverEnv := re.CachedPythonSolverEnv()
 	solverJobs := s.reSolverJobs().List(taskID, 10)
+	var deobfKitsPtr *re.DeobfKitsInfo
+	if kits := re.DetectLocalDeobfKits(); kits.Available {
+		deobfKitsPtr = &kits
+	}
 
 	payload := handoffPayload{
 		GeneratedAt:  time.Now().UTC(),
@@ -972,6 +977,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 			"When statically unpacking or decrypting an executable, do not stop at a broken-IAT dump: reconstruct a complete, handoff-ready unpacked binary per re-packers-and-obfuscation §2C.1 (restore OEP, rebuild Import Directory/IAT, and patch verified packer-redirected indirect API wrappers back to real IAT slots with zero fabrication and an auditable patch record; mark genuinely unrecoverable imports explicitly as partial_unpack), register it as a child artifact (ARTEX_EXTRACT_DIR or POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack), and index it with a static analyzer before shooting PoCs.",
 			"When importing symbols via POST /api/tasks/{id}/re/artifacts/{aid}/import, include caller->callee xrefs[], function size, and disasm/pseudocode when available (or run an integrated analyzer on the unpacked child artifact), and resolve any returned warnings.",
 			"Publish Execution Flow via reartex_cli.py set-flow --strict (or PUT /api/tasks/{id}/re/flow?strict=1) using canonical FlowStage fields (id, step, phase, title, kind=entry|stage|decision|hook|transform|data|real|decoy|sink, action, technique, details[], va, symbol_name, evidence_refs) and FlowEdge kinds (flow|branch_real|decoy|hook|data_mutate|unpack|ipc) plus summary_bar; check any response warnings.",
+			"Before closing any RE task (CTF, crackme, or malware), separate objective completion from artifact quality and human reviewability: keep raw provider output distinct from analyst renames/interpretations, record explicit partial_unpack or unverified scope limits (imports, relocations, unresolved VM handlers) rather than presenting a partial artifact as complete, and record a concise 5-line closing handoff summary (Objective, Artifact quality, Human readability, Known limitations, Evidence) so another analyst can verify the workspace without chat history.",
 		},
 		Goals:           goals,
 		OpenIntents:     openIntents,
@@ -993,6 +999,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		SolverJobs:      solverJobs,
 		SolverEnv:       solverEnv,
 		SolverEnvLine:   solverEnv.Summary(),
+		DeobfKits:       deobfKitsPtr,
 		Pagination:      buckets.Pagination,
 		Counts: map[string]int{
 			"goals":            len(goals),

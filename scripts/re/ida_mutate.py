@@ -78,6 +78,118 @@ def collect_disasm(fn, start_ea, max_lines=500):
     return "\n".join(lines)
 
 
+_STANDARD_TILS_LOADED = False
+
+
+def ensure_standard_tils():
+    """Lazily attach standard Windows/POSIX TILs (e.g. ntapi) so PEXCEPTION_POINTERS,
+    PEB, CONTEXT, and MACRO_STATUS/MACRO_PAGE symbolic constants resolve cleanly."""
+    global _STANDARD_TILS_LOADED
+    if _STANDARD_TILS_LOADED:
+        return
+    _STANDARD_TILS_LOADED = True
+    try:
+        idati = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+        existing = set()
+        if idati is not None and hasattr(idati, "nbases"):
+            for i in range(idati.nbases):
+                try:
+                    existing.add((idati.base(i).name or "").lower())
+                except Exception:
+                    pass
+        add_til = getattr(ida_typeinf, "add_til", None)
+        flags = getattr(ida_typeinf, "ADDTIL_DEFAULT", 0)
+        if add_til is not None:
+            for til_name in ("ntapi", "mssdk_win7", "mssdk_win10"):
+                if til_name not in existing:
+                    try:
+                        add_til(til_name, flags)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+def _ensure_local_enum(idati, tif, ename):
+    bad = getattr(idc, "BADADDR", (1 << 64) - 1)
+    tid = ida_typeinf.get_named_type_tid(ename) if hasattr(ida_typeinf, "get_named_type_tid") else bad
+    if tid != bad:
+        return tid
+    try:
+        etd = ida_typeinf.enum_type_data_t()
+        if tif.get_enum_details(etd):
+            local_tif = ida_typeinf.tinfo_t()
+            local_tif.create_enum(etd)
+            local_tif.set_named_type(idati, ename, getattr(ida_typeinf, "NTF_REPLACE", 0))
+            tid = ida_typeinf.get_named_type_tid(ename)
+            if tid != bad:
+                return tid
+    except Exception:
+        pass
+    try:
+        tif.set_named_type(idati, ename, getattr(ida_typeinf, "NTF_REPLACE", 0))
+        tid = ida_typeinf.get_named_type_tid(ename)
+        if tid != bad:
+            return tid
+    except Exception:
+        pass
+    return bad
+
+
+def resolve_enum_for_format(spec):
+    """Resolve an IDA `M`-key symbolic constant spec (either an enum type name like
+    `MACRO_STATUS` / `NTSTATUS_VEH`, or an enum member name like `STATUS_ACCESS_VIOLATION`
+    / `PAGE_EXECUTE_READWRITE`) and materialize it into local idati if needed."""
+    name = (spec or "").strip()
+    if not name:
+        return None, None, "Empty enum name"
+    ensure_standard_tils()
+    idati = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
+    if idati is None:
+        return None, None, "Local type library (idati) unavailable"
+
+    # 1. Exact enum type name in idati or any base TIL.
+    tils = [idati]
+    if hasattr(idati, "nbases"):
+        for i in range(idati.nbases):
+            try:
+                tils.append(idati.base(i))
+            except Exception:
+                pass
+
+    for ti in tils:
+        tif = ida_typeinf.tinfo_t()
+        if tif.get_named_type(ti, name) and tif.is_enum():
+            tid = _ensure_local_enum(idati, tif, name)
+            return name, tid, ""
+
+    # 2. Symbolic constant member name (e.g. STATUS_ACCESS_VIOLATION -> MACRO_STATUS).
+    get_by_edm = getattr(ida_typeinf, "get_tinfo_by_edm_name", None)
+    if get_by_edm is not None:
+        for ti in tils:
+            etif = ida_typeinf.tinfo_t()
+            try:
+                idx = get_by_edm(etif, ti, name)
+            except Exception:
+                idx = -1
+            if isinstance(idx, int) and idx >= 0 and not etif.empty() and etif.is_enum():
+                enm = etif.get_type_name()
+                if enm:
+                    tid = _ensure_local_enum(idati, etif, enm)
+                    return enm, tid, ""
+
+    # 3. Prefix heuristic: e.g. STATUS_FOO -> MACRO_STATUS
+    if "_" in name:
+        cand = "MACRO_" + name.split("_", 1)[0]
+        for ti in tils:
+            tif = ida_typeinf.tinfo_t()
+            if tif.get_named_type(ti, cand) and tif.is_enum():
+                tid = _ensure_local_enum(idati, tif, cand)
+                return cand, tid, ""
+
+    return None, None, "Enum or symbolic constant '%s' not found in local types or standard TILs (define it with define_type first if custom)" % name
+
+
 def parse_c_type(type_str):
     t = (type_str or "").strip().rstrip(";").strip()
     if not t:
@@ -87,20 +199,23 @@ def parse_c_type(type_str):
     candidates = [t + ";", t + " __artex_tmp;"]
     flags = getattr(ida_typeinf, "PT_SIL", 0) | getattr(ida_typeinf, "PT_TYP", 0)
     idati = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
-    for cand in candidates:
+    for attempt in range(2):
+        for cand in candidates:
+            try:
+                res = ida_typeinf.parse_decl(tif, idati, cand, flags)
+                if res is not None and not tif.empty():
+                    return tif
+            except Exception:
+                pass
+        # Fallback: try without PT_TYP (full var decl)
         try:
-            res = ida_typeinf.parse_decl(tif, idati, cand, flags)
+            res = ida_typeinf.parse_decl(tif, idati, t + " __artex_tmp;", getattr(ida_typeinf, "PT_SIL", 0))
             if res is not None and not tif.empty():
                 return tif
         except Exception:
             pass
-    # Fallback: try without PT_TYP (full var decl)
-    try:
-        res = ida_typeinf.parse_decl(tif, idati, t + " __artex_tmp;", getattr(ida_typeinf, "PT_SIL", 0))
-        if res is not None and not tif.empty():
-            return tif
-    except Exception:
-        pass
+        if attempt == 0:
+            ensure_standard_tils()
     return None
 
 
@@ -218,7 +333,8 @@ def apply_pseudocode_comment(hexrays_mod, func_ea, line_no, text):
 
 
 def apply_num_format(hexrays_mod, func_ea, insn_ea, target_name, fmt_name):
-    fmt = (fmt_name or "").strip().lower()
+    raw_fmt = (fmt_name or "").strip()
+    fmt = raw_fmt.lower()
     flag_map = {
         "char": ida_bytes.char_flag(),
         "hex": ida_bytes.hex_flag(),
@@ -227,8 +343,16 @@ def apply_num_format(hexrays_mod, func_ea, insn_ea, target_name, fmt_name):
         "oct": ida_bytes.oct_flag(),
         "default": 0,
     }
-    if fmt not in flag_map:
-        return False, "Unsupported number format: %s (expected char|hex|dec|bin|oct|default)" % fmt_name
+    is_enum = fmt.startswith("enum:")
+    enum_name = None
+    enum_tid = None
+    if is_enum:
+        enum_spec = raw_fmt[5:].strip()
+        enum_name, enum_tid, e_err = resolve_enum_for_format(enum_spec)
+        if not enum_name:
+            return False, e_err
+    elif fmt not in flag_map:
+        return False, "Unsupported number format: %s (expected char|hex|dec|bin|oct|default|enum:<Name>)" % fmt_name
     if hexrays_mod is None:
         return False, "Hex-Rays plugin unavailable"
 
@@ -294,7 +418,7 @@ def apply_num_format(hexrays_mod, func_ea, insn_ea, target_name, fmt_name):
     if nf_map is None:
         nf_map = hexrays_mod.user_numforms_new()
 
-    op_fn = {
+    op_fn = None if is_enum else {
         "char": getattr(ida_bytes, "op_chr", None),
         "hex": getattr(ida_bytes, "op_hex", None),
         "dec": getattr(ida_bytes, "op_dec", None),
@@ -304,6 +428,7 @@ def apply_num_format(hexrays_mod, func_ea, insn_ea, target_name, fmt_name):
 
     updated = 0
     seen_ol = set()
+    nf_fixed = getattr(hexrays_mod, "NF_FIXED", 0)
     for eea, opnum, nbytes in matches:
         if eea == bad or (eea, opnum) in seen_ol:
             continue
@@ -312,17 +437,30 @@ def apply_num_format(hexrays_mod, func_ea, insn_ea, target_name, fmt_name):
         it = hexrays_mod.user_numforms_find(nf_map, ol)
         if it != hexrays_mod.user_numforms_end(nf_map):
             hexrays_mod.user_numforms_erase(nf_map, it)
-        if fmt != "default":
+        if is_enum or fmt != "default":
             nf = hexrays_mod.number_format_t(opnum)
-            nf.flags = flag_map[fmt]
-            nf.props = getattr(hexrays_mod, "NF_FIXED", 0)
+            if is_enum:
+                nf.flags = ida_bytes.enum_flag()
+                nf.type_name = enum_name
+            else:
+                nf.flags = flag_map[fmt]
+            try:
+                nf.props = chr(nf_fixed) if isinstance(nf.props, str) else nf_fixed
+            except Exception:
+                pass
             if nbytes > 0:
                 try:
                     nf.org_nbytes = chr(nbytes) if isinstance(nf.org_nbytes, str) else nbytes
                 except Exception:
                     pass
             hexrays_mod.user_numforms_insert(nf_map, ol, nf)
-        if op_fn is not None:
+        if is_enum:
+            if enum_tid is not None and enum_tid != bad:
+                try:
+                    ida_bytes.op_enum(eea, opnum, enum_tid, 0)
+                except Exception:
+                    pass
+        elif op_fn is not None:
             try:
                 op_fn(eea, opnum)
             except Exception:
@@ -412,23 +550,10 @@ def export_func_snapshot(func_ea, image_base, hexrays_mod):
     }
 
 
-def main():
-    args = list(idc.ARGV) if hasattr(idc, "ARGV") else sys.argv
-    if len(args) < 4:
-        sys.stderr.write("Usage: ida_mutate.py <ops_json> <out_json> <save_i64_path>\n")
-        ida_pro.qexit(1)
-
-    ops_path = args[1]
-    out_path = args[2]
-    save_i64_path = args[3]
-
-    ida_auto.auto_wait()
-    hexrays_mod = init_hexrays()
-    image_base = int(ida_nalt.get_imagebase() or 0)
-
-    with open(ops_path, "r", encoding="utf-8") as f:
-        ops = json.load(f)
-
+def apply_ops_batch(ops, hexrays_mod, image_base, save_i64_path, keep_open=False):
+    """Apply a batch of REartex IDB ops on the currently open IDA database (works both inside
+    idat64 -S and inside persistent idalib sessions), save an atomic staged `.i64` snapshot,
+    and return freshly decompiled snapshots for every touched function."""
     results = []
     warnings = []
     touched_funcs = set()
@@ -438,6 +563,34 @@ def main():
         fn = ida_funcs.get_func(cand)
         if fn:
             touched_funcs.add(int(fn.start_ea))
+
+    def track_callers(target_ea, cap, label):
+        try:
+            ref_count = 0
+            seen_callers = set()
+            extra_callers = set()
+            for xref in idautils.XrefsTo(target_ea, 0):
+                rf = ida_funcs.get_func(xref.frm)
+                if not rf:
+                    continue
+                rva = int(rf.start_ea)
+                if rva in seen_callers:
+                    continue
+                seen_callers.add(rva)
+                if rva in touched_funcs:
+                    continue
+                if ref_count < cap:
+                    touched_funcs.add(rva)
+                    ref_count += 1
+                else:
+                    extra_callers.add(rva)
+            if extra_callers:
+                warnings.append(
+                    "%s: refreshed first %d callers; %d additional caller(s) were not refreshed (cap %d)"
+                    % (label, ref_count, len(extra_callers), cap)
+                )
+        except Exception as exc:
+            warnings.append("%s caller refresh skipped: %s" % (label, exc))
 
     for op in ops:
         kind = str(op.get("op_kind", "")).strip()
@@ -459,34 +612,7 @@ def main():
                 if not ok:
                     res["error"] = "set_name rejected '%s' at 0x%x" % (new_val, target_ea)
                 else:
-                    # Also refresh callers/referencing functions (capped at 50) so cached pseudocode shows the new name.
-                    try:
-                        caller_cap = 50
-                        ref_count = 0
-                        seen_callers = set()
-                        extra_callers = set()
-                        for xref in idautils.XrefsTo(target_ea, 0):
-                            rf = ida_funcs.get_func(xref.frm)
-                            if not rf:
-                                continue
-                            rva = int(rf.start_ea)
-                            if rva in seen_callers:
-                                continue
-                            seen_callers.add(rva)
-                            if rva in touched_funcs:
-                                continue
-                            if ref_count < caller_cap:
-                                touched_funcs.add(rva)
-                                ref_count += 1
-                            else:
-                                extra_callers.add(rva)
-                        if extra_callers:
-                            warnings.append(
-                                "rename_symbol@0x%x ('%s'): refreshed first %d callers; %d additional caller(s) were not refreshed (cap %d)"
-                                % (target_ea, new_val.strip(), ref_count, len(extra_callers), caller_cap)
-                            )
-                    except Exception as exc:
-                        warnings.append("rename_symbol@0x%x caller refresh skipped: %s" % (target_ea, exc))
+                    track_callers(target_ea, 50, "rename_symbol@0x%x ('%s')" % (target_ea, new_val.strip()))
                 track_func(target_ea, func_va)
 
             elif kind == "rename_lvar":
@@ -520,14 +646,16 @@ def main():
 
             elif kind == "retype_symbol":
                 decl = new_val.strip()
-                if decl and not decl.endswith(";"):
-                    decl_semi = decl + ";"
-                else:
-                    decl_semi = decl
+                decl_semi = decl + ";" if (decl and not decl.endswith(";")) else decl
                 ok = bool(idc.SetType(ea, decl_semi)) or bool(idc.SetType(ea, decl.rstrip(";")))
+                if not ok:
+                    ensure_standard_tils()
+                    ok = bool(idc.SetType(ea, decl_semi)) or bool(idc.SetType(ea, decl.rstrip(";")))
                 res["ok"] = ok
                 if not ok:
                     res["error"] = "SetType failed for '%s' at 0x%x" % (new_val, ea)
+                else:
+                    track_callers(ea, 25, "retype_symbol@0x%x" % ea)
                 track_func(ea, func_va)
 
             elif kind == "set_comment":
@@ -551,12 +679,23 @@ def main():
                 decl = new_val.strip()
                 if not decl:
                     res["error"] = "Empty C type declaration"
+                elif decl.lower().startswith("#til "):
+                    til_name = decl[5:].strip()
+                    add_til = getattr(ida_typeinf, "add_til", None)
+                    flags = getattr(ida_typeinf, "ADDTIL_DEFAULT", 0)
+                    ok = bool(add_til and add_til(til_name, flags))
+                    res["ok"] = ok
+                    if not ok:
+                        res["error"] = "add_til('%s') failed" % til_name
                 else:
                     if not decl.endswith(";"):
                         decl += ";"
                     idati = ida_typeinf.get_idati() if hasattr(ida_typeinf, "get_idati") else None
                     hti = getattr(ida_typeinf, "HTI_DCL", 0)
                     err_cnt = int(ida_typeinf.parse_decls(idati, decl, None, hti))
+                    if err_cnt != 0:
+                        ensure_standard_tils()
+                        err_cnt = int(ida_typeinf.parse_decls(idati, decl, None, hti))
                     res["ok"] = err_cnt == 0
                     if err_cnt != 0:
                         res["error"] = "parse_decls reported %d error(s)" % err_cnt
@@ -582,7 +721,6 @@ def main():
                     res["original_bytes"] = " ".join("%02X" % b for b in orig)
                     ida_bytes.patch_bytes(ea, raw)
                     ida_auto.plan_and_wait(ea, ea + len(raw))
-                    # Re-create instruction if inside executable segment
                     seg = ida_segment.getseg(ea)
                     if seg and (seg.perm & ida_segment.SEGPERM_EXEC):
                         cur = ea
@@ -668,7 +806,7 @@ def main():
 
     ida_auto.auto_wait()
 
-    # Persist changes directly into staged .i64 (atomically swapped by Go caller after exit).
+    # Persist changes directly into staged .i64 (atomically swapped by Go caller).
     save_ok = False
     save_err = ""
     try:
@@ -679,8 +817,9 @@ def main():
             ida_loader.flush_buffers()
         except Exception:
             pass
-        save_ok = bool(ida_loader.save_database(save_i64_path, 0))
-        if save_ok:
+        save_flags = (getattr(ida_loader, "DBFL_TEMP", 0) | getattr(ida_loader, "DBFL_COMP", 0)) if keep_open else 0
+        save_ok = bool(ida_loader.save_database(save_i64_path, save_flags))
+        if save_ok and not keep_open:
             try:
                 ida_loader.set_database_flag(ida_loader.DBFL_KILL, True)
             except Exception:
@@ -694,13 +833,33 @@ def main():
         if snap is not None:
             refreshed_symbols.append(snap)
 
-    payload = {
+    return {
         "saved": save_ok,
         "save_error": save_err,
         "warnings": warnings,
         "results": results,
         "symbols": refreshed_symbols,
     }
+
+
+def main():
+    args = list(idc.ARGV) if hasattr(idc, "ARGV") else sys.argv
+    if len(args) < 4:
+        sys.stderr.write("Usage: ida_mutate.py <ops_json> <out_json> <save_i64_path>\n")
+        ida_pro.qexit(1)
+
+    ops_path = args[1]
+    out_path = args[2]
+    save_i64_path = args[3]
+
+    ida_auto.auto_wait()
+    hexrays_mod = init_hexrays()
+    image_base = int(ida_nalt.get_imagebase() or 0)
+
+    with open(ops_path, "r", encoding="utf-8") as f:
+        ops = json.load(f)
+
+    payload = apply_ops_batch(ops, hexrays_mod, image_base, save_i64_path, keep_open=False)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f)
 

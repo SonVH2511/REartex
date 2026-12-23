@@ -160,7 +160,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	taskID, _, ok := s.resolveLiveTaskID(r)
+	taskID, liveTask, ok := s.resolveLiveTaskID(r)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
@@ -413,14 +413,12 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "set_num_format":
-			fmtKind := strings.ToLower(strings.TrimSpace(op.NewValue))
-			switch fmtKind {
-			case "char", "hex", "dec", "bin", "oct", "default":
-				op.NewValue = fmtKind
-			default:
-				writeErr(w, http.StatusBadRequest, fmt.Sprintf("ops[%d]: new_value must be one of char|hex|dec|bin|oct|default", idx))
+			normFmt, valid := re.NormalizeIDBNumFormat(op.NewValue)
+			if !valid {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("ops[%d]: new_value must be one of char|hex|dec|bin|oct|default|enum:<EnumOrMemberName>", idx))
 				return
 			}
+			op.NewValue = normFmt
 		}
 
 		toInsert = append(toInsert, op)
@@ -462,6 +460,7 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 
 	idbSaved := false
 	if isManagedArtifact {
+		resp.BackendMode = "managed_overlay"
 		// Instant task-scoped managed source overlay (~1ms, zero external decompiler relaunch).
 		allActive, _ := pg.ListActiveREIDBOpsAsc(taskID, aid)
 		for idx := range persisted {
@@ -490,6 +489,8 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 			resp.Warnings = []string{mErr.Error()}
 		} else {
 			idbSaved = mutRes.Saved
+			resp.BackendMode = mutRes.BackendMode
+			resp.ElapsedMs = mutRes.ElapsedMs
 			var allWarnings []string
 			if mutRes.SaveError != "" {
 				allWarnings = append(allWarnings, mutRes.SaveError)
@@ -550,6 +551,65 @@ func (s *Server) reMutateIDB(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp.Ops = persisted
+	if liveTask != nil {
+		var detailLines []string
+		for _, op := range persisted {
+			line := fmt.Sprintf("- #%d %s @ 0x%x", op.ID, op.OpKind, op.VA)
+			if op.FuncVA != nil && *op.FuncVA > 0 && *op.FuncVA != op.VA {
+				line += fmt.Sprintf(" (func 0x%x)", *op.FuncVA)
+			}
+			if op.TargetName != "" {
+				line += fmt.Sprintf(" target=%q", op.TargetName)
+			}
+			if op.NewValue != "" {
+				val := op.NewValue
+				if len(val) > 160 {
+					val = val[:160] + "..."
+				}
+				line += fmt.Sprintf(" -> %q", val)
+			}
+			if op.PatchedBytes != "" {
+				line += fmt.Sprintf(" bytes=%q", op.PatchedBytes)
+			}
+			if op.SyncedToIDB {
+				line += " [synced]"
+			} else {
+				line += " [pending]"
+			}
+			detailLines = append(detailLines, line)
+		}
+		if len(resp.Warnings) > 0 {
+			detailLines = append(detailLines, "Warnings: "+strings.Join(resp.Warnings, "; "))
+		}
+		modeLabel := resp.BackendMode
+		if modeLabel == "" {
+			modeLabel = "ledger_only"
+		}
+		metaBytes, _ := json.Marshal(map[string]any{
+			"artifact_id":   aid,
+			"backend_mode":  modeLabel,
+			"elapsed_ms":    resp.ElapsedMs,
+			"synced_count":  resp.SyncedCount,
+			"total_count":   resp.TotalCount,
+			"synced_to_idb": resp.SyncedToIDB,
+			"author":        author,
+		})
+		worker := "external-brain"
+		if strings.EqualFold(author, "analyst") || strings.EqualFold(author, "ui") {
+			worker = "analyst"
+		}
+		act := s.emitTaskActivity(liveTask, db.Activity{
+			Worker:    worker,
+			Kind:      "tool_result",
+			Tool:      "re_idb_apply_ops",
+			ToolUseID: newServerToolUseID("idbmut"),
+			IsError:   !resp.SyncedToIDB && len(resp.Warnings) > 0,
+			Summary:   fmt.Sprintf("IDB mutate (%s, %dms): %d/%d synced on artifact #%d (%s)", modeLabel, resp.ElapsedMs, resp.SyncedCount, resp.TotalCount, aid, art.Filename),
+			Detail:    strings.Join(detailLines, "\n"),
+			Metadata:  stampExecutionOrigin(metaBytes, re.ExecOriginBackend),
+		})
+		resp.ActivityID = act.ID
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -558,7 +618,7 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	taskID, _, ok := s.resolveLiveTaskID(r)
+	taskID, liveTask, ok := s.resolveLiveTaskID(r)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
@@ -680,6 +740,15 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 			sz = 1
 		}
 		inverse = &re.IDBOp{OpKind: "undefine", VA: op.VA, FuncVA: op.FuncVA, ByteLen: sz}
+	case "set_num_format":
+		restoreFmt := "default"
+		for i := len(remainingOps) - 1; i >= 0; i-- {
+			if remainingOps[i].OpKind == "set_num_format" && remainingOps[i].VA == op.VA && remainingOps[i].TargetName == op.TargetName && remainingOps[i].NewValue != "" {
+				restoreFmt = remainingOps[i].NewValue
+				break
+			}
+		}
+		inverse = &re.IDBOp{OpKind: "set_num_format", VA: op.VA, FuncVA: op.FuncVA, TargetName: op.TargetName, NewValue: restoreFmt}
 	}
 
 	resp := re.IDBMutateResponse{
@@ -769,6 +838,13 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	} else if op.OpKind == "idapython" {
+		resp.TotalCount = 1
+		resp.SyncedCount = 0
+		resp.SyncedToIDB = false
+		msg := "idapython mutations cannot be automatically inverted in the cached .i64; marked reverted in ledger only — run a compensating op/script or replay active ops from the baseline .i64"
+		resp.Warnings = []string{msg}
+		resp.IDBWarning = msg
 	}
 	if (!resp.SyncedToIDB || !op.SyncedToIDB) && (managedSym == nil || !re.IsManagedSource(managedSym.Source)) {
 		switch op.OpKind {
@@ -801,6 +877,26 @@ func (s *Server) reRevertIDBOp(w http.ResponseWriter, r *http.Request) {
 		case "make_func":
 			_ = pg.DeleteRESymbolOverrideForTask(taskID, aid, op.VA)
 		}
+	}
+
+	if liveTask != nil {
+		metaBytes, _ := json.Marshal(map[string]any{
+			"artifact_id":   aid,
+			"op_id":         op.ID,
+			"op_kind":       op.OpKind,
+			"synced_to_idb": resp.SyncedToIDB,
+		})
+		act := s.emitTaskActivity(liveTask, db.Activity{
+			Worker:    "analyst",
+			Kind:      "tool_result",
+			Tool:      "re_idb_revert_op",
+			ToolUseID: newServerToolUseID("idbrev"),
+			IsError:   !resp.SyncedToIDB && len(resp.Warnings) > 0,
+			Summary:   fmt.Sprintf("IDB revert op #%d (%s @ 0x%x) on artifact #%d (%s)", op.ID, op.OpKind, op.VA, aid, art.Filename),
+			Detail:    strings.Join(resp.Warnings, "\n"),
+			Metadata:  stampExecutionOrigin(metaBytes, re.ExecOriginBackend),
+		})
+		resp.ActivityID = act.ID
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -932,4 +1028,273 @@ func (s *Server) reExportArtifact(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeErr(w, http.StatusBadRequest, "export kind must be i64 | patched | idapython | jobf | renamemap")
 	}
+}
+
+func (s *Server) reListIDASessions(w http.ResponseWriter, r *http.Request) {
+	taskID, _, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"idalib":   re.IDALibRuntimeInfo(),
+		"sessions": re.ListIDASessions(taskID),
+	})
+}
+
+func (s *Server) reCloseTaskIDASessions(w http.ResponseWriter, r *http.Request) {
+	taskID, _, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	re.InvalidateIDASessionsForTask(taskID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"closed":   true,
+		"task_id":  taskID,
+		"sessions": re.ListIDASessions(taskID),
+	})
+}
+
+func (s *Server) reExecIDASession(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, liveTask, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	aid, ok := pathInt(r, "aid")
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "invalid artifact id")
+		return
+	}
+	art, _, err := pg.GetTaskArtifact(taskID, aid)
+	if err != nil {
+		if errors.Is(err, db.ErrREArtifactNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.m.REBlobs() == nil {
+		writeErr(w, http.StatusServiceUnavailable, "artifact blob store unavailable")
+		return
+	}
+	blobPath, err := s.m.REBlobs().BlobPath(art.SHA256)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req struct {
+		Script     string   `json:"script"`
+		Mutate     bool     `json:"mutate"`
+		RefreshVAs []string `json:"refresh_vas"`
+		Note       string   `json:"note"`
+		TimeoutSec int      `json:"timeout_sec"`
+		Compact    bool     `json:"compact"`
+		Author     string   `json:"author"`
+		IntentID   int64    `json:"intent_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	req.Script = strings.TrimSpace(req.Script)
+	if req.Script == "" {
+		writeErr(w, http.StatusBadRequest, "script is required")
+		return
+	}
+	author := strings.TrimSpace(req.Author)
+	if author == "" {
+		author = "external-brain"
+	}
+	worker := "external-brain"
+	if strings.EqualFold(author, "analyst") || strings.EqualFold(author, "ui") {
+		worker = "analyst"
+	}
+	var nodeRef *int64
+	if req.IntentID > 0 {
+		nid := req.IntentID
+		nodeRef = &nid
+	}
+	toolUseID := newServerToolUseID("idasess")
+	modeLabel := "read-only"
+	if req.Mutate {
+		modeLabel = "mutate"
+	}
+	callSummary := fmt.Sprintf("IDB session exec (%s) on artifact #%d (%s)", modeLabel, aid, art.Filename)
+	if strings.TrimSpace(req.Note) != "" {
+		callSummary += " — " + strings.TrimSpace(req.Note)
+	}
+	baseMeta, _ := json.Marshal(map[string]any{
+		"artifact_id": aid,
+		"mutate":      req.Mutate,
+		"author":      author,
+		"note":        strings.TrimSpace(req.Note),
+	})
+	if liveTask != nil {
+		s.emitTaskActivity(liveTask, db.Activity{
+			NodeID:    nodeRef,
+			Worker:    worker,
+			Kind:      "tool_use",
+			Tool:      "re_idb_session_exec",
+			ToolUseID: toolUseID,
+			Summary:   callSummary,
+			Detail:    req.Script,
+			Metadata:  stampExecutionOrigin(baseMeta, re.ExecOriginBackend),
+		})
+	}
+
+	execRes, execErr := re.ExecIDASessionScriptForTask(r.Context(), blobPath, taskID, re.IDASessionExecRequest{
+		Script:     req.Script,
+		Mutate:     req.Mutate,
+		RefreshVAs: req.RefreshVAs,
+		Note:       req.Note,
+		TimeoutSec: req.TimeoutSec,
+	}, "")
+	if execErr != nil {
+		var actID int64
+		if liveTask != nil {
+			act := s.emitTaskActivity(liveTask, db.Activity{
+				NodeID:    nodeRef,
+				Worker:    worker,
+				Kind:      "tool_result",
+				Tool:      "re_idb_session_exec",
+				ToolUseID: toolUseID,
+				IsError:   true,
+				Summary:   fmt.Sprintf("IDB session exec error on artifact #%d: %s", aid, execErr.Error()),
+				Detail:    execErr.Error(),
+				Metadata:  stampExecutionOrigin(baseMeta, re.ExecOriginBackend),
+			})
+			actID = act.ID
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"ok":          false,
+			"error":       execErr.Error(),
+			"activity_id": actID,
+			"idalib":      re.IDALibRuntimeInfo(),
+		})
+		return
+	}
+
+	var refreshed []*re.Symbol
+	var warnings []string
+	var opID int64
+	if req.Mutate {
+		var firstVA uint64
+		if len(execRes.Symbols) > 0 && execRes.Symbols[0].VA != nil {
+			firstVA = *execRes.Symbols[0].VA
+		}
+		savedOp, opErr := pg.InsertREIDBOp(re.IDBOp{
+			TaskID:      taskID,
+			ArtifactID:  aid,
+			OpKind:      "idapython",
+			VA:          firstVA,
+			NewValue:    req.Script,
+			SyncedToIDB: execRes.OK && execRes.Saved,
+			Author:      author,
+			Note:        strings.TrimSpace(req.Note),
+		})
+		if opErr != nil {
+			warnings = append(warnings, "record idapython ledger op failed: "+opErr.Error())
+		} else if savedOp != nil {
+			opID = savedOp.ID
+		}
+		if execRes.SaveError != "" {
+			warnings = append(warnings, execRes.SaveError)
+		}
+		if execRes.OK && execRes.Saved {
+			for _, sym := range execRes.Symbols {
+				up, uErr := pg.UpsertRESymbolOverrideForTask(taskID, aid, sym)
+				if uErr != nil {
+					warnings = append(warnings, fmt.Sprintf("refresh symbol override failed: %v", uErr))
+					continue
+				}
+				if up != nil {
+					pg.EnrichRESymbol(taskID, art, up)
+					if req.Compact {
+						up.Disasm = ""
+						up.Pseudocode = ""
+					} else if up.Disasm != "" {
+						up.Disasm = re.FormatIDADisasmListing(up)
+					}
+					refreshed = append(refreshed, up)
+				}
+			}
+		}
+	}
+
+	var actID int64
+	if liveTask != nil {
+		var detail strings.Builder
+		if execRes.Stdout != "" {
+			detail.WriteString("=== stdout ===\n")
+			detail.WriteString(execRes.Stdout)
+			if !strings.HasSuffix(execRes.Stdout, "\n") {
+				detail.WriteByte('\n')
+			}
+		}
+		if execRes.Stderr != "" {
+			detail.WriteString("=== stderr ===\n")
+			detail.WriteString(execRes.Stderr)
+			if !strings.HasSuffix(execRes.Stderr, "\n") {
+				detail.WriteByte('\n')
+			}
+		}
+		if execRes.Error != "" {
+			detail.WriteString("=== error ===\n")
+			detail.WriteString(execRes.Error)
+			detail.WriteByte('\n')
+		}
+		if len(warnings) > 0 {
+			detail.WriteString("=== warnings ===\n")
+			detail.WriteString(strings.Join(warnings, "\n"))
+			detail.WriteByte('\n')
+		}
+		resMeta, _ := json.Marshal(map[string]any{
+			"artifact_id":     aid,
+			"mutate":          req.Mutate,
+			"saved":           execRes.Saved,
+			"op_id":           opID,
+			"refreshed_count": len(refreshed),
+			"elapsed_ms":      execRes.ElapsedMs,
+			"backend_mode":    execRes.BackendMode,
+			"ida_version":     execRes.IDAVersion,
+		})
+		sum := fmt.Sprintf("IDB session exec (%s, %dms): ok=%v, saved=%v, refreshed=%d on artifact #%d", modeLabel, execRes.ElapsedMs, execRes.OK, execRes.Saved, len(refreshed), aid)
+		act := s.emitTaskActivity(liveTask, db.Activity{
+			NodeID:    nodeRef,
+			Worker:    worker,
+			Kind:      "tool_result",
+			Tool:      "re_idb_session_exec",
+			ToolUseID: toolUseID,
+			IsError:   !execRes.OK || (req.Mutate && !execRes.Saved),
+			Summary:   sum,
+			Detail:    detail.String(),
+			Metadata:  stampExecutionOrigin(resMeta, re.ExecOriginBackend),
+		})
+		actID = act.ID
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              execRes.OK,
+		"error":           execRes.Error,
+		"stdout":          execRes.Stdout,
+		"stderr":          execRes.Stderr,
+		"saved":           execRes.Saved,
+		"save_error":      execRes.SaveError,
+		"op_id":           opID,
+		"activity_id":     actID,
+		"backend_mode":    execRes.BackendMode,
+		"ida_version":     execRes.IDAVersion,
+		"elapsed_ms":      execRes.ElapsedMs,
+		"refreshed_count": len(refreshed),
+		"symbols":         refreshed,
+		"warnings":        warnings,
+	})
 }

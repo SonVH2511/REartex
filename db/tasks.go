@@ -493,11 +493,23 @@ type TaskPatch struct {
 	PlanQuietMode *bool
 	// TargetGate flips the per-task target-gate opt-in; nil = leave unchanged.
 	TargetGate *bool
+	// REProfile updates the RE task profile (e.g. toggling network_policy); nil = leave unchanged.
+	REProfile *re.Profile
 }
 
-// UpdateTask applies a partial task name/pin mutation and returns the updated row.
+// UpdateTask applies a partial task metadata mutation and returns the updated row.
 // Re-pinning an already pinned task preserves its original position.
 func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
+	var reProfJSON *string
+	hasREProf := patch.REProfile != nil
+	if hasREProf {
+		b, err := json.Marshal(patch.REProfile.Normalized())
+		if err != nil {
+			return nil, fmt.Errorf("marshal re_profile: %w", err)
+		}
+		s := string(b)
+		reProfJSON = &s
+	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	pinned_at = CASE
@@ -506,9 +518,10 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 		ELSE NULL
 	END,
 	plan_quiet_mode = CASE WHEN $5::boolean THEN $6 ELSE plan_quiet_mode END,
-	target_gate = CASE WHEN $7::boolean THEN $8 ELSE target_gate END
+	target_gate = CASE WHEN $7::boolean THEN $8 ELSE target_gate END,
+	re_profile = CASE WHEN $9::boolean THEN $10::jsonb ELSE re_profile END
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.PlanQuietMode != nil, patch.PlanQuietMode, patch.TargetGate != nil, patch.TargetGate))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.PlanQuietMode != nil, patch.PlanQuietMode, patch.TargetGate != nil, patch.TargetGate, hasREProf, reProfJSON))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

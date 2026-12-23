@@ -62,9 +62,9 @@ func (v ReportVisual) payload(kind string) (PoCCapturePayload, error) {
 		}
 		lang := strings.ToLower(strings.TrimSpace(v.Language))
 		switch lang {
-		case "json", "http", "powershell", "shell", "text":
+		case "json", "http", "powershell", "shell", "text", "asm", "hexdump", "llvm":
 		default:
-			return p, errors.New("language must be json, http, powershell, shell or text")
+			return p, errors.New("language must be json, http, powershell, shell, text, asm, hexdump or llvm")
 		}
 		code := strings.TrimSuffix(strings.ReplaceAll(v.Snippet, "\r\n", "\n"), "\n")
 		n := CountCodeLines(code)

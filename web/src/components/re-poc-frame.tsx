@@ -134,13 +134,80 @@ export interface ComputedPoCSlice {
   gutterPx: number;
 }
 
-// Snippets are untrusted excerpts. Preserve text and spacing; never parse them as HTML or ASM.
-function snippetTokens(raw: string, language?: string): CodeToken[] {
+// Snippets are untrusted excerpts. Preserve text and spacing; never parse them as HTML.
+export function snippetTokens(raw: string, language?: string): CodeToken[] {
   const text = raw.replace(/\t/g, "    ");
-  const plain = (text: string): CodeToken => ({ kind: "plain", text });
+  const plain = (t: string): CodeToken => ({ kind: "plain", text: t });
   if (language === "http") {
     const field = /^([\w-]+:|HTTP\/[\d.]+|[A-Z]+(?= ))/.exec(text);
     return field ? [{ kind: "control", text: field[0] }, plain(text.slice(field[0].length))] : [plain(text)];
+  }
+  if (language === "hexdump") {
+    const m = /^(\s*(?:0x)?[0-9a-fA-F]{4,16}:?)(\s+)((?:[0-9a-fA-F]{2}\s+)+)(.*)$/.exec(text);
+    if (!m) return [plain(text)];
+    const out: CodeToken[] = [
+      { kind: "asm_addr", text: m[1] },
+      plain(m[2]),
+      { kind: "asm_bytes", text: m[3] },
+    ];
+    if (m[4]) {
+      const ascii = /^(\s*)(\|.*\|)$/.exec(m[4]);
+      if (ascii) {
+        if (ascii[1]) out.push(plain(ascii[1]));
+        out.push({ kind: "string", text: ascii[2] });
+      } else {
+        out.push(plain(m[4]));
+      }
+    }
+    return out;
+  }
+  if (language === "asm") {
+    const tokens: CodeToken[] = [];
+    const asmRe =
+      /(?:;|\/\/).*$|^\s*(?:\.[a-zA-Z0-9_]+:)?(?:0x)?[0-9a-fA-F]{4,16}:|"(?:\\.|[^"\\])*"|'[^']*'|\b(?:call|jmp|je|jne|jz|jnz|jg|jge|jl|jle|ja|jae|jb|jbe|jo|jno|js|jns|jp|jnp|jcxz|jecxz|jrcxz|loop|loope|loopne|ret|retn|iret|iretd|iretq|syscall|sysenter|int|int3|ud2|br|bl|blr|cbz|cbnz|tbz|tbnz|b(?:\.[a-z]+)?)\b|\b(?:mov|movzx|movsx|movsxd|movabs|lea|push|pop|xchg|cmov[a-z]+|set[a-z]+|ldr|str|stp|ldp|adr|adrp)\b|\b(?:add|sub|adc|sbb|mul|imul|div|idiv|inc|dec|neg|not|and|or|xor|shl|shr|sal|sar|rol|ror|rcl|rcr|cmp|test|bt|bts|btr|btc|nop|cdq|cqo|cbw|cwde|cdqe)\b|\b(?:r(?:ax|bx|cx|dx|si|di|bp|sp|ip|8|9|10|11|12|13|14|15)[dwb]?|e(?:ax|bx|cx|dx|si|di|bp|sp|ip)|[abcd][hlx]|[sd]il?|[bs]pl?|[xyz]mm\d+|cr\d+|dr\d+|[cdefgs]s|x\d{1,2}|w\d{1,2}|sp|lr|pc)\b|\b(?:0x[0-9a-fA-F]+|[0-9a-fA-F]+h|\d+)\b|\b(?:loc|sub|off|byte|word|dword|qword|unk|dat)_[0-9a-fA-F]+\b/gi;
+    let offset = 0;
+    for (const match of text.matchAll(asmRe)) {
+      const start = match.index;
+      if (start > offset) tokens.push(plain(text.slice(offset, start)));
+      const part = match[0];
+      offset = start + part.length;
+      let kind: CodeToken["kind"] = "plain";
+      if (part.startsWith(";") || part.startsWith("//")) kind = "comment";
+      else if (start === 0 && /:$/.test(part.trim())) kind = "asm_addr";
+      else if (part[0] === '"' || part[0] === "'") kind = "string";
+      else if (/^(?:loc|sub|off|byte|word|dword|qword|unk|dat)_/i.test(part)) kind = "label_ref";
+      else if (/^(?:0x[0-9a-f]+|[0-9a-f]+h|\d+)$/i.test(part)) kind = "number";
+      else if (/^(?:call|jmp|j[a-z]+|loop[a-z]*|ret[a-z]*|iret[a-z]*|syscall|sysenter|int3?|ud2|br|bl|blr|cbn?z|tbn?z|b(?:\.[a-z]+)?)$/i.test(part)) kind = "asm_branch";
+      else if (/^(?:mov[a-z]*|lea|push|pop|xchg|cmov[a-z]+|set[a-z]+|ldr|str|stp|ldp|adrp?)$/i.test(part)) kind = "asm_move";
+      else if (/^(?:r(?:ax|bx|cx|dx|si|di|bp|sp|ip|8|9|1[0-5])[dwb]?|e(?:ax|bx|cx|dx|si|di|bp|sp|ip)|[abcd][hlx]|[sd]il?|[bs]pl?|[xyz]mm\d+|cr\d+|dr\d+|[cdefgs]s|x\d{1,2}|w\d{1,2}|sp|lr|pc)$/i.test(part)) kind = "asm_reg";
+      else kind = "asm_alu";
+      tokens.push({ kind, text: part });
+    }
+    if (offset < text.length) tokens.push(plain(text.slice(offset)));
+    return tokens;
+  }
+  if (language === "llvm") {
+    const tokens: CodeToken[] = [];
+    const llvmRe =
+      /;.*$|"(?:\\.|[^"\\])*"|@[\w.$"-]+|%[\w.$"-]+|\b(?:define|declare|ret|br|switch|unreachable|resume|invoke|call|tail|musttail|icmp|fcmp|phi|select|alloca|load|store|getelementptr|inbounds|bitcast|inttoptr|ptrtoint|trunc|zext|sext|add|sub|mul|udiv|sdiv|urem|srem|shl|lshr|ashr|and|or|xor|nsw|nuw|exact|align|to|label|null|undef|poison|true|false|eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)\b|\b(?:void|ptr|i1|i8|i16|i32|i64|i128|half|float|double|x86_fp80)\b|-?\b(?:0x[0-9a-fA-F]+|\d+)\b/g;
+    let offset = 0;
+    for (const match of text.matchAll(llvmRe)) {
+      const start = match.index;
+      if (start > offset) tokens.push(plain(text.slice(offset, start)));
+      const part = match[0];
+      offset = start + part.length;
+      let kind: CodeToken["kind"] = "control";
+      if (part[0] === ";") kind = "comment";
+      else if (part[0] === '"') kind = "string";
+      else if (part[0] === "@") kind = "global_sym";
+      else if (part[0] === "%") kind = "var";
+      else if (/^-?(?:0x[0-9a-fA-F]+|\d+)$/.test(part)) kind = "number";
+      else if (/^(?:void|ptr|i1|i8|i16|i32|i64|i128|half|float|double|x86_fp80)$/.test(part)) kind = "type";
+      else if (/^(?:add|sub|mul|udiv|sdiv|urem|srem|shl|lshr|ashr|and|or|xor|trunc|zext|sext|bitcast|inttoptr|ptrtoint|load|store|alloca|getelementptr|phi|select)$/.test(part)) kind = "asm_alu";
+      tokens.push({ kind, text: part });
+    }
+    if (offset < text.length) tokens.push(plain(text.slice(offset)));
+    return tokens;
   }
   const json = language === "json";
   if (!json && language !== "shell" && language !== "powershell") return [plain(text)];

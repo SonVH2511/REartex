@@ -282,21 +282,30 @@ RUN chmod +x /app/artex /app/start.sh && mkdir -p -m 0700 /app/keys \
 # when the container runs without docker-compose.yml's no-new-privileges.
 RUN find / -xdev -perm /6000 -type f -exec chmod a-s {} +
 # Python dependencies for RE client malware report DOCX export, offline SVG->PNG rendering,
-# and analytical RE solvers (re_python_solve / async solver jobs).
+# and analytical RE / deobfuscation / devirtualization solvers (re_python_solve / async solver jobs).
 ARG PYTHON_DOCX_VERSION=1.1.2
 ARG PYMUPDF_VERSION=1.25.5
-RUN pip install --no-cache-dir \
+RUN set -eux; \
+    pip install --no-cache-dir \
       "python-docx==${PYTHON_DOCX_VERSION}" \
       "pymupdf==${PYMUPDF_VERSION}" \
       "z3-solver>=4.13.0" \
       "unicorn>=2.0.1" \
       "capstone>=5.0.1" \
       "pefile>=2023.2.7" \
+      "pyelftools>=0.29" \
       "lief>=0.15.0" \
+      "pyvex>=9.2.0" \
       "pycryptodome>=3.20.0" \
       "sympy>=1.13.0" \
-      "gmpy2>=2.2.0" \
-    && python3 -c "import docx, pymupdf, z3, unicorn, capstone, pefile, lief, Crypto, sympy, gmpy2"
+      "gmpy2>=2.2.0"; \
+    if [ "${TARGETARCH:-amd64}" = "amd64" ]; then \
+      pip install --no-cache-dir \
+        "keystone-engine>=0.9.2" \
+        "triton-library>=1.0.0rc4"; \
+      python3 -c "import keystone, triton"; \
+    fi; \
+    python3 -c "import docx, pymupdf, z3, unicorn, capstone, pefile, elftools, lief, pyvex, Crypto, sympy, gmpy2"
 COPY skills/ /app/skills/
 COPY scripts/export_malware_docx.py scripts/render_flow_png.py scripts/render_poc_png.py /app/scripts/
 RUN chmod +x /app/scripts/export_malware_docx.py /app/scripts/render_flow_png.py /app/scripts/render_poc_png.py

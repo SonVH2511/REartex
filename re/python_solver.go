@@ -178,7 +178,7 @@ func hostIsolation(mode SolverIsolationMode) SolverIsolationStatus {
 // emulation, pefile/LIEF structural parsing, custom VM lifting, or stage extraction).
 type PythonSolveRequest struct {
 	Script        string              // Python 3 script source
-	Runtime       string              // "python" (default) | "sage" (sage --python) | "wsl_python" (WSL Python w/ fpylll)
+	Runtime       string              // "python" (default) | "sage" (sage --python) | "wsl_python" (WSL Linux Python w/ RE & lattice packages)
 	PrimaryBlob   string              // Read-only path to the primary artifact (optional)
 	ArtifactBlobs map[string]string   // Map of artifact_id -> read-only blob path
 	Timeout       time.Duration       // Default 60s, max 180s (or MaxTimeout when specified by async jobs)
@@ -239,7 +239,7 @@ func normalizeSolverNetworkPolicy(raw string) string {
 func checkForbiddenPythonScript(code, netPolicy string) error {
 	clean := stripPythonComments(code)
 	if m := forbiddenExecRe.FindString(clean); m != "" {
-		return fmt.Errorf("re_python_solve forbids spawning host OS processes (%s); for .7z/.zip archives or local paths use re_extract_archive, or use py7zr/pyzipper/zipfile/z3/capstone/pefile/lief/pycryptodome/unicorn in Python", m)
+		return fmt.Errorf("re_python_solve forbids spawning host OS processes (%s); for .7z/.zip archives or local paths use re_extract_archive, or use py7zr/pyzipper/zipfile/z3/capstone/keystone/triton/pyvex/angr/pefile/elftools/lief/pycryptodome/unicorn in Python", m)
 	}
 	if m := forbiddenMemLoadRe.FindString(clean); m != "" {
 		return fmt.Errorf("re_python_solve forbids loading or executing native/decoded payloads in memory (%s); save raw/decrypted Stage-N bytes to ARTEX_EXTRACT_DIR for static RE instead of auto-loading payloads into memory", strings.TrimSpace(m))
@@ -304,7 +304,7 @@ type PythonPackageStatus struct {
 }
 
 // PythonSolverEnv summarizes the truthfully probed Python backend interpreter
-// and installed/missing RE & crypto packages plus alternate math runtimes (e.g. SageMath/WSL fpylll).
+// and installed/missing RE, deobfuscation, and crypto packages plus alternate runtimes (SageMath / WSL Python).
 type PythonSolverEnv struct {
 	Available      bool                  `json:"available"`
 	Interpreter    string                `json:"interpreter,omitempty"`
@@ -448,7 +448,7 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 		}
 	}
 
-	// 2. On Windows, inspect WSL distros for SageMath (`sage`) and Linux Python w/ `fpylll`.
+	// 2. On Windows, inspect WSL distros for SageMath (`sage`) and Linux Python w/ RE, deobf, or lattice packages.
 	if runtime.GOOS == "windows" {
 		if wslBin, err := exec.LookPath("wsl.exe"); err == nil {
 			listCtx, listCancel := context.WithTimeout(ctx, 4*time.Second)
@@ -458,7 +458,7 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 			listCancel()
 			if lErr == nil {
 				distros := decodeWSLListOutput(out)
-				const wslProbeCmd = `echo "SAGE:$(command -v sage)"; echo "PYTHON:$(command -v python3)"; python3 -c "import importlib.util; mods=[m for m in ['fpylll','flint','gmpy2','sympy','z3','Crypto','numpy','pysat'] if importlib.util.find_spec(m)]; print('PYMODS:' + ','.join(mods))" 2>/dev/null || true`
+				const wslProbeCmd = `echo "SAGE:$(command -v sage)"; echo "PYTHON:$(command -v python3)"; python3 -c "import importlib.util; mods=[m for m in ['angr','capstone','Crypto','elftools','flint','fpylll','gmpy2','keystone','lief','numpy','pefile','pysat','pyvex','sympy','triton','unicorn','z3'] if importlib.util.find_spec(m)]; print('PYMODS:' + ','.join(mods))" 2>/dev/null || true`
 				for i, distro := range distros {
 					if i >= 4 {
 						break
@@ -509,14 +509,17 @@ func probeAlternateRuntimes(ctx context.Context) []SolverRuntimeStatus {
 							}
 						}
 					}
-					hasFpylll := false
+					hasWSLREMod := false
 					for _, m := range pyMods {
-						if m == "fpylll" {
-							hasFpylll = true
+						switch m {
+						case "fpylll", "angr", "triton", "keystone", "flint", "lief", "pyvex", "unicorn", "z3":
+							hasWSLREMod = true
+						}
+						if hasWSLREMod {
 							break
 						}
 					}
-					if hasFpylll {
+					if pythonPath != "" && hasWSLREMod {
 						if _, exists := found["wsl_python"]; !exists {
 							found["wsl_python"] = resolvedAltRuntime{
 								Name:      "wsl_python",
@@ -594,7 +597,7 @@ func detectedRuntime(ctx context.Context, name string) (resolvedAltRuntime, bool
 }
 
 // ProbePythonSolverEnv runs a live read-only availability check on the interpreter
-// selected by FindPythonInterpreter, plus any alternate math runtimes (SageMath / WSL fpylll).
+// selected by FindPythonInterpreter, plus any alternate runtimes (SageMath / WSL Python).
 func ProbePythonSolverEnv(ctx context.Context) PythonSolverEnv {
 	pyBin, err := FindPythonInterpreter()
 	if err != nil {
@@ -622,18 +625,23 @@ func ProbePythonSolverEnv(ctx context.Context) PythonSolverEnv {
 }
 
 const solverPackageSpecs = `[
+    ("angr", "angr", ["angr"]),
     ("capstone", "capstone", ["capstone"]),
     ("fpylll", "fpylll", ["fpylll"]),
     ("galois", "galois", ["galois"]),
     ("gmpy2", "gmpy2", ["gmpy2"]),
+    ("keystone-engine", "keystone", ["keystone-engine"]),
     ("lief", "lief", ["lief"]),
     ("numpy", "numpy", ["numpy"]),
     ("pefile", "pefile", ["pefile"]),
     ("pycryptodome", "Crypto", ["pycryptodome", "pycryptodomex"]),
+    ("pyelftools", "elftools", ["pyelftools"]),
     ("python-flint", "flint", ["python-flint"]),
+    ("pyvex", "pyvex", ["pyvex"]),
     ("sagemath", "sage", ["sagemath", "sage"]),
     ("scipy", "scipy", ["scipy"]),
     ("sympy", "sympy", ["sympy"]),
+    ("triton-library", "triton", ["triton-library", "triton"]),
     ("unicorn", "unicorn", ["unicorn"]),
     ("z3-solver", "z3", ["z3-solver", "z3"]),
 ]`
@@ -786,6 +794,11 @@ func buildBubblewrapArgs(bwrapBin, pyBin, tmpDir, scriptPath string, req PythonS
 		if _, err := os.Stat(cpDir); err == nil {
 			args = append(args, "--bind", cpDir, cpDir)
 		}
+	}
+
+	// Optional local deobfuscation kits (strictly read-only inside sandbox)
+	if deobfKits := DetectLocalDeobfKits(); deobfKits.Available {
+		args = append(args, "--ro-bind", deobfKits.Dir, deobfKits.Dir)
 	}
 
 	// Writable working/extract temp directory only
@@ -951,6 +964,7 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 	}
 
 	artMapJSON, _ := json.Marshal(matReq.ArtifactBlobs)
+	deobfKits := DetectLocalDeobfKits()
 	var cmd *exec.Cmd
 	if runtimeName != "python" && altRT.WSL {
 		wslBlobs := make(map[string]string, len(matReq.ArtifactBlobs))
@@ -978,6 +992,9 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 			"ARTEX_SOLVER_ISOLATION=" + isoStatus.Backend,
 			"ARTEX_NETWORK_POLICY=" + netPolicy,
 			"ARTEX_SOLVER_RUNTIME=" + runtimeName,
+		}
+		if deobfKits.Available {
+			wslArgs = append(wslArgs, "ARTEX_DEOBF_DIR="+windowsToWSLPath(deobfKits.Dir))
 		}
 		if checkpointDir != "" {
 			wslCPDir := windowsToWSLPath(checkpointDir)
@@ -1030,6 +1047,9 @@ func RunPythonSolver(ctx context.Context, req PythonSolveRequest) (*PythonSolveR
 				"ARTEX_CHECKPOINT_DIR="+checkpointDir,
 				"ARTEX_CHECKPOINT_FILE="+filepath.Join(checkpointDir, "checkpoint.json"),
 			)
+		}
+		if deobfKits.Available {
+			env = append(env, "ARTEX_DEOBF_DIR="+deobfKits.Dir)
 		}
 		if jid := strings.TrimSpace(req.JobID); jid != "" {
 			env = append(env, "ARTEX_JOB_ID="+jid)

@@ -31,12 +31,14 @@ var idaArtifactLocks sync.Map // map[string]*sync.Mutex
 // receive the read-only artifact path inside an isolated temporary directory.
 type StaticRunOptions struct {
 	Timeout         time.Duration
-	TaskID          int64  // optional task scope so hydration reads task-private .i64 overlay when present
-	TargetAddresses string // comma-separated hex VAs/RVAs (e.g. "0x67e81e,0x67eb83") for fast targeted IDA Hex-Rays decompilation!
-	StartAddress    string // optional hex VA for bounded llvm-objdump disassembly
-	StopAddress     string // optional hex VA for bounded llvm-objdump disassembly
-	TypeFilter      string // optional .NET type filter for dnSpy.Console
-	ScriptDir       string // optional directory containing scripts/re/*.py
+	TaskID          int64    // optional task scope so hydration reads task-private .i64 overlay when present
+	TargetAddresses string   // comma-separated hex VAs/RVAs (e.g. "0x67e81e,0x67eb83") for fast targeted IDA Hex-Rays or Kuna decompilation/devirtualization
+	StartAddress    string   // optional hex VA for bounded llvm-objdump disassembly
+	StopAddress     string   // optional hex VA for bounded llvm-objdump disassembly
+	TypeFilter      string   // optional .NET type filter for dnSpy.Console
+	ScriptDir       string   // optional directory containing scripts/re/*.py
+	Deobfuscate     string   // optional Kuna --deobfuscate selector ("auto", "off", "devirtualize", or comma-separated techniques)
+	Assertions      []string // optional Kuna --assert inline directives (@file paths forbidden)
 }
 
 const maxStaticToolOutput = 16 << 20 // 16 MiB cap per invocation
@@ -46,7 +48,7 @@ const maxStaticToolOutput = 16 << 20 // 16 MiB cap per invocation
 func RunStaticProvider(ctx context.Context, provider, blobPath string, am *AddressMap, opts StaticRunOptions) (*ImportedAnalysisBundle, error) {
 	prov := strings.ToLower(strings.TrimSpace(provider))
 	if prov == "" {
-		return nil, errors.New("provider is required (supported: die, rizin, llvm-objdump, ghidra, jadx, dnspy, ida)")
+		return nil, errors.New("provider is required (supported: die, rizin, llvm-objdump, ghidra, jadx, dnspy, upx, ida, kuna)")
 	}
 	st, err := os.Stat(blobPath)
 	if err != nil || st.IsDir() {
@@ -61,7 +63,7 @@ func RunStaticProvider(ctx context.Context, provider, blobPath string, am *Addre
 			} else {
 				timeout = 480 * time.Second
 			}
-		} else if prov == "ghidra" {
+		} else if prov == "ghidra" || prov == "kuna" {
 			timeout = 180 * time.Second
 		} else {
 			timeout = 90 * time.Second
@@ -70,6 +72,8 @@ func RunStaticProvider(ctx context.Context, provider, blobPath string, am *Addre
 	maxCap := 300 * time.Second
 	if isIDA {
 		maxCap = 600 * time.Second
+	} else if prov == "kuna" {
+		maxCap = 360 * time.Second
 	}
 	if timeout > maxCap {
 		timeout = maxCap
@@ -94,8 +98,10 @@ func RunStaticProvider(ctx context.Context, provider, blobPath string, am *Addre
 		return runUPXUnpack(runCtx, blobPath)
 	case "ida", "ida-import", "idat":
 		return runIDAHeadless(runCtx, blobPath, am, opts)
+	case "kuna":
+		return runKuna(runCtx, blobPath, am, opts)
 	default:
-		return nil, fmt.Errorf("unsupported static provider %q (supported: die, rizin, llvm-objdump, ghidra, jadx, dnspy, upx, ida)", provider)
+		return nil, fmt.Errorf("unsupported static provider %q (supported: die, rizin, llvm-objdump, ghidra, jadx, dnspy, upx, ida, kuna)", provider)
 	}
 }
 
@@ -988,6 +994,19 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 	workDir, workI64, hasCachedI64, err := resolveExportWorkIDB(baseDir, baseI64, taskDir, taskI64, opts.TaskID)
 	if err != nil {
 		return nil, err
+	}
+
+	// Fast path: hydrate targeted VAs through the warm persistent idalib session (~15ms).
+	if hasCachedI64 && targets != "" {
+		if bundle, hErr := tryHydrateViaSession(ctx, baseDir, workI64, blobPath, opts.TaskID, am, targets, opts.ScriptDir); hErr == nil && bundle != nil {
+			bundle.Summary["binary_path"] = bin
+			return bundle, nil
+		}
+	}
+
+	// Whole-binary build/re-export writes workI64 via idat64; evict any warm session first.
+	if !hasCachedI64 || targets == "" {
+		invalidateIDASessionByBaseDir(baseDir, opts.TaskID)
 	}
 
 	var inputPath, mode string

@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/re"
 )
 
 const (
@@ -15,20 +16,23 @@ const (
 	maxTaskMetadataRequestSize = 16 << 10
 )
 
-// updateTaskMetadata changes list-only task metadata. It intentionally does not
-// touch lifecycle state, scheduling, or the task's immutable description/goal.
+// updateTaskMetadata changes list-only task metadata (and optional RE profile / network_policy).
+// It intentionally does not touch lifecycle state, scheduling, or immutable description/goal.
 func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	taskID := r.PathValue("id")
-	if _, ok := s.m.Task(taskID); !ok {
+	curTask, ok := s.m.Task(taskID)
+	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxTaskMetadataRequestSize)
 	var request struct {
-		Name          *string `json:"name"`
-		Pinned        *bool   `json:"pinned"`
-		PlanQuietMode *bool   `json:"plan_quiet_mode"`
-		TargetGate    *bool   `json:"target_gate"`
+		Name          *string     `json:"name"`
+		Pinned        *bool       `json:"pinned"`
+		PlanQuietMode *bool       `json:"plan_quiet_mode"`
+		TargetGate    *bool       `json:"target_gate"`
+		NetworkPolicy *string     `json:"network_policy"`
+		REProfile     *re.Profile `json:"re_profile"`
 	}
 	if err := decode(w, r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -39,8 +43,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil && request.PlanQuietMode == nil && request.TargetGate == nil {
-		writeErr(w, http.StatusBadRequest, "at least one of name, pinned, plan_quiet_mode or target_gate must be provided")
+	if request.Name == nil && request.Pinned == nil && request.PlanQuietMode == nil && request.TargetGate == nil && request.NetworkPolicy == nil && request.REProfile == nil {
+		writeErr(w, http.StatusBadRequest, "at least one of name, pinned, plan_quiet_mode, target_gate, network_policy or re_profile must be provided")
 		return
 	}
 	if request.Name != nil {
@@ -55,7 +59,30 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned, PlanQuietMode: request.PlanQuietMode, TargetGate: request.TargetGate})
+	var nextProfile *re.Profile
+	if request.REProfile != nil || request.NetworkPolicy != nil {
+		prof := curTask.REProfile
+		if request.REProfile != nil {
+			prof = *request.REProfile
+		}
+		if request.NetworkPolicy != nil {
+			np := strings.ToLower(strings.TrimSpace(*request.NetworkPolicy))
+			if np != "offline" && np != "restricted" {
+				writeErr(w, http.StatusBadRequest, "network_policy must be 'offline' or 'restricted'")
+				return
+			}
+			prof.NetworkPolicy = np
+		}
+		norm := prof.Normalized()
+		nextProfile = &norm
+	}
+	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{
+		Name:          request.Name,
+		Pinned:        request.Pinned,
+		PlanQuietMode: request.PlanQuietMode,
+		TargetGate:    request.TargetGate,
+		REProfile:     nextProfile,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

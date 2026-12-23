@@ -2653,13 +2653,25 @@ FROM (
            COALESCE(ov.rva, s.rva) AS rva,
            COALESCE(ov.file_offset, s.file_offset) AS file_offset,
            CASE WHEN COALESCE(ov.size, 0) > 0 THEN ov.size ELSE s.size END AS size,
-           COALESCE(NULLIF(ov.confidence, ''), COALESCE(s.confidence,'')) AS confidence,
-           COALESCE(NULLIF(ov.source, ''), COALESCE(s.source,'')) AS source,
+           CASE
+                WHEN COALESCE(ov.pseudocode, '') <> '' THEN COALESCE(NULLIF(ov.confidence, ''), COALESCE(s.confidence, ''))
+                WHEN s.pseudocode <> '' THEN COALESCE(s.confidence, '')
+                WHEN COALESCE(ov.disasm, '') <> '' THEN COALESCE(NULLIF(ov.confidence, ''), COALESCE(s.confidence, ''))
+                WHEN s.disasm <> '' THEN COALESCE(s.confidence, '')
+                ELSE COALESCE(NULLIF(ov.confidence, ''), COALESCE(s.confidence, ''))
+           END AS confidence,
+           CASE
+                WHEN COALESCE(ov.pseudocode, '') <> '' THEN COALESCE(NULLIF(ov.attrs->>'pseudocode_source', ''), NULLIF(ov.source, ''), COALESCE(s.source, ''))
+                WHEN s.pseudocode <> '' THEN COALESCE(NULLIF(s.attrs->>'pseudocode_source', ''), COALESCE(s.source, ''))
+                WHEN COALESCE(ov.disasm, '') <> '' THEN COALESCE(NULLIF(ov.attrs->>'disasm_source', ''), NULLIF(ov.source, ''), COALESCE(s.source, ''))
+                WHEN s.disasm <> '' THEN COALESCE(NULLIF(s.attrs->>'disasm_source', ''), COALESCE(s.source, ''))
+                ELSE COALESCE(NULLIF(ov.source, ''), COALESCE(s.source, ''))
+           END AS source,
            (COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) <> '') AS has_pseudo,
            (COALESCE(NULLIF(ov.disasm, ''), s.disasm) <> '') AS has_disasm,
            CASE WHEN COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode) <> ''
                 THEN left(COALESCE(NULLIF(ov.pseudocode, ''), s.pseudocode), 2400) ELSE '' END AS pseudo_head,
-           COALESCE((s.attrs->>'is_lib')::boolean, false) AS is_lib
+           COALESCE((ov.attrs->>'is_lib')::boolean, (s.attrs->>'is_lib')::boolean, false) AS is_lib
     FROM re_symbols s
     LEFT JOIN re_task_symbol_overrides ov
            ON ov.task_id = $3 AND ov.artifact_id = s.artifact_id AND ov.va = s.va
@@ -2675,11 +2687,15 @@ FROM (
            ov.file_offset,
            ov.size,
            COALESCE(NULLIF(ov.confidence, ''), 'observed') AS confidence,
-           COALESCE(NULLIF(ov.source, ''), 'ida') AS source,
+           CASE
+                WHEN ov.pseudocode <> '' THEN COALESCE(NULLIF(ov.attrs->>'pseudocode_source', ''), NULLIF(ov.source, ''), 'ida')
+                WHEN ov.disasm <> '' THEN COALESCE(NULLIF(ov.attrs->>'disasm_source', ''), NULLIF(ov.source, ''), 'ida')
+                ELSE COALESCE(NULLIF(ov.source, ''), 'ida')
+           END AS source,
            (ov.pseudocode <> '') AS has_pseudo,
            (ov.disasm <> '') AS has_disasm,
            CASE WHEN ov.pseudocode <> '' THEN left(ov.pseudocode, 2400) ELSE '' END AS pseudo_head,
-           false AS is_lib
+           COALESCE((ov.attrs->>'is_lib')::boolean, false) AS is_lib
     FROM re_task_symbol_overrides ov
     WHERE ov.task_id = $3 AND ov.artifact_id = $1
       AND NOT EXISTS (
