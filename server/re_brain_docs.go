@@ -1540,7 +1540,7 @@ func buildBrainOpenAPISpec() map[string]any {
 		"openapi": "3.1.0",
 		"info": map[string]any{
 			"title":       "REartex External Brain & RE API",
-			"version":     "1.6.0",
+			"version":     "1.6.1",
 			"description": "Authenticated HTTP API for external AI brains, CLI helpers (scripts/reartex_cli.py), and the REartex MCP server (cmd/reartex-mcp).",
 		},
 		"security": []map[string]any{{"bearerAuth": []string{}}},
