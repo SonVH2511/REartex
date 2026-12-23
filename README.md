@@ -38,17 +38,16 @@ Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core int
 
 ### Showcase tasks
 
-The [showcase collection](examples/showcase/) includes 13 reverse engineering challenges and two malware investigations. Open the Android or Windows case to compare the analyst’s notes, indicators and figures with the finished report.
-
-[View the task list](docs/images/reartex/showcase-tasks.jpg) · [Compare the Android and Windows cases](examples/showcase/README.md) · [View the Windows campaign diagram](docs/images/reartex/report-flow-nemesiis.png)
+The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/examples/showcase) includes 13 reverse engineering challenges and two malware investigations. Open the Android or Windows case to compare the analyst’s notes, indicators and figures with the finished report.
 
 ## Latest Release
 
-**v1.6.1** · 23 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.6.1)
+**v1.6.2** · 23 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.6.2)
 
-- **CFG & CFG Overview PoCs (`language: "cfg" | "cfg_overview"`)**: Capture print-grade 2x-DPI Control-Flow Graph figures directly through `POST /api/tasks/{id}/re/pocs/capture` (for both indexed symbols and raw `va_range` regions), including detailed IDA-colored basic blocks, compact obfuscation/CFF/VM structural silhouettes (`Entry` / `Hub` / `Branch` / `Exit`, Cyclomatic Complexity, hub & loop counts), and purpose-driven PoC format selection rules in the report skills.
-- **Lean read-only Functions & annotations reviewer**: Slimmed the tab down into a focused read/review workspace (`Split`, `Pseudocode`, `ASM`, and interactive `CFG` with `Detailed`/`Overview` toggle) — removing legacy browser-side IDA editing modals/shortcuts and the redundant manual PoC dialog while surfacing per-field `pseudocode_source`/`disasm_source` provenance, `kuna_warnings`, full IDB audit log badges, and `.i64`/`.py` exports.
-- **Includes all v1.6.0 highlights**: Persistent headless IDA (`idalib`) session pool (`POST .../idb/session/exec` + 3 MCP tools), `kuna` devirtualization provider & optional personal `deobf-kits/` workspace *(private bring-your-own scripts; not published in the repo)*, multi-provider symbol provenance, progressive-disclosure RE skills, and default `network_policy: "restricted"` for malware tasks.
+- **Async `/analyze` jobs & per-artifact dedup lock**: Long-running static provider jobs (`ida`, `ghidra`, `kuna`, etc.) on `POST /api/tasks/{id}/re/artifacts/{aid}/analyze` now run in a detached context and auto-promote to HTTP `202 Accepted` after `wait_seconds` (default `120s`, or `async: true`), deduplicated per `(task_id, artifact_id, provider)` so retries join the running job instead of spawning duplicate workers. Added `GET /api/tasks/{id}/re/analyze/jobs`, `GET .../jobs/{jid}`, `POST .../jobs/{jid}/cancel`, and MCP `reartex_analyze_job`.
+- **Unique IDs for task-overlay symbols (Migration `0031`)**: Added a stable surrogate `id` to `re_task_symbol_overrides` so task-scoped imported symbols without a shared base row get unique negative API IDs (`-(1000000000 + id)`) instead of colliding on `id: 0`, fixing UI symbol selection, `?name=` lookup, PoC capture, and IDB ops on overlay-only functions.
+- **Functions & annotations UI, Windows console & `va_range` fixes**: Fixed `react-resizable-panels` v4 `%`/`px` sizing on the function sidebar and split view, moved CFG hover highlighting to React Context to eliminate `@xyflow/react` v12 hover flicker, computed dynamic `ch` widths for 64-bit ASM section+VA columns, added `HideCmdWindow` to `idalib` spawns on Windows to stop `py.exe` console popups, added bounded `llvm-objdump -D` fallback for executable sections lacking `IMAGE_SCN_CNT_CODE`, and tightened `full-CFG` vs `trace-only` deobfuscation handoff rules.
+- **Includes all v1.6.1 & v1.6.0 highlights**: Print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, lean read-only Functions & annotations reviewer, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, multi-provider symbol provenance, and progressive-disclosure RE skills.
 
 ## Malware analysis and threat intelligence
 
