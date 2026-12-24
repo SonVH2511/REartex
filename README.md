@@ -42,12 +42,12 @@ The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/example
 
 ## Latest Release
 
-**v1.6.2** · 23 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.6.2)
+**v1.6.3** · 24 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.6.3)
 
-- **Async `/analyze` jobs & per-artifact dedup lock**: Long-running static provider jobs (`ida`, `ghidra`, `kuna`, etc.) on `POST /api/tasks/{id}/re/artifacts/{aid}/analyze` now run in a detached context and auto-promote to HTTP `202 Accepted` after `wait_seconds` (default `120s`, or `async: true`), deduplicated per `(task_id, artifact_id, provider)` so retries join the running job instead of spawning duplicate workers. Added `GET /api/tasks/{id}/re/analyze/jobs`, `GET .../jobs/{jid}`, `POST .../jobs/{jid}/cancel`, and MCP `reartex_analyze_job`.
-- **Unique IDs for task-overlay symbols (Migration `0031`)**: Added a stable surrogate `id` to `re_task_symbol_overrides` so task-scoped imported symbols without a shared base row get unique negative API IDs (`-(1000000000 + id)`) instead of colliding on `id: 0`, fixing UI symbol selection, `?name=` lookup, PoC capture, and IDB ops on overlay-only functions.
-- **Functions & annotations UI, Windows console & `va_range` fixes**: Fixed `react-resizable-panels` v4 `%`/`px` sizing on the function sidebar and split view, moved CFG hover highlighting to React Context to eliminate `@xyflow/react` v12 hover flicker, computed dynamic `ch` widths for 64-bit ASM section+VA columns, added `HideCmdWindow` to `idalib` spawns on Windows to stop `py.exe` console popups, added bounded `llvm-objdump -D` fallback for executable sections lacking `IMAGE_SCN_CNT_CODE`, and tightened `full-CFG` vs `trace-only` deobfuscation handoff rules.
-- **Includes all v1.6.1 & v1.6.0 highlights**: Print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, lean read-only Functions & annotations reviewer, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, multi-provider symbol provenance, and progressive-disclosure RE skills.
+- **Skill-driven custom Report Flow artwork (`POST /re/report-flow/image`)**: Replaced rigid JSON box-filling as the primary client diagram path with agent-authored 1920×1080 SVG/PNG diagrams following [malware-report-flow](skills/malware-report-flow/SKILL.md). Added XML-sanitized custom SVG storage, lossless PNG pass-through, `re_upload_report_flow_image` / MCP `reartex_upload_report_flow_image`, an **Upload Flow (SVG/PNG)** button + `Custom Artwork` badge in the Report Flow tab, and verbatim preservation across Web UI preview, ZIP bundles, and Word `.docx` exports.
+- **Native-language Client Report discipline**: Updated `malware-report`, `references/writing.md`, and handoff rules so agents author reports directly in the target report language instead of mechanically translating drafts, keeping standard security terminology natural. *(Bundled writing skills currently cover English and Vietnamese — see the [localization note](#client-report) to adapt for other languages.)*
+- **Overlay symbol IDs & `/analyze` conflict guard**: Accepted negative task-overlay symbol IDs (`symbol_id < 0`) across server, MCP, and agent endpoints, and rejected mismatched `/analyze` job retries with HTTP `409 Conflict`.
+- **Includes all v1.6.2, v1.6.1 & v1.6.0 highlights**: Async `/analyze` jobs with per-artifact dedup lock, unique surrogate IDs for task-overlay symbols (Migration `0031`), print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, lean read-only Functions & annotations reviewer, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, multi-provider symbol provenance, and progressive-disclosure RE skills.
 
 ## Malware analysis and threat intelligence
 
@@ -108,6 +108,8 @@ Start with your own Markdown or preview **Draft from Dossier** in English or Vie
 [![Client Report with the Markdown editor and a live preview of a fictional case](docs/images/reartex/report.png)](docs/images/reartex/report.png)
 
 Export a **Word document (.docx)** for editing or a **ZIP** with Markdown and its images. If an approved image or diagram changes, REartex asks for another review before final export. The export API also supports an audit copy with a citation table linking the text to the underlying records.
+
+> **Language support note:** The bundled client-report writing skills (`skills/malware-report/`) currently ship with **English** and **Vietnamese** guidance only — I only have the proficiency to write and verify natural technical prose in English and Vietnamese. If you clone REartex to produce reports in another language, please add or adapt your own localized writing skill under `skills/malware-report/` (for example, mirroring `references/writing.md` for your target language).
 
 ## Screenshots
 

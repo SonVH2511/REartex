@@ -12,7 +12,7 @@ import (
 )
 
 // Source version from VERSION. An explicit linker version takes precedence.
-var version = "1.6.2"
+var version = "1.6.3"
 
 // Aliases preserve cmd/artex unit-test contracts.
 type configSnapshot = appserver.ConfigSnapshot
