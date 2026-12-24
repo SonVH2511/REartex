@@ -1955,11 +1955,12 @@ export const api = {
       source_execution_hash?: string;
       source_changed: boolean;
       seeded_at?: string | null;
+      is_custom_diagram?: boolean;
     }>(`/tasks/${encodeURIComponent(taskId)}/re/report-flow${includeSvg ? "" : "?include_svg=0"}`),
   reSaveReportFlow: (
     taskId: string,
     fg: REFlowGraph,
-    opts?: { strict?: boolean; acknowledgeSourceChange?: boolean },
+    opts?: { strict?: boolean; acknowledgeSourceChange?: boolean; customSvg?: string },
   ) =>
     put<{
       report_flow: REReportFlowRecord;
@@ -1968,13 +1969,57 @@ export const api = {
       topology?: REFlowTopologyDiagnostics;
       warnings?: string[];
       source_changed: boolean;
+      is_custom_diagram?: boolean;
     }>(
       `/tasks/${encodeURIComponent(taskId)}/re/report-flow${opts?.strict ? "?strict=1" : ""}`,
       {
         ...fg,
         ...(opts?.acknowledgeSourceChange ? { acknowledge_source_change: true } : {}),
+        ...(opts?.customSvg ? { custom_svg: opts.customSvg } : {}),
       },
     ),
+  reUploadReportFlowImage: async (
+    taskId: string,
+    file: File,
+    opts?: { title?: string; summaryBar?: string },
+  ): Promise<{
+    report_flow: REReportFlowRecord;
+    is_custom_diagram: boolean;
+    format: string;
+    svg_bytes: number;
+    source_changed: boolean;
+  }> => {
+    const form = new FormData();
+    form.append("file", file);
+    if (opts?.title) form.append("title", opts.title);
+    if (opts?.summaryBar) form.append("summary_bar", opts.summaryBar);
+    const token = getToken();
+    const headers: Record<string, string> = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}/re/report-flow/image`, {
+      method: "POST",
+      headers,
+      credentials: "include",
+      body: form,
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      /* raw error */
+    }
+    if (!res.ok) {
+      throw new Error((parsed.error as string) || `Upload failed (${res.status})`);
+    }
+    return parsed as {
+      report_flow: REReportFlowRecord;
+      is_custom_diagram: boolean;
+      format: string;
+      svg_bytes: number;
+      source_changed: boolean;
+    };
+  },
   reSeedReportFlow: (taskId: string, overwrite = false) =>
     post<{
       seeded: boolean;

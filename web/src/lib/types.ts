@@ -2374,6 +2374,8 @@ export interface REReportFlowRecord {
   updated_by?: string;
   updated_at?: string;
   topology: REFlowTopologyDiagnostics;
+  is_custom_diagram?: boolean;
+  custom_diagram_format?: "svg" | "png" | string;
 }
 
 export interface REFlowEdge {

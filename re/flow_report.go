@@ -40,6 +40,8 @@ type ReportFlowRecord struct {
 	UpdatedBy            string                  `json:"updated_by,omitempty"`
 	UpdatedAt            time.Time               `json:"updated_at,omitempty"`
 	Topology             FlowTopologyDiagnostics `json:"topology"`
+	IsCustomDiagram      bool                    `json:"is_custom_diagram,omitempty"`
+	CustomDiagramFormat  string                  `json:"custom_diagram_format,omitempty"` // "svg" | "png"
 }
 
 // InspectFlowGraphTopology analyzes a FlowGraph's actual stage/edge/zone structure

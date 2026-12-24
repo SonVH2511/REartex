@@ -1,10 +1,12 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +69,7 @@ func (s *Server) reGetReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		"current_execution_hash": curExecHash,
 		"execution_topology":     execTopo,
 		"source_changed":         rec != nil && rec.SourceChanged,
+		"is_custom_diagram":      rec != nil && rec.IsCustomDiagram,
 	}
 	if rec != nil {
 		resp["topology"] = rec.Topology
@@ -86,7 +89,7 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 6<<20))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read body: "+err.Error())
 		return
@@ -95,35 +98,75 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	var meta struct {
 		AcknowledgeSourceChange bool            `json:"acknowledge_source_change"`
 		UpdatedBy               string          `json:"updated_by"`
+		CustomSVG               string          `json:"custom_svg"`
+		Title                   string          `json:"title"`
+		SummaryBar              string          `json:"summary_bar"`
 		Graph                   json.RawMessage `json:"graph"`
 	}
 	_ = json.Unmarshal(rawBody, &meta)
+	customSVG := strings.TrimSpace(meta.CustomSVG)
 	graphPayload := rawBody
 	if len(meta.Graph) > 0 && string(meta.Graph) != "null" {
 		graphPayload = meta.Graph
 	} else {
-		// Strip acknowledge_source_change / updated_by before canonical FlowGraph parse.
+		// Strip wrapper metadata fields before canonical FlowGraph parse.
 		var rawMap map[string]json.RawMessage
 		if json.Unmarshal(rawBody, &rawMap) == nil {
 			delete(rawMap, "acknowledge_source_change")
 			delete(rawMap, "updated_by")
+			delete(rawMap, "custom_svg")
 			if cleaned, mErr := json.Marshal(rawMap); mErr == nil {
 				graphPayload = cleaned
 			}
 		}
 	}
 
-	fg, parseWarnings, err := re.ParseAndNormalizeFlowGraphJSON(graphPayload)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(fg.Layout) == "" {
-		fg.Layout = "auto_branched"
+	var (
+		fg            re.FlowGraph
+		parseWarnings []string
+		svg           string
+	)
+	if customSVG != "" {
+		sanitized, sErr := re.SanitizeCustomFlowSVG(customSVG)
+		if sErr != nil {
+			writeErr(w, http.StatusBadRequest, sErr.Error())
+			return
+		}
+		svg = sanitized
+		// Allow saving bespoke custom_svg with or without structured stages JSON.
+		if parsed, pw, pErr := re.ParseAndNormalizeFlowGraphJSON(graphPayload); pErr == nil {
+			fg = parsed
+			parseWarnings = pw
+		} else {
+			if existing, _, gErr := pg.GetREReportFlowGraph(taskID); gErr == nil && existing != nil {
+				fg = existing.Graph
+			}
+			if strings.TrimSpace(meta.Title) != "" {
+				fg.Title = strings.TrimSpace(meta.Title)
+			}
+			if strings.TrimSpace(meta.SummaryBar) != "" {
+				fg.SummaryBar = strings.TrimSpace(meta.SummaryBar)
+			}
+			if fg.Title == "" {
+				fg.Title = "Infection Flow"
+			}
+		}
+		fg.Layout = "custom"
+	} else {
+		var pErr error
+		fg, parseWarnings, pErr = re.ParseAndNormalizeFlowGraphJSON(graphPayload)
+		if pErr != nil {
+			writeErr(w, http.StatusBadRequest, pErr.Error())
+			return
+		}
+		if strings.TrimSpace(fg.Layout) == "" {
+			fg.Layout = "auto_branched"
+		}
+		svg = re.RenderFlowGraphSVGWithOptions(fg, re.FlowRenderOptions{HideEvidenceBadges: true})
 	}
 	prov, provWarnings := pg.ResolveREFlowProvenance(taskID, &fg)
 	strict := r.URL.Query().Get("strict") == "1" || strings.EqualFold(r.URL.Query().Get("strict"), "true")
-	if strict {
+	if strict && customSVG == "" {
 		var strictErrs []string
 		strictErrs = append(strictErrs, parseWarnings...)
 		strictErrs = append(strictErrs, provWarnings...)
@@ -141,7 +184,6 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	svg := re.RenderFlowGraphSVGWithOptions(fg, re.FlowRenderOptions{HideEvidenceBadges: true})
 	saved, err := pg.SaveREReportFlowGraph(taskID, fg, svg, db.SaveREReportFlowOptions{
 		UpdatedBy:             meta.UpdatedBy,
 		AcknowledgeSourceHash: meta.AcknowledgeSourceChange,
@@ -153,13 +195,187 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	allWarnings := append([]string(nil), parseWarnings...)
 	allWarnings = append(allWarnings, provWarnings...)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"report_flow":    saved,
-		"svg":            svg,
-		"provenance":     prov,
-		"topology":       saved.Topology,
-		"warnings":       allWarnings,
-		"source_changed": saved.SourceChanged,
+		"report_flow":       saved,
+		"svg":               svg,
+		"provenance":        prov,
+		"topology":          saved.Topology,
+		"warnings":          allWarnings,
+		"source_changed":    saved.SourceChanged,
+		"is_custom_diagram": saved.IsCustomDiagram,
 	})
+}
+
+// reUploadReportFlowImage saves bespoke agent- or analyst-generated Report Flow artwork
+// (either hand-crafted 1920x1080 SVG or a rendered PNG/JPEG) directly as the task's
+// decoupled Report Flow diagram (`assets/report_flow.png` / `assets/report_flow.svg`).
+// Accepts multipart/form-data (`file`), JSON (`svg` or `image_base64`), or raw image/SVG bodies.
+func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, _, ok := s.resolveLiveTaskID(r)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+
+	var (
+		rawBytes   []byte
+		rawSVG     string
+		title      string
+		summaryBar string
+		updatedBy  string
+		isSVGHint  bool
+	)
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	switch {
+	case strings.HasPrefix(ct, "multipart/form-data"):
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			writeErr(w, http.StatusBadRequest, "multipart parse failed: "+err.Error())
+			return
+		}
+		f, hdr, err := r.FormFile("file")
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "file field is required")
+			return
+		}
+		defer f.Close()
+		rawBytes, err = io.ReadAll(io.LimitReader(f, 10<<20))
+		if err != nil || len(rawBytes) == 0 {
+			writeErr(w, http.StatusBadRequest, "empty flow diagram upload")
+			return
+		}
+		title = strings.TrimSpace(r.FormValue("title"))
+		summaryBar = strings.TrimSpace(r.FormValue("summary_bar"))
+		updatedBy = strings.TrimSpace(r.FormValue("updated_by"))
+		if hdr != nil && strings.EqualFold(filepath.Ext(hdr.Filename), ".svg") {
+			isSVGHint = true
+		}
+	case strings.HasPrefix(ct, "image/svg+xml"):
+		b, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil || len(b) == 0 {
+			writeErr(w, http.StatusBadRequest, "empty SVG body")
+			return
+		}
+		rawSVG = string(b)
+		isSVGHint = true
+		title = strings.TrimSpace(r.URL.Query().Get("title"))
+		summaryBar = strings.TrimSpace(r.URL.Query().Get("summary_bar"))
+	case strings.HasPrefix(ct, "image/png"), strings.HasPrefix(ct, "image/jpeg"):
+		b, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
+		if err != nil || len(b) == 0 {
+			writeErr(w, http.StatusBadRequest, "empty image body")
+			return
+		}
+		rawBytes = b
+		title = strings.TrimSpace(r.URL.Query().Get("title"))
+		summaryBar = strings.TrimSpace(r.URL.Query().Get("summary_bar"))
+	default:
+		var req struct {
+			SVG         string `json:"svg"`
+			ImageBase64 string `json:"image_base64"`
+			Title       string `json:"title"`
+			SummaryBar  string `json:"summary_bar"`
+			UpdatedBy   string `json:"updated_by"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+			return
+		}
+		title = strings.TrimSpace(req.Title)
+		summaryBar = strings.TrimSpace(req.SummaryBar)
+		updatedBy = strings.TrimSpace(req.UpdatedBy)
+		if strings.TrimSpace(req.SVG) != "" {
+			rawSVG = req.SVG
+			isSVGHint = true
+		} else if strings.TrimSpace(req.ImageBase64) != "" {
+			b64 := strings.TrimSpace(req.ImageBase64)
+			if idx := strings.Index(b64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(b64[:idx]), "data:") {
+				b64 = b64[idx+1:]
+			}
+			dec, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil || len(dec) == 0 {
+				writeErr(w, http.StatusBadRequest, "invalid image_base64")
+				return
+			}
+			rawBytes = dec
+		} else {
+			writeErr(w, http.StatusBadRequest, "provide either svg, image_base64, or multipart file")
+			return
+		}
+	}
+
+	// Auto-detect SVG uploaded via multipart/binary without .svg extension.
+	if rawSVG == "" && len(rawBytes) > 0 {
+		trimmed := strings.TrimSpace(strings.TrimPrefix(string(rawBytes[:min(len(rawBytes), 256)]), "\uFEFF"))
+		if isSVGHint || strings.HasPrefix(strings.ToLower(trimmed), "<svg") || strings.HasPrefix(strings.ToLower(trimmed), "<?xml") {
+			rawSVG = string(rawBytes)
+		}
+	}
+
+	var (
+		finalSVG string
+		fmtLabel string
+		width    int
+		height   int
+		err      error
+	)
+	if rawSVG != "" {
+		finalSVG, err = re.SanitizeCustomFlowSVG(rawSVG)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		fmtLabel = "svg"
+	} else {
+		finalSVG, width, height, err = re.WrapCustomFlowRasterPNG(rawBytes)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		fmtLabel = "png"
+	}
+
+	// Preserve existing structured graph metadata if present, updating title/summary when supplied.
+	fg := re.FlowGraph{TaskID: taskID, Title: "Infection Flow", Layout: "custom"}
+	if existing, _, gErr := pg.GetREReportFlowGraph(taskID); gErr == nil && existing != nil {
+		fg = existing.Graph
+	}
+	if title != "" {
+		fg.Title = title
+	}
+	if summaryBar != "" {
+		fg.SummaryBar = summaryBar
+	}
+	if strings.TrimSpace(fg.Title) == "" {
+		fg.Title = "Infection Flow"
+	}
+	fg.Layout = "custom"
+	if updatedBy == "" {
+		updatedBy = "analyst"
+	}
+
+	saved, err := pg.SaveREReportFlowGraph(taskID, fg, finalSVG, db.SaveREReportFlowOptions{
+		UpdatedBy: updatedBy,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"report_flow":       saved,
+		"is_custom_diagram": true,
+		"format":            fmtLabel,
+		"svg_bytes":         len(finalSVG),
+		"source_changed":    saved.SourceChanged,
+	}
+	if width > 0 && height > 0 {
+		resp["width"] = width
+		resp["height"] = height
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // reSeedReportFlowFromExecution performs an explicit one-way copy from Binary Topology's
@@ -249,7 +465,7 @@ func (s *Server) reRenderReportFlowSVG(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if rec == nil || len(rec.Graph.Stages) == 0 {
+	if rec == nil || (len(rec.Graph.Stages) == 0 && !re.IsCustomFlowSVG(svg)) {
 		writeErr(w, http.StatusNotFound, "no report flow graph saved for this task")
 		return
 	}
@@ -279,7 +495,7 @@ func (s *Server) reRenderReportFlowPNG(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if rec == nil || len(rec.Graph.Stages) == 0 {
+	if rec == nil || (len(rec.Graph.Stages) == 0 && !re.IsCustomFlowSVG(svg)) {
 		writeErr(w, http.StatusNotFound, "no report flow graph saved for this task")
 		return
 	}

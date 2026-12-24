@@ -1351,6 +1351,38 @@ func (s *MCPServer) registerTools() {
 
 	s.addTool(mcpTool{
 		Def: mcpToolDef{
+			Name:        "reartex_upload_report_flow_image",
+			Description: "Upload bespoke agent-generated Report Flow artwork (hand-crafted 1920x1080 SVG or rendered PNG/JPEG following malware-report-flow skill & references/lxbase_flow_reference.png) directly as assets/report_flow.png|svg. Preferred over JSON box auto-rendering for publication-grade client reports.",
+			InputSchema: objSchema(map[string]any{
+				"task_id":      intProp("REartex task ID"),
+				"svg":          strProp("Bespoke 1920x1080 SVG markup (preferred for crisp vector icons and exact technical text)"),
+				"image_base64": strProp("Base64-encoded PNG or JPEG flow diagram"),
+				"title":        strProp("Optional diagram title metadata"),
+				"summary_bar":  strProp("Optional short summary line"),
+			}, "task_id"),
+		},
+		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
+			tid := argInt64(args, "task_id")
+			if tid <= 0 {
+				return "task_id is required", true
+			}
+			svg := argStr(args, "svg")
+			imgB64 := argStr(args, "image_base64")
+			if strings.TrimSpace(svg) == "" && strings.TrimSpace(imgB64) == "" {
+				return "either svg or image_base64 is required", true
+			}
+			payload := map[string]any{
+				"svg":          svg,
+				"image_base64": imgB64,
+				"title":        argStr(args, "title"),
+				"summary_bar":  argStr(args, "summary_bar"),
+			}
+			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/report-flow/image", tid), payload, 30*time.Second)
+		},
+	})
+
+	s.addTool(mcpTool{
+		Def: mcpToolDef{
 			Name:        "reartex_seed_report_flow",
 			Description: "One-way seed the decoupled Report Flow from Binary Topology's current Execution Flow (records source_execution_hash & preserves evidence_refs). Fails with 409 if a Report Flow already exists unless overwrite=true.",
 			InputSchema: objSchema(map[string]any{

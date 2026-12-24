@@ -86,6 +86,8 @@ WHERE task_id = $1`, taskID).Scan(
 		UpdatedBy:           updatedBy,
 		UpdatedAt:           fg.UpdatedAt,
 		Topology:            re.InspectFlowGraphTopology(fg),
+		IsCustomDiagram:     re.IsCustomFlowSVG(svgCache),
+		CustomDiagramFormat: re.CustomFlowDiagramFormat(svgCache),
 	}
 	if seededAt.Valid {
 		ts := seededAt.Time

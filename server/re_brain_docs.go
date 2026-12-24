@@ -1352,6 +1352,24 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 		{
 			Group:   "Malware Intelligence & Client Report",
 			Method:  "POST",
+			Path:    "/api/tasks/{id}/re/report-flow/image",
+			Summary: "Upload bespoke agent- or analyst-generated Report Flow artwork (hand-crafted 1920x1080 SVG or rendered PNG/JPEG following malware-report-flow skill) directly as assets/report_flow.png|svg",
+			RequestSchema: oaObj(map[string]any{
+				"svg":          oaStr("Bespoke 1920x1080 SVG markup (preferred for crisp technical text & vector icons; validated for safety)"),
+				"image_base64": oaStr("Base64-encoded PNG or JPEG flow diagram (or send multipart/form-data file)"),
+				"title":        oaStr("Optional diagram title metadata"),
+				"summary_bar":  oaStr("Optional short summary line"),
+			}),
+			ResponseStatus: "200",
+			ResponseSchema: oaObj(map[string]any{
+				"report_flow":       map[string]any{"type": "object"},
+				"is_custom_diagram": oaBool("Always true for uploaded custom artwork"),
+				"format":            oaStr("svg | png"),
+			}, "report_flow", "is_custom_diagram", "format"),
+		},
+		{
+			Group:   "Malware Intelligence & Client Report",
+			Method:  "POST",
 			Path:    "/api/tasks/{id}/re/report-flow/seed",
 			Summary: "One-way seed Report Flow from current Execution Flow (records source_execution_hash; returns 409 if Report Flow exists unless overwrite=true)",
 			RequestSchema: oaObj(map[string]any{

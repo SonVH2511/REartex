@@ -956,6 +956,25 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		deobfKitsPtr = &kits
 	}
 
+	resumeRules := []string{
+		"Do NOT re-read raw files already captured by backend_executed facts unless testing a concrete contradiction or boundary vector.",
+		"Load matching RE skills via GET /api/skills/<name>/files/SKILL.md (especially re-methodology and re-solvers-and-crypto before big-int/crypto solving).",
+		"For a math_model, record the input domain, observation order, equation and source of each expected value. Count tested inputs and independent sources separately. State which assumptions remain unverified.",
+		"A verified refutation is a milestone for its own intent. Reserve dead_end for a bounded negative result and preserve tested bounds in scope and summary. If no available observation distinguishes the remaining predictions, leave the question open and record the missing evidence once.",
+		"execution_origin identifies where a computation ran. Check the data and assumptions separately before relying on the result.",
+		"When statically unpacking or decrypting an executable, do not stop at a broken-IAT dump: reconstruct a complete, handoff-ready unpacked binary per re-packers-and-obfuscation §2C.1 (restore OEP, rebuild Import Directory/IAT, and patch verified packer-redirected indirect API wrappers back to real IAT slots with zero fabrication and an auditable patch record; mark genuinely unrecoverable imports explicitly as partial_unpack), register it as a child artifact (ARTEX_EXTRACT_DIR or POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack), and index it with a static analyzer before shooting PoCs.",
+		"When importing symbols via POST /api/tasks/{id}/re/artifacts/{aid}/import, include caller->callee xrefs[], function size, and disasm/pseudocode when available (or run an integrated analyzer on the unpacked child artifact), and resolve any returned warnings.",
+		"Publish Execution Flow via reartex_cli.py set-flow --strict (or PUT /api/tasks/{id}/re/flow?strict=1) using canonical FlowStage fields (id, step, phase, title, kind=entry|stage|decision|hook|transform|data|real|decoy|sink, action, technique, details[], va, symbol_name, evidence_refs) and FlowEdge kinds (flow|branch_real|decoy|hook|data_mutate|unpack|ipc) plus summary_bar; check any response warnings.",
+		"Before closing any RE task (CTF, crackme, native binary, or malware), separate objective completion from artifact quality and human reviewability: keep raw provider output distinct from analyst renames/interpretations, never count comments on unresolved JUMPOUT stubs or single-trace emulation slices as full-CFG code recovery (report exact full-CFG recovered vs trace-only probed vs unresolved stub coverage, and mark Artifact quality as Partial when protected routines remain unresolved), record explicit partial_unpack or unverified scope limits (imports, relocations, unresolved VM handlers) rather than presenting a partial artifact as complete, and record a concise 5-line closing handoff summary (Objective, Artifact quality, Human readability, Known limitations, Evidence) so another analyst can verify the workspace without chat history.",
+	}
+	reProf := t.REProfile.Normalized()
+	if reProf.Objective == re.ObjectiveMalwareDefense || reProf.ReportTemplate == re.TemplateMalwareReport {
+		resumeRules = append(resumeRules,
+			"CLIENT REPORT LANGUAGE (MANDATORY): Author the client-facing Malware Report directly in native Vietnamese (language='vi') following skills/malware-report/SKILL.md and references/writing.md — EVEN WHEN this task description, handoff prompt, API schema, or tool instructions are in English. Never write an English report and translate it; author fresh Vietnamese analyst prose keeping standard English security terms (Persistence, Defense Evasion, DLL Sideloading, Shellcode, C2, IOC, SHA-256). Only use language='en' when the user explicitly requests an English report.",
+			"REPORT FLOW ARTWORK (AGENT-GENERATED): For the client-facing Report Flow diagram (assets/report_flow.png), do NOT rely on REartex's auto-rendered JSON box template. Follow skills/malware-report-flow/SKILL.md (matching references/lxbase_flow_reference.png and assets/style-tokens.json: white canvas, thin mint rounded cards, custom vector pictograms, inline sub-pipelines, minimal English labels), generate bespoke 1920x1080 SVG or PNG artwork yourself, visually inspect the rendered PNG, and upload it via POST /api/tasks/{id}/re/report-flow/image. Reserve structured JSON PUT /api/tasks/{id}/re/flow strictly for Binary Topology Execution Flow.",
+		)
+	}
+
 	payload := handoffPayload{
 		GeneratedAt:  time.Now().UTC(),
 		TaskID:       taskID,
@@ -968,17 +987,7 @@ func (s *Server) brainHandoff(w http.ResponseWriter, r *http.Request) {
 		DocsURL:      "/api/brain/docs",
 		OpenAPIURL:   "/api/openapi.json",
 		OriginFactID: originID,
-		ResumeRules: []string{
-			"Do NOT re-read raw files already captured by backend_executed facts unless testing a concrete contradiction or boundary vector.",
-			"Load matching RE skills via GET /api/skills/<name>/files/SKILL.md (especially re-methodology and re-solvers-and-crypto before big-int/crypto solving).",
-			"For a math_model, record the input domain, observation order, equation and source of each expected value. Count tested inputs and independent sources separately. State which assumptions remain unverified.",
-			"A verified refutation is a milestone for its own intent. Reserve dead_end for a bounded negative result and preserve tested bounds in scope and summary. If no available observation distinguishes the remaining predictions, leave the question open and record the missing evidence once.",
-			"execution_origin identifies where a computation ran. Check the data and assumptions separately before relying on the result.",
-			"When statically unpacking or decrypting an executable, do not stop at a broken-IAT dump: reconstruct a complete, handoff-ready unpacked binary per re-packers-and-obfuscation §2C.1 (restore OEP, rebuild Import Directory/IAT, and patch verified packer-redirected indirect API wrappers back to real IAT slots with zero fabrication and an auditable patch record; mark genuinely unrecoverable imports explicitly as partial_unpack), register it as a child artifact (ARTEX_EXTRACT_DIR or POST /api/re/artifacts/upload?task_id={id}&role=extracted&parent_artifact_id={aid}&provenance=static_unpack), and index it with a static analyzer before shooting PoCs.",
-			"When importing symbols via POST /api/tasks/{id}/re/artifacts/{aid}/import, include caller->callee xrefs[], function size, and disasm/pseudocode when available (or run an integrated analyzer on the unpacked child artifact), and resolve any returned warnings.",
-			"Publish Execution Flow via reartex_cli.py set-flow --strict (or PUT /api/tasks/{id}/re/flow?strict=1) using canonical FlowStage fields (id, step, phase, title, kind=entry|stage|decision|hook|transform|data|real|decoy|sink, action, technique, details[], va, symbol_name, evidence_refs) and FlowEdge kinds (flow|branch_real|decoy|hook|data_mutate|unpack|ipc) plus summary_bar; check any response warnings.",
-			"Before closing any RE task (CTF, crackme, native binary, or malware), separate objective completion from artifact quality and human reviewability: keep raw provider output distinct from analyst renames/interpretations, never count comments on unresolved JUMPOUT stubs or single-trace emulation slices as full-CFG code recovery (report exact full-CFG recovered vs trace-only probed vs unresolved stub coverage, and mark Artifact quality as Partial when protected routines remain unresolved), record explicit partial_unpack or unverified scope limits (imports, relocations, unresolved VM handlers) rather than presenting a partial artifact as complete, and record a concise 5-line closing handoff summary (Objective, Artifact quality, Human readability, Known limitations, Evidence) so another analyst can verify the workspace without chat history.",
-		},
+		ResumeRules:  resumeRules,
 		Goals:           goals,
 		OpenIntents:     openIntents,
 		DoneIntents:     doneIntents,

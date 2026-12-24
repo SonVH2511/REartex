@@ -134,7 +134,7 @@ func SnapshotReportAssets(taskID int64, pg *db.DB, pocDir, markdown string) (*As
 		if rfErr != nil {
 			return nil, fmt.Errorf("load report flow graph failed: %w", rfErr)
 		}
-		if rfRec != nil && len(rfRec.Graph.Stages) > 0 {
+		if rfRec != nil && (len(rfRec.Graph.Stages) > 0 || re.IsCustomFlowSVG(rfSVG)) {
 			if !re.IsCurrentFlowSVGWithOptions(rfSVG, clientFlowOpts) {
 				rfSVG = re.RenderFlowGraphSVGWithOptions(rfRec.Graph, clientFlowOpts)
 			}

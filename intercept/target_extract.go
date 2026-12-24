@@ -47,7 +47,7 @@ var noTargetTools = toolSet(
 	"re_import_analysis", "re_extract_archive", "re_run_static_provider", "re_python_solve", "re_python_solve_start", "re_python_solve_status", "re_python_solve_cancel", "re_bind_finding_artifact", "re_diagnose_providers",
 	"re_idb_apply_ops", "re_idb_session_exec", "re_list_malware_dossier", "re_record_ioc", "re_record_c2_command", "re_get_flow_graph", "re_set_flow_graph", "re_capture_poc", "re_render_world_map", "re_save_client_report", "re_ti_lookup",
 	"re_record_intel_source", "re_record_intel_claim", "re_validate_report_citations",
-	"re_get_report_flow", "re_set_report_flow", "re_seed_report_flow",
+	"re_get_report_flow", "re_set_report_flow", "re_upload_report_flow_image", "re_seed_report_flow",
 )
 
 func toolSet(names ...string) map[string]bool {

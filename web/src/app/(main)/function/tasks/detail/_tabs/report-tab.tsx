@@ -214,6 +214,9 @@ export function ReportTab({
   const [flowRead, setFlowRead] = React.useState<"loading" | "ready" | "failed">("loading");
   const [savingFlow, setSavingFlow] = React.useState(false);
   const [seedingFlow, setSeedingFlow] = React.useState(false);
+  const [uploadingFlowImage, setUploadingFlowImage] = React.useState(false);
+  const [isCustomReportFlow, setIsCustomReportFlow] = React.useState(false);
+  const flowImageInputRef = React.useRef<HTMLInputElement | null>(null);
   const [hasReportFlow, setHasReportFlow] = React.useState(false);
   const [hasExecutionFlow, setHasExecutionFlow] = React.useState(false);
   const [reportFlowSourceChanged, setReportFlowSourceChanged] = React.useState(false);
@@ -610,6 +613,7 @@ export function ReportTab({
           const { rfResp, fallbackFgResp } = flowResult;
           const activeRF = rfResp?.report_flow ?? null;
           setHasReportFlow(Boolean(activeRF));
+          setIsCustomReportFlow(Boolean(rfResp?.is_custom_diagram || activeRF?.is_custom_diagram));
           setHasExecutionFlow(Boolean(rfResp?.has_execution_flow || fallbackFgResp?.flow_graph));
           setReportFlowSourceChanged(Boolean(rfResp?.source_changed || activeRF?.source_changed));
           setReportFlowTopology(rfResp?.topology ?? activeRF?.topology ?? null);
@@ -1535,8 +1539,30 @@ export function ReportTab({
     }
   }
 
-  const flowBusy = savingFlow || seedingFlow;
+  const flowBusy = savingFlow || seedingFlow || uploadingFlowImage;
   const flowWriteBlocked = flowBusy || flowRead !== "ready";
+
+  async function handleUploadFlowImage(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || flowWriteBlocked) return;
+    const seq = ++flowWriteSeqRef.current;
+    setUploadingFlowImage(true);
+    try {
+      const res = await api.reUploadReportFlowImage(taskId, file);
+      if (seq !== flowWriteSeqRef.current) return;
+      setHasReportFlow(true);
+      setIsCustomReportFlow(true);
+      setReportFlowSourceChanged(Boolean(res.source_changed));
+      toast.success(t("Uploaded custom Report Flow artwork ({fmt})", { fmt: res.format.toUpperCase() }));
+      await loadDossier();
+    } catch (err) {
+      if (seq !== flowWriteSeqRef.current) return;
+      toast.error((err as Error).message);
+    } finally {
+      if (seq === flowWriteSeqRef.current) setUploadingFlowImage(false);
+    }
+  }
 
   async function handleSaveFlow(opts?: { acknowledgeSourceChange?: boolean }) {
     if (flowWriteBlocked) return;
@@ -1550,6 +1576,7 @@ export function ReportTab({
       if (seq !== flowWriteSeqRef.current) return;
       setFlowSvg(res.svg);
       setHasReportFlow(true);
+      setIsCustomReportFlow(Boolean(res.is_custom_diagram || res.report_flow?.is_custom_diagram));
       setReportFlowSourceChanged(Boolean(res.source_changed));
       setReportFlowTopology(res.topology ?? res.report_flow?.topology ?? null);
       setConfirmOverwriteSeed(false);
@@ -1581,6 +1608,7 @@ export function ReportTab({
       if (seq !== flowWriteSeqRef.current) return;
       setFlowSvg(res.svg);
       setHasReportFlow(true);
+      setIsCustomReportFlow(false);
       setReportFlowSourceChanged(Boolean(res.source_changed));
       setReportFlowTopology(res.topology ?? res.report_flow?.topology ?? null);
       setConfirmOverwriteSeed(false);
@@ -2231,9 +2259,14 @@ export function ReportTab({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>
-                  {t("Report Flow (independent from Binary Topology Execution Flow — supports swimlanes, branches, substeps & evidence links).")}
+                  {t("Report Flow (supports custom agent/analyst-generated SVG/PNG artwork following malware-report-flow, or optional JSON fallback).")}
                 </span>
-                {reportFlowTopology && (
+                {isCustomReportFlow && (
+                  <Badge variant="secondary" className="font-mono text-[10px]">
+                    {t("Custom Artwork")}
+                  </Badge>
+                )}
+                {!isCustomReportFlow && reportFlowTopology && (
                   <Badge variant="outline" className="font-mono text-[10px]">
                     {reportFlowTopology.classification}
                     {reportFlowTopology.fork_stage_ids?.length
@@ -2246,6 +2279,22 @@ export function ReportTab({
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={flowImageInputRef}
+                  type="file"
+                  accept=".svg,.png,.jpg,.jpeg,image/svg+xml,image/png,image/jpeg"
+                  className="hidden"
+                  onChange={(e) => void handleUploadFlowImage(e)}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={flowWriteBlocked}
+                  onClick={() => flowImageInputRef.current?.click()}
+                >
+                  {uploadingFlowImage ? <Loader2Icon className="animate-spin" /> : <ImagePlusIcon />}
+                  {t("Upload Flow (SVG/PNG)")}
+                </Button>
                 {hasExecutionFlow && (
                   <Button
                     size="sm"
