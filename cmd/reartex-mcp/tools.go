@@ -806,7 +806,7 @@ func (s *MCPServer) registerTools() {
 			if tid <= 0 || aid <= 0 {
 				return "task_id and artifact_id are required", true
 			}
-			if sid := argInt64(args, "symbol_id"); sid > 0 {
+			if sid := argInt64(args, "symbol_id"); sid != 0 {
 				return s.callAPI(ctx, http.MethodGet, fmt.Sprintf("/api/tasks/%d/re/artifacts/%d/symbols/%d", tid, aid, sid), nil, 30*time.Second)
 			}
 			if va := argStr(args, "exact_va"); va != "" {

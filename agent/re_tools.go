@@ -586,7 +586,7 @@ func (t *ToolSet) reGetSymbol() actool.CoreTool {
 				sym *re.Symbol
 				err error
 			)
-			if symID > 0 {
+			if symID != 0 {
 				sym, err = t.reDB.GetRESymbol(t.taskID, artID, symID)
 			} else if strings.TrimSpace(a.VA) != "" {
 				_, parsedVA, pErr := re.ParseAddressString(a.VA)

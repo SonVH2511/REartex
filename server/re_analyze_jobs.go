@@ -25,14 +25,76 @@ type analyzeRunOutcome struct {
 	Err        error
 }
 
+type reAnalyzeJobSpec struct {
+	StartAddress    string   `json:"start_address,omitempty"`
+	StopAddress     string   `json:"stop_address,omitempty"`
+	TargetAddresses string   `json:"target_addresses,omitempty"`
+	TypeFilter      string   `json:"type_filter,omitempty"`
+	Deobfuscate     string   `json:"deobfuscate,omitempty"`
+	Assertions      []string `json:"assertions,omitempty"`
+}
+
+func (s reAnalyzeJobSpec) normalized() reAnalyzeJobSpec {
+	out := reAnalyzeJobSpec{
+		StartAddress:    strings.ToLower(strings.TrimSpace(s.StartAddress)),
+		StopAddress:     strings.ToLower(strings.TrimSpace(s.StopAddress)),
+		TargetAddresses: normalizeAnalyzeTargets(s.TargetAddresses),
+		TypeFilter:      strings.TrimSpace(s.TypeFilter),
+		Deobfuscate:     strings.ToLower(strings.TrimSpace(s.Deobfuscate)),
+	}
+	if len(s.Assertions) > 0 {
+		clean := make([]string, 0, len(s.Assertions))
+		for _, a := range s.Assertions {
+			if t := strings.TrimSpace(a); t != "" {
+				clean = append(clean, t)
+			}
+		}
+		if len(clean) > 0 {
+			out.Assertions = clean
+		}
+	}
+	return out
+}
+
+func normalizeAnalyzeTargets(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	parts := strings.Split(raw, ",")
+	clean := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.ToLower(strings.TrimSpace(p)); t != "" {
+			clean = append(clean, t)
+		}
+	}
+	return strings.Join(clean, ",")
+}
+
+func (s reAnalyzeJobSpec) signature() string {
+	n := s.normalized()
+	return strings.Join([]string{
+		n.StartAddress,
+		n.StopAddress,
+		n.TargetAddresses,
+		n.TypeFilter,
+		n.Deobfuscate,
+		strings.Join(n.Assertions, "\x1e"),
+	}, "\x1f")
+}
+
 type reAnalyzeJob struct {
 	ID              string
 	TaskID          int64
 	ArtifactID      int64
 	Provider        string
 	Key             string
+	StartAddress    string
+	StopAddress     string
 	TargetAddresses string
+	TypeFilter      string
 	Deobfuscate     string
+	Assertions      []string
+	RequestSig      string
 
 	mu         sync.RWMutex
 	status     string // running | completed | failed | cancelled
@@ -52,8 +114,12 @@ type reAnalyzeJobSnapshot struct {
 	ArtifactID      int64          `json:"artifact_id"`
 	Provider        string         `json:"provider"`
 	Status          string         `json:"status"`
+	StartAddress    string         `json:"start_address,omitempty"`
+	StopAddress     string         `json:"stop_address,omitempty"`
 	TargetAddresses string         `json:"target_addresses,omitempty"`
+	TypeFilter      string         `json:"type_filter,omitempty"`
 	Deobfuscate     string         `json:"deobfuscate,omitempty"`
+	Assertions      []string       `json:"assertions,omitempty"`
 	StartedAt       time.Time      `json:"started_at"`
 	FinishedAt      *time.Time     `json:"finished_at,omitempty"`
 	ElapsedSeconds  float64        `json:"elapsed_seconds"`
@@ -79,14 +145,22 @@ func (j *reAnalyzeJob) snapshot() reAnalyzeJobSnapshot {
 	if elapsed < 0 {
 		elapsed = 0
 	}
+	var assertsCopy []string
+	if len(j.Assertions) > 0 {
+		assertsCopy = append([]string(nil), j.Assertions...)
+	}
 	return reAnalyzeJobSnapshot{
 		JobID:           j.ID,
 		TaskID:          j.TaskID,
 		ArtifactID:      j.ArtifactID,
 		Provider:        j.Provider,
 		Status:          j.status,
+		StartAddress:    j.StartAddress,
+		StopAddress:     j.StopAddress,
 		TargetAddresses: j.TargetAddresses,
+		TypeFilter:      j.TypeFilter,
 		Deobfuscate:     j.Deobfuscate,
+		Assertions:      assertsCopy,
 		StartedAt:       j.startedAt,
 		FinishedAt:      finCopy,
 		ElapsedSeconds:  float64(int(elapsed*10)) / 10,
@@ -148,14 +222,20 @@ func analyzeJobKey(taskID, artifactID int64, normProvider string) string {
 // startOrJoin starts a detached background analysis job for (taskID, artifactID, provider)
 // or returns the already-running job for that exact key (alreadyRunning=true) so concurrent
 // retries never spawn duplicate idat64/ghidra processes racing on the same cache directory.
+// When an active job exists with different request parameters (target_addresses, deobfuscate,
+// assertions, etc.), paramMismatch=true is returned so callers receive HTTP 409 instead of
+// silently mistaking the unrelated job for their requested scope.
 func (m *reAnalyzeJobManager) startOrJoin(
 	taskID, artifactID int64,
-	rawProvider, targetAddrs, deobf string,
+	rawProvider string,
+	spec reAnalyzeJobSpec,
 	hardTimeout time.Duration,
 	runFn func(context.Context) analyzeRunOutcome,
-) (*reAnalyzeJob, bool) {
+) (*reAnalyzeJob, bool, bool) {
 	norm := normalizeAnalyzeProviderKey(rawProvider)
 	key := analyzeJobKey(taskID, artifactID, norm)
+	normSpec := spec.normalized()
+	reqSig := normSpec.signature()
 	if hardTimeout <= 0 {
 		hardTimeout = analyzeJobHardTimeout
 	}
@@ -167,8 +247,9 @@ func (m *reAnalyzeJobManager) startOrJoin(
 			running := existing.status == "running"
 			existing.mu.RUnlock()
 			if running {
+				mismatch := existing.RequestSig != reqSig
 				m.mu.Unlock()
-				return existing, true
+				return existing, true, mismatch
 			}
 		}
 		delete(m.activeByKey, key)
@@ -183,8 +264,13 @@ func (m *reAnalyzeJobManager) startOrJoin(
 		ArtifactID:      artifactID,
 		Provider:        norm,
 		Key:             key,
-		TargetAddresses: strings.TrimSpace(targetAddrs),
-		Deobfuscate:     strings.TrimSpace(deobf),
+		StartAddress:    normSpec.StartAddress,
+		StopAddress:     normSpec.StopAddress,
+		TargetAddresses: normSpec.TargetAddresses,
+		TypeFilter:      normSpec.TypeFilter,
+		Deobfuscate:     normSpec.Deobfuscate,
+		Assertions:      append([]string(nil), normSpec.Assertions...),
+		RequestSig:      reqSig,
 		status:          "running",
 		startedAt:       time.Now().UTC(),
 		cancel:          cancel,
@@ -231,7 +317,7 @@ func (m *reAnalyzeJobManager) startOrJoin(
 		m.mu.Unlock()
 	}()
 
-	return job, false
+	return job, false, false
 }
 
 func (m *reAnalyzeJobManager) get(taskID int64, jobID string) (*reAnalyzeJob, bool) {

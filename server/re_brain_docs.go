@@ -855,7 +855,8 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"extracted_artifacts": oaArr(map[string]any{"type": "object"}, "Extracted child artifacts"),
 			}, "activity_id", "analysis_record"),
 			ExtraResponses: map[string]string{
-				"202": "Accepted — long-running analysis promoted to (or joined an already-running) detached background job; poll GET /api/tasks/{id}/re/analyze/jobs/{jid}",
+				"202": "Accepted — long-running analysis promoted to (or joined an identical already-running) detached background job; poll GET /api/tasks/{id}/re/analyze/jobs/{jid}",
+				"409": "Conflict — another analysis job for the same (task_id, artifact_id, provider) is already running with different parameters (target_addresses/deobfuscate/assertions); poll or cancel active_job first",
 			},
 		},
 		{

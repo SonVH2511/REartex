@@ -1107,8 +1107,16 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 		worker = "external-brain"
 	}
 
-	job, alreadyRunning := s.reAnalyzeJobs().startOrJoin(
-		taskID, aid, req.Provider, req.TargetAddresses, req.Deobfuscate, analyzeJobHardTimeout,
+	jobSpec := reAnalyzeJobSpec{
+		StartAddress:    req.StartAddress,
+		StopAddress:     req.StopAddress,
+		TargetAddresses: req.TargetAddresses,
+		TypeFilter:      req.TypeFilter,
+		Deobfuscate:     req.Deobfuscate,
+		Assertions:      req.Assertions,
+	}
+	job, alreadyRunning, paramMismatch := s.reAnalyzeJobs().startOrJoin(
+		taskID, aid, req.Provider, jobSpec, analyzeJobHardTimeout,
 		func(runCtx context.Context) analyzeRunOutcome {
 			bundle, rErr := re.RunStaticProvider(runCtx, req.Provider, blobPath, am, re.StaticRunOptions{
 				StartAddress:    req.StartAddress,
@@ -1202,6 +1210,32 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 			"job":             snap,
 			"next_action":     msg,
 		})
+	}
+
+	if alreadyRunning && paramMismatch {
+		snap := job.snapshot()
+		msg := fmt.Sprintf(
+			"A %s analysis job (%s) is already running for artifact #%d with different parameters (active target_addresses=%q deobfuscate=%q; requested target_addresses=%q deobfuscate=%q). Wait for GET %s to finish or POST %s before launching a different scope.",
+			snap.Provider, snap.JobID, aid, snap.TargetAddresses, snap.Deobfuscate,
+			jobSpec.normalized().TargetAddresses, jobSpec.normalized().Deobfuscate,
+			snap.PollURL, snap.CancelURL,
+		)
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":              msg,
+			"parameter_mismatch": true,
+			"already_running":    true,
+			"job_id":             snap.JobID,
+			"status":             snap.Status,
+			"provider":           snap.Provider,
+			"artifact_id":        snap.ArtifactID,
+			"elapsed_seconds":    snap.ElapsedSeconds,
+			"poll_url":           snap.PollURL,
+			"cancel_url":         snap.CancelURL,
+			"active_job":         snap,
+			"requested":          jobSpec.normalized(),
+			"next_action":        msg,
+		})
+		return
 	}
 
 	if alreadyRunning || waitDur == 0 {
