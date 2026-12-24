@@ -4,8 +4,8 @@
 
 # REartex
 
-**A self-hosted workspace for reverse engineering, malware analysis, and threat intelligence.**<br>
-Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core into a dedicated platform uniting binary analysis, public threat intelligence, and client-ready reporting for analysts and AI agents.
+**A self-hosted Cyber Threat Intelligence (CTI) & Reverse Engineering workspace for analysts and AI agents.**<br>
+Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core into a unified platform for Threat Intelligence teams — starting with reverse engineering, malware analysis, and evidence-backed reporting, and expanding across campaign hunting, OSINT pivoting, and vulnerability research.
 
 **[How I built REartex ↗](https://sonvh2511.github.io/post/?slug=blog4)** (Vietnamese)
 
@@ -14,7 +14,7 @@ Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core int
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1)](docker-compose.yml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-218759)](cmd/reartex-mcp/)
 
-[Quick start](#quick-start) · [Showcase](#showcase-tasks) · [Screenshots](#screenshots) · [Installation](#installation) · [Latest release](#latest-release)
+[Quick start](#quick-start) · [Showcase](#showcase-tasks) · [Screenshots](#screenshots) · [Installation](#installation) · [Latest release](#latest-release) · [Roadmap](#roadmap)
 
 </div>
 
@@ -47,7 +47,19 @@ The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/example
 - **Skill-driven custom Report Flow artwork (`POST /re/report-flow/image`)**: Replaced rigid JSON box-filling as the primary client diagram path with agent-authored 1920×1080 SVG/PNG diagrams following [malware-report-flow](skills/malware-report-flow/SKILL.md). Added XML-sanitized custom SVG storage, lossless PNG pass-through, `re_upload_report_flow_image` / MCP `reartex_upload_report_flow_image`, an **Upload Flow (SVG/PNG)** button + `Custom Artwork` badge in the Report Flow tab, and verbatim preservation across Web UI preview, ZIP bundles, and Word `.docx` exports.
 - **Native-language Client Report discipline**: Updated `malware-report`, `references/writing.md`, and handoff rules so agents author reports directly in the target report language instead of mechanically translating drafts, keeping standard security terminology natural. *(Bundled writing skills currently cover English and Vietnamese — see the [localization note](#client-report) to adapt for other languages.)*
 - **Overlay symbol IDs & `/analyze` conflict guard**: Accepted negative task-overlay symbol IDs (`symbol_id < 0`) across server, MCP, and agent endpoints, and rejected mismatched `/analyze` job retries with HTTP `409 Conflict`.
+- **Read-only GitHub update checker**: Added passive release/tag checking (`GET /api/update-check`), a manual **Check now** dialog in the workspace header, and a toggle under **System → Settings**. REartex never auto-downloads or executes updates.
 - **Includes all v1.6.2, v1.6.1 & v1.6.0 highlights**: Async `/analyze` jobs with per-artifact dedup lock, unique surrogate IDs for task-overlay symbols (Migration `0031`), print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, lean read-only Functions & annotations reviewer, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, multi-provider symbol provenance, and progressive-disclosure RE skills.
+
+## Roadmap
+
+REartex started with deep single-sample reverse engineering and malware reporting, and is expanding beyond RE into a broader **Threat Intelligence (TI) team workspace** — connecting reverse engineers, CTI analysts, threat hunters, and vulnerability researchers in one evidence-backed platform.
+
+| Planned area | What we are building toward |
+| --- | --- |
+| **Campaign hunting & cross-task clustering** | Introduce a Campaign / Cluster layer across tasks to correlate multiple samples, code-signing certificates, PDB/Rich headers, imphash/TLSH similarity, YARA matches, decoy artifacts, and shared C2 infrastructure — rather than analyzing every sample in isolation. |
+| **Broader OSINT & infrastructure pivoting** | Expand read-only pivoting beyond exact-IOC lookups into sample and infrastructure relationships (URLScan DOM/favicon/ASN pivots, MalwareBazaar attribute pivots, VirusTotal relations / passive DNS, Shodan/Censys certificate & JARM pivots) alongside contextual sources such as Telegram OSINT and threat feeds. |
+| **Vulnerability research & N-day analysis** | Support the vulnerability research / exploit-analysis role inside TI teams: structured binary patch diffing, root-cause and reachability analysis, vulnerability reproduction/verification tracking, and linking exploited CVEs directly to active campaigns and malware tooling. |
+| **Detection engineering & operational CTI delivery** | Connect verified sample, vulnerability, and campaign records to actionable defensive outputs (YARA/Sigma rule drafting, structured IOC/CTI bundle exports, and executive/technical intelligence briefs). |
 
 ## Malware analysis and threat intelligence
 
