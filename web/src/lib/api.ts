@@ -325,8 +325,13 @@ export const api = {
       service: string;
       version: string;
       latest_version?: string;
+      latest_release_url?: string;
+      latest_release_notes?: string;
+      update_check_enabled?: boolean;
       isolation?: { mode: "isolated" | "degraded"; reason?: string };
     }>("/health"),
+  getUpdateCheck: () => get<import("./types").UpdateCheckStatus>("/system/update-check"),
+  checkUpdatesNow: () => post<import("./types").UpdateCheckStatus>("/system/update-check", {}),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),

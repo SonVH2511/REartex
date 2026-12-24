@@ -2,11 +2,12 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, MonitorIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { ArrowUpCircleIcon, CpuIcon, ExternalLinkIcon, FlaskConicalIcon, KeyboardIcon, Loader2Icon, MonitorIcon, RadioTowerIcon, RefreshCwIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { DesktopApplicationBehaviorControl } from "@/components/desktop-shell-host";
 import { useIsDesktop } from "@/components/desktop-window-controls";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -16,7 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { Settings, UpdateCheckStatus } from "@/lib/types";
 
 import { NoiseProfileCard } from "./noise-profile-card";
 
@@ -60,6 +61,11 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental: noa context compaction (off by default).
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // Periodic GitHub release/tag update check (default on; disable for air-gapped labs).
+  const [updateCheckEnabled, setUpdateCheckEnabled] = React.useState(true);
+  const [updateCheckEnvOverride, setUpdateCheckEnvOverride] = React.useState("");
+  const [updateStatus, setUpdateStatus] = React.useState<UpdateCheckStatus | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = React.useState(false);
   // Pure frontend preference: bypasses /api/settings, reads and writes localStorage directly.
   const sendMode = useChatSendMode();
   const isDesktop = useIsDesktop();
@@ -79,6 +85,8 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setUpdateCheckEnabled(s.update_check_enabled !== false);
+    setUpdateCheckEnvOverride(s.update_check_env_override ?? "");
   }, []);
 
   const saveWorkers = () => {
@@ -124,7 +132,49 @@ export default function SystemSettingsPage() {
       .then(apply)
       .catch(() => undefined)
       .finally(() => setLoaded(true));
+    api
+      .getUpdateCheck()
+      .then(setUpdateStatus)
+      .catch(() => undefined);
   }, [apply]);
+
+  const toggleUpdateCheck = (v: boolean) => {
+    setUpdateCheckEnabled(v);
+    setSaving(true);
+    api
+      .setSettings({ update_check_enabled: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v
+            ? t("Enabled automatic 24h update check")
+            : t("Disabled automatic update check (air-gap friendly)"),
+        );
+      })
+      .catch((e) => {
+        setUpdateCheckEnabled(!v);
+        toast.error(t("Save failed: {error}", { error: (e as Error).message }));
+      })
+      .finally(() => setSaving(false));
+  };
+
+  const checkUpdatesNow = () => {
+    setCheckingUpdates(true);
+    api
+      .checkUpdatesNow()
+      .then((st) => {
+        setUpdateStatus(st);
+        if (st.error) {
+          toast.error(st.error);
+        } else if (st.update_available && st.latest_version) {
+          toast.info(t("REartex {version} is available", { version: st.latest_version }));
+        } else {
+          toast.success(t("REartex v{version} is up to date", { version: st.current_version || "dev" }));
+        }
+      })
+      .catch((e) => toast.error(t("Update check failed: {error}", { error: (e as Error).message })))
+      .finally(() => setCheckingUpdates(false));
+  };
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -321,6 +371,74 @@ export default function SystemSettingsPage() {
             </CardContent>
           </Card>
         )}
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ArrowUpCircleIcon className="size-4" />
+              {t("Software updates")}
+            </CardTitle>
+            <CardDescription>
+              {t(
+                "Checks the public GitHub Releases and tags API at most once every 24 hours with a generic User-Agent (no cookies, telemetry, or host identifiers). Turn off for air-gapped labs, or set ARTEX_UPDATE_CHECK=0.",
+              )}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="update-check-enabled" className="text-sm font-normal text-muted-foreground">
+                {updateCheckEnabled ? t("On · check automatically every 24h") : t("Off · manual check only")}
+              </Label>
+              <Switch
+                id="update-check-enabled"
+                checked={updateCheckEnabled}
+                disabled={!loaded || saving || Boolean(updateCheckEnvOverride)}
+                onCheckedChange={toggleUpdateCheck}
+              />
+            </div>
+            {updateCheckEnvOverride && (
+              <p className="text-xs text-muted-foreground">
+                {t("Controlled by environment variable ARTEX_UPDATE_CHECK ({mode}).", { mode: updateCheckEnvOverride })}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-medium">
+                  v{updateStatus?.current_version || "—"}
+                </span>
+                {updateStatus?.update_available && updateStatus.latest_version ? (
+                  <Badge variant="default" className="text-[10px]">
+                    {t("Update: {version}", { version: updateStatus.latest_version })}
+                  </Badge>
+                ) : updateStatus?.latest_version ? (
+                  <Badge variant="secondary" className="text-[10px]">
+                    {t("Up to date")}
+                  </Badge>
+                ) : null}
+              </div>
+              <div className="flex items-center gap-2">
+                {updateStatus?.update_available && updateStatus.release_url && (
+                  <Button asChild size="sm" variant="secondary" className="h-7 text-xs">
+                    <a href={updateStatus.release_url} target="_blank" rel="noreferrer">
+                      <ExternalLinkIcon className="size-3.5" />
+                      {t("Release")}
+                    </a>
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={checkingUpdates || updateCheckEnvOverride === "disabled"}
+                  onClick={checkUpdatesNow}
+                >
+                  {checkingUpdates ? <Loader2Icon className="size-3.5 animate-spin" /> : <RefreshCwIcon className="size-3.5" />}
+                  {t("Check for updates")}
+                </Button>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

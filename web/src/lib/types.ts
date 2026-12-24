@@ -1449,6 +1449,23 @@ export interface Settings {
   notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
   // Target noise profile; the stored setting wins over ARTEX_NOISE_PROFILE. Applies to the next request.
   noise_profile?: NoiseProfileName;
+  // Periodic 24h GitHub release/tag update check (default on; disable for air-gapped labs or via ARTEX_UPDATE_CHECK=0).
+  update_check_enabled?: boolean;
+  update_check_env_override?: "" | "enabled" | "disabled" | string;
+}
+
+export interface UpdateCheckStatus {
+  current_version: string;
+  latest_version?: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes?: string;
+  published_at?: string;
+  source?: "release" | "tag" | string;
+  checked_at?: string;
+  auto_check_enabled: boolean;
+  env_override?: "" | "enabled" | "disabled" | string;
+  error?: string;
 }
 
 export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";

@@ -946,6 +946,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	mux.HandleFunc("GET /api/system/update-check", s.getUpdateCheck)
+	mux.HandleFunc("POST /api/system/update-check", s.runUpdateCheck)
 	mux.HandleFunc("GET /api/settings/noise", s.noiseStatus) // current noise profile + per-host counters (no reset)
 	// Vulnerability IM push. Channels are "multi-instance + per-instance filter rules" resources, so they get their own group of
 	// REST endpoints instead of being stuffed into the flat /api/settings key-value store.
@@ -1136,9 +1138,17 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if s.isolation.Mode != "" {
 		out["isolation"] = s.isolation
 	}
-	// Opt-in only (ARTEX_UPDATE_CHECK); off, this returns "" without any request.
-	if latest := updates.newerVersion(r.Context(), time.Now(), BuildVersion); latest != "" {
-		out["latest_version"] = latest
+	// Cached 24h update check (can be disabled via System -> Settings or ARTEX_UPDATE_CHECK=0).
+	updEnabled, updEnvOv := s.updateCheckConfig()
+	out["update_check_enabled"] = updEnabled
+	if st := updates.check(r.Context(), time.Now(), BuildVersion, updEnabled, false, updEnvOv); st.UpdateAvailable {
+		out["latest_version"] = st.LatestVersion
+		if st.ReleaseURL != "" {
+			out["latest_release_url"] = st.ReleaseURL
+		}
+		if st.ReleaseNotes != "" {
+			out["latest_release_notes"] = st.ReleaseNotes
+		}
 	}
 	writeJSON(w, 200, out)
 }
@@ -4007,6 +4017,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_assets_max_shown":  limits.AssetsShown,
 		// Effective target noise profile (off by default): the stored setting, else ARTEX_NOISE_PROFILE.
 		"noise_profile": egress.CurrentProfile().Name,
+		// Periodic GitHub release/tag update check (default on; disable for air-gapped labs or via ARTEX_UPDATE_CHECK=0).
+		"update_check_enabled":      func() bool { en, _ := s.updateCheckConfig(); return en }(),
+		"update_check_env_override": func() string { _, ov := s.updateCheckConfig(); return ov }(),
 	}
 }
 
@@ -4094,6 +4107,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyAssetsMaxShown  *int `json:"notify_assets_max_shown"`
 		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
 		NoiseProfile *string `json:"noise_profile"`
+		// Periodic 24h update check toggle (default on; overridden when ARTEX_UPDATE_CHECK env is explicitly set).
+		UpdateCheckEnabled *bool `json:"update_check_enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -4164,6 +4179,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NoaCompaction != nil {
 		// The resolver is read per run; toggling takes effect immediately for runs started afterwards, no applyLLM rebuild needed.
 		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.UpdateCheckEnabled != nil {
+		if err := s.m.pg.SetBool(settingUpdateCheck, *req.UpdateCheckEnabled); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
