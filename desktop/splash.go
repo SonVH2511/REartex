@@ -292,9 +292,27 @@ func BuildSplashHTML(logoSVG string) string {
           if (window.__reartexWinClose) window.__reartexWinClose();
         });
       }
+      var recovering = false;
+      var recoverToApp = function(targetUrl) {
+        if (recovering || !targetUrl) return;
+        recovering = true;
+        try { window.history.forward(); } catch (_) {}
+        setTimeout(function() {
+          try { window.location.replace(targetUrl); } catch (_) {}
+        }, 120);
+      };
       var notifyReady = function() {
         if (window.__ARTEX_DESKTOP__ && typeof window.__reartexWinClose === 'function' && typeof window.__reartexSplashReady === 'function') {
-          window.__reartexSplashReady();
+          try {
+            var res = window.__reartexSplashReady();
+            if (res && typeof res.then === 'function') {
+              res.then(function(url) {
+                if (typeof url === 'string' && url) recoverToApp(url);
+              }).catch(function() {});
+            } else if (typeof res === 'string' && res) {
+              recoverToApp(res);
+            }
+          } catch (_) {}
           return true;
         }
         return false;
@@ -305,6 +323,12 @@ func BuildSplashHTML(logoSVG string) string {
           if (notifyReady() || ++tries > 40) clearInterval(timer);
         }, 15);
       }
+      window.addEventListener('pageshow', function(e) {
+        if (e && e.persisted) {
+          recovering = false;
+          notifyReady();
+        }
+      });
     })();
     window.__setStatus = function(msg) {
       var statusRow = document.getElementById('status-row');

@@ -292,4 +292,22 @@ func ResolveAppRootDir(exePath string, stat func(string) (os.FileInfo, error)) s
 	return "."
 }
 
+// BuildSplashTransitionScript returns the JS statement used to leave the
+// startup splash document by replacing its history entry in place rather than
+// pushing startURL on top of the splash screen.
+func BuildSplashTransitionScript(targetURL string) string {
+	b, _ := json.Marshal(targetURL)
+	return "window.location.replace(" + string(b) + ");"
+}
+
+// SplashRecoveryURL returns targetURL only when the desktop app has already
+// transitioned out of startup, so any accidental Back navigation onto the
+// splash document immediately recovers instead of spinning forever.
+func SplashRecoveryURL(appLoaded bool, targetURL string) string {
+	if !appLoaded {
+		return ""
+	}
+	return targetURL
+}
+
 var errDesktopExitCancelled = errors.New("exit cancelled by user")

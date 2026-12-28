@@ -265,6 +265,12 @@ func (c *desktopController) setAppLoaded(loaded bool) {
 	c.pushStateToWeb()
 }
 
+func (c *desktopController) isAppLoaded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.appLoaded
+}
+
 func (c *desktopController) setCloseBehavior(raw string) desktopStatePayload {
 	behavior := normalizeCloseBehavior(raw)
 	c.mu.Lock()
@@ -1325,18 +1331,32 @@ const desktopInitScript = `
   }
   window.addEventListener('load', scheduleThemeSync);
 
+  function isSplashDocument() {
+    var proto = window.location && window.location.protocol;
+    return proto !== 'http:' && proto !== 'https:';
+  }
+
   window.__reartexDispatchAppNav = function(dir) {
+    if (isSplashDocument()) return true;
     if (typeof window.__reartexHandleAppNav === 'function') {
       window.__reartexHandleAppNav(dir);
       return true;
     }
-    if (dir === 'back') window.history.back();
-    else if (dir === 'forward') window.history.forward();
+    if (dir === 'back') {
+      if (window.history.length > 1) window.history.back();
+    } else if (dir === 'forward') {
+      window.history.forward();
+    }
     return false;
   };
 
   var blockMouseSideNav = function(e) {
     if (e.button !== 3 && e.button !== 4) return;
+    if (isSplashDocument()) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (typeof window.__reartexHasNavHandlers === 'function' && window.__reartexHasNavHandlers()) {
       e.preventDefault();
       e.stopPropagation();
@@ -1456,8 +1476,9 @@ func main() {
 
 	bridgeReady := make(chan struct{})
 	var bridgeReadyOnce sync.Once
-	_ = w.Bind("__reartexSplashReady", func() {
+	_ = w.Bind("__reartexSplashReady", func() string {
 		bridgeReadyOnce.Do(func() { close(bridgeReady) })
+		return SplashRecoveryURL(appController.isAppLoaded(), startURL)
 	})
 
 	bindWindowControls(hwnd, w)
@@ -1499,16 +1520,27 @@ func main() {
 				}
 				return
 			}
+			splashReady := false
 			select {
 			case <-bridgeReady:
-			case <-time.After(350 * time.Millisecond):
+				splashReady = true
+			case <-time.After(1200 * time.Millisecond):
 			case <-ctx.Done():
 				return
 			}
 			appController.setAppLoaded(true)
-			w.Dispatch(func() {
-				w.Navigate(startURL)
-			})
+			if splashReady {
+				script := BuildSplashTransitionScript(startURL)
+				w.Dispatch(func() {
+					// Replace the NavigateToString splash entry in place so pressing
+					// Mouse Back or Alt+Left from the landing page never returns to splash.
+					w.Eval(script)
+				})
+			} else {
+				w.Dispatch(func() {
+					w.Navigate(startURL)
+				})
+			}
 			go func() {
 				for _, delay := range []time.Duration{450 * time.Millisecond, 1200 * time.Millisecond} {
 					select {
