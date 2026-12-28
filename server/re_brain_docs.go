@@ -950,10 +950,10 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			}, "synced_to_idb", "synced_count", "total_count"),
 		},
 		{
-			Group:   "RE Artifacts, Symbols, Xrefs & Annotations",
-			Method:  "POST",
-			Path:    "/api/tasks/{id}/re/artifacts/{aid}/idb/ops/{opID}/revert",
-			Summary: "Revert a previously applied IDB mutation op in the task ledger and .i64 overlay (logged to Sessions)",
+			Group:          "RE Artifacts, Symbols, Xrefs & Annotations",
+			Method:         "POST",
+			Path:           "/api/tasks/{id}/re/artifacts/{aid}/idb/ops/{opID}/revert",
+			Summary:        "Revert a previously applied IDB mutation op in the task ledger and .i64 overlay (logged to Sessions)",
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{
 				"reverted":      oaBool("True when the op was reverted"),
@@ -1339,8 +1339,11 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"stages":                    oaArr(map[string]any{"type": "object"}, "Array of FlowStage objects"),
 				"edges":                     oaArr(map[string]any{"type": "object"}, "Array of FlowEdge objects"),
 				"capabilities":              oaArr(map[string]any{"type": "object"}, "Optional capabilities strip"),
-				"acknowledge_source_change": oaBool("Acknowledge Execution Flow drift without overwriting edits"),
-			}, "title", "stages"),
+				"acknowledge_source_change": oaBool("Update drift metadata only. Omit graph fields when acknowledging."),
+				"expected_revision":         oaStr("Required for edits. Pass report_flow.revision from GET, or new to create. A stale version returns 409."),
+				"expected_execution_hash":   oaStr("Required for acknowledgement. Use current_execution_hash from the drift warning."),
+				"graph":                     map[string]any{"type": "object", "description": "Graph with title and stages, or send graph fields at top level."},
+			}),
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{
 				"report_flow":    map[string]any{"type": "object"},
@@ -1355,10 +1358,11 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Path:    "/api/tasks/{id}/re/report-flow/image",
 			Summary: "Upload bespoke agent- or analyst-generated Report Flow artwork (hand-crafted 1920x1080 SVG or rendered PNG/JPEG following malware-report-flow skill) directly as assets/report_flow.png|svg",
 			RequestSchema: oaObj(map[string]any{
-				"svg":          oaStr("Bespoke 1920x1080 SVG markup (preferred for crisp technical text & vector icons; validated for safety)"),
-				"image_base64": oaStr("Base64-encoded PNG or JPEG flow diagram (or send multipart/form-data file)"),
-				"title":        oaStr("Optional diagram title metadata"),
-				"summary_bar":  oaStr("Optional short summary line"),
+				"expected_revision": oaStr("Required for replacing an existing flow. Pass report_flow.revision in JSON, a multipart field, or the query string."),
+				"svg":               oaStr("Bespoke 1920x1080 SVG markup (preferred for crisp technical text & vector icons; validated for safety)"),
+				"image_base64":      oaStr("Base64-encoded PNG or JPEG flow diagram (or send multipart/form-data file)"),
+				"title":             oaStr("Optional diagram title metadata"),
+				"summary_bar":       oaStr("Optional short summary line"),
 			}),
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{
@@ -1373,7 +1377,9 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Path:    "/api/tasks/{id}/re/report-flow/seed",
 			Summary: "One-way seed Report Flow from current Execution Flow (records source_execution_hash; returns 409 if Report Flow exists unless overwrite=true)",
 			RequestSchema: oaObj(map[string]any{
-				"overwrite": oaBool("Explicitly replace existing Report Flow edits (default false)"),
+				"expected_revision":       oaStr("Required for overwrite. Use report_flow.revision returned by GET."),
+				"expected_execution_hash": oaStr("Optional current_execution_hash from GET to pin the seed source."),
+				"overwrite":               oaBool("Explicitly replace existing Report Flow edits (default false)"),
 			}),
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{

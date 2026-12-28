@@ -822,7 +822,9 @@ func (t *ToolSet) reAnnotate() actool.CoreTool {
 				Status      string          `json:"status"`
 				EvidenceRef string          `json:"evidence_ref"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid annotation: " + err.Error()), nil
+			}
 			ann := re.Annotation{
 				TaskID:      t.taskID,
 				ArtifactID:  pid(a.ArtifactID),
@@ -833,7 +835,11 @@ func (t *ToolSet) reAnnotate() actool.CoreTool {
 				EvidenceRef: a.EvidenceRef,
 				Author:      t.worker,
 			}
-			if sid := pid(a.SymbolID); sid > 0 {
+			if len(a.SymbolID) != 0 && string(a.SymbolID) != "null" {
+				sid := pid(a.SymbolID)
+				if sid == 0 {
+					return actool.Errorf("invalid symbol_id"), nil
+				}
 				ann.SymbolID = &sid
 			}
 			if strings.TrimSpace(a.VA) != "" {
@@ -1036,12 +1042,9 @@ func (t *ToolSet) ingestExtractedArtifacts(items []re.ExtractedArtifactFile, rol
 		if err != nil {
 			continue
 		}
-		saved, err := t.reDB.UpsertREArtifact(insp, t.taskID, role, provenance, nil)
+		saved, err := t.reDB.UpsertREArtifactWithParent(insp, t.taskID, role, provenance, nil, parentArtifactID)
 		if err != nil || saved == nil {
 			continue
-		}
-		if parentArtifactID > 0 && saved.ID != parentArtifactID {
-			_ = t.reDB.SetTaskArtifactParent(t.taskID, saved.ID, parentArtifactID)
 		}
 		out = append(out, map[string]any{
 			"artifact_id": saved.ID,

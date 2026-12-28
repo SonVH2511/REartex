@@ -944,7 +944,7 @@ export type StructuredAsmRow =
       rawText: string;
     };
 
-const IDA_PREFIX_LINE_RE = /^([.A-Za-z0-9_]+):([0-9a-fA-F]{6,16})(?:\t(.*)|\s+(.*))?$/;
+const IDA_PREFIX_LINE_RE = /^([.A-Za-z0-9_$-]+):([0-9a-fA-F]{6,16})(?:\t(.*)|\s+(.*))?$/;
 const STUB_DEF_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/;
 const PROC_DIR_RE = /^([A-Za-z_.$?@][A-Za-z0-9_.$?@]*)\s+(proc\s+near|proc\s+far|endp)$/i;
 const LOCAL_LABEL_RE = /^([A-Za-z_][A-Za-z0-9_]*):(?:\s*(;.*))?$/i;
@@ -1293,13 +1293,32 @@ export interface RECodeViewerProps {
   fillHeight?: boolean;
   fontSize?: number;
   symbolName?: string;
+  funcVa?: string;
   symbolKinds?: ReadonlyMap<string, DisasmCodeKind>;
   scrollToVa?: string;
   scrollToLine?: string;
-  onNavigate?: (target: { va?: string; name?: string }) => void;
+  activeVa?: string;
+  activeLine?: number;
+  isActivePane?: boolean;
+  focusToken?: number;
+  onPaneFocus?: () => void;
+  onCursorChange?: (info: { va?: string; rowIdx?: number; tokenText?: string }) => void;
+  onLocalJump?: (fromVa?: string, toVa?: string) => void;
+  onNavigate?: (target: { va?: string; name?: string; openNewTab?: boolean }) => void;
+  onToggleGraph?: (currentVa?: string) => void;
+  onTabSwitch?: (info: { va?: string; rowIdx: number }) => void;
+  onGoBack?: () => void;
+  onOpenJumpModal?: () => void;
+  onShowXrefs?: (target: { va?: string; name?: string }) => void;
+  onReachTop?: () => void;
+  onReachBottom?: () => void;
+  loadingTop?: boolean;
+  loadingBottom?: boolean;
+  prependToken?: number;
 }
 
 function clickableTargetForToken(tk: CodeToken): { va?: string; name?: string } | null {
+  if (tk.navTarget) return tk.navTarget;
   if (tk.kind === "addr_ref") {
     const va = normVaHex(tk.text);
     return va ? { va } : null;
@@ -1345,10 +1364,28 @@ export function RECodeViewer({
   fillHeight = true,
   fontSize = 13.5,
   symbolName,
+  funcVa,
   symbolKinds,
   scrollToVa,
   scrollToLine,
+  activeVa,
+  activeLine,
+  isActivePane,
+  focusToken,
+  onPaneFocus,
+  onCursorChange,
+  onLocalJump,
   onNavigate,
+  onToggleGraph,
+  onTabSwitch,
+  onGoBack,
+  onOpenJumpModal,
+  onShowXrefs,
+  onReachTop,
+  onReachBottom,
+  loadingTop,
+  loadingBottom,
+  prependToken,
 }: RECodeViewerProps) {
   const [searchOpen, setSearchOpen] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState("");
@@ -1357,9 +1394,13 @@ export function RECodeViewer({
   const [wrapLines, setWrapLines] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const [topVisibleLine, setTopVisibleLine] = React.useState(0);
+  const [selectedRowIdx, setSelectedRowIdx] = React.useState<number | null>(null);
+  const [selectedVa, setSelectedVa] = React.useState<string | undefined>(undefined);
 
+  const rootRef = React.useRef<HTMLDivElement>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const searchInputRef = React.useRef<HTMLInputElement>(null);
+  const prevScrollHeightRef = React.useRef<number>(0);
 
   const isAsm = language === "asm";
   const isXml = React.useMemo(() => !isAsm && isXmlDocument(code, symbolName), [code, isAsm, symbolName]);
@@ -1373,6 +1414,17 @@ export function RECodeViewer({
     if (!isAsm || !code) return [];
     return parseAsmDocument(code, symbolKinds);
   }, [code, isAsm, symbolKinds]);
+
+  const labelRowById = React.useMemo(() => {
+    const map = new Map<string, { idx: number; vaHex: string }>();
+    if (!isAsm) return map;
+    asmRows.forEach((r, idx) => {
+      if (r.type === "label") {
+        map.set(r.labelId.toLowerCase(), { idx, vaHex: r.vaHex });
+      }
+    });
+    return map;
+  }, [asmRows, isAsm]);
 
   const { addrColCh, mnemonicColCh } = React.useMemo(() => {
     let maxAddr = 10;
@@ -1446,32 +1498,59 @@ export function RECodeViewer({
     }
   }, [activeMatchIdx, matchRows, jumpToRowIndex]);
 
+  // Preserve scroll position when earlier chunks are prepended in Linear View
+  React.useLayoutEffect(() => {
+    if (!prependToken || !scrollRef.current) return;
+    const prevH = prevScrollHeightRef.current;
+    const curH = scrollRef.current.scrollHeight;
+    if (prevH > 0 && curH > prevH) {
+      scrollRef.current.scrollTop += curH - prevH;
+    }
+    prevScrollHeightRef.current = curH;
+  }, [prependToken, code]);
+
+  React.useEffect(() => {
+    if (!focusToken) return;
+    rootRef.current?.focus({ preventScroll: true });
+  }, [focusToken]);
+
   // Scroll to target VA in ASM or line number in Pseudocode
   const highlightVaNorm = React.useMemo(() => {
-    if (!scrollToVa) return null;
-    return normVaHex(scrollToVa.split("#")[0])?.toLowerCase() ?? null;
-  }, [scrollToVa]);
+    const raw = scrollToVa || activeVa;
+    if (!raw) return null;
+    return normVaHex(raw.split("#")[0])?.toLowerCase() ?? null;
+  }, [scrollToVa, activeVa]);
 
   const highlightLineNum = React.useMemo(() => {
-    if (!scrollToLine) return null;
+    if (scrollToLine) {
+      const n = Number.parseInt(scrollToLine.split("#")[0], 10);
+      if (!Number.isNaN(n)) return n;
+    }
+    return activeLine ?? null;
+  }, [scrollToLine, activeLine]);
+
+  React.useEffect(() => {
+    if (!isAsm || !scrollToVa) return;
+    const targetNorm = normVaHex(scrollToVa.split("#")[0])?.toLowerCase();
+    if (!targetNorm) return;
+    const idx = asmRows.findIndex(
+      (r) => (r.type === "insn" || r.type === "label") && r.vaHex.toLowerCase() === targetNorm,
+    );
+    if (idx >= 0) {
+      setSelectedRowIdx(idx);
+      setSelectedVa(targetNorm);
+      jumpToRowIndex(idx);
+    }
+  }, [asmRows, isAsm, jumpToRowIndex, scrollToVa]);
+
+  React.useEffect(() => {
+    if (isAsm || !scrollToLine) return;
     const n = Number.parseInt(scrollToLine.split("#")[0], 10);
-    return Number.isNaN(n) ? null : n;
-  }, [scrollToLine]);
-
-  React.useEffect(() => {
-    if (isAsm && highlightVaNorm) {
-      const idx = asmRows.findIndex(
-        (r) => (r.type === "insn" || r.type === "label") && r.vaHex.toLowerCase() === highlightVaNorm,
-      );
-      if (idx >= 0) jumpToRowIndex(idx);
+    if (!Number.isNaN(n) && n >= 0) {
+      setSelectedRowIdx(n);
+      jumpToRowIndex(n);
     }
-  }, [asmRows, highlightVaNorm, isAsm, jumpToRowIndex, scrollToVa]);
-
-  React.useEffect(() => {
-    if (!isAsm && highlightLineNum !== null && highlightLineNum >= 0) {
-      jumpToRowIndex(highlightLineNum);
-    }
-  }, [highlightLineNum, isAsm, jumpToRowIndex, scrollToLine]);
+  }, [isAsm, jumpToRowIndex, scrollToLine]);
 
   const handleCopy = React.useCallback(() => {
     if (!code) return;
@@ -1481,20 +1560,144 @@ export function RECodeViewer({
     });
   }, [code]);
 
-  const handleScroll = React.useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    const lineH = Math.max(18, Math.round(fontSize * 1.62));
-    setTopVisibleLine(Math.max(0, Math.floor(e.currentTarget.scrollTop / lineH)));
-  }, [fontSize]);
+  const handleScroll = React.useCallback(
+    (e: React.UIEvent<HTMLDivElement>) => {
+      const el = e.currentTarget;
+      const lineH = Math.max(18, Math.round(fontSize * 1.62));
+      setTopVisibleLine(Math.max(0, Math.floor(el.scrollTop / lineH)));
+      if (onReachTop && !loadingTop && el.scrollTop < 120) {
+        prevScrollHeightRef.current = el.scrollHeight;
+        onReachTop();
+      }
+      if (onReachBottom && !loadingBottom && el.scrollHeight - el.scrollTop - el.clientHeight < 180) {
+        onReachBottom();
+      }
+    },
+    [fontSize, loadingBottom, loadingTop, onReachBottom, onReachTop],
+  );
+
+  const handleJumpLocalLabel = React.useCallback(
+    (labelId: string, fromVa?: string) => {
+      const found = labelRowById.get(labelId.toLowerCase());
+      if (found) {
+        setSelectedRowIdx(found.idx);
+        setSelectedVa(found.vaHex);
+        onLocalJump?.(fromVa, found.vaHex);
+        jumpToRowIndex(found.idx);
+        return;
+      }
+      const hexMatch = labelId.match(/(?:loc_|locret_)([0-9a-fA-F]{4,16})/i);
+      if (hexMatch) {
+        const va = normVaHex(hexMatch[1]);
+        if (va) {
+          const idx = asmRows.findIndex(
+            (r) => (r.type === "insn" || r.type === "label") && r.vaHex.toLowerCase() === va.toLowerCase(),
+          );
+          if (idx >= 0) {
+            setSelectedRowIdx(idx);
+            setSelectedVa(va);
+            onLocalJump?.(fromVa, va);
+            jumpToRowIndex(idx);
+            return;
+          }
+          onNavigate?.({ va });
+        }
+      }
+    },
+    [asmRows, jumpToRowIndex, labelRowById, onLocalJump, onNavigate],
+  );
+
+  const handleKeyDown = React.useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl && (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable)) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setSearchOpen(true);
+        window.setTimeout(() => searchInputRef.current?.focus(), 20);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const k = e.key;
+      if (k === " " && isAsm && onToggleGraph) {
+        e.preventDefault();
+        onToggleGraph(selectedVa || activeVa || funcVa);
+        return;
+      }
+      if ((k === "Tab" || k === "F5") && onTabSwitch) {
+        e.preventDefault();
+        onTabSwitch({
+          va: selectedVa || activeVa || funcVa,
+          rowIdx: selectedRowIdx ?? activeLine ?? topVisibleLine,
+        });
+        return;
+      }
+      if ((k === "g" || k === "G") && onOpenJumpModal) {
+        e.preventDefault();
+        onOpenJumpModal();
+        return;
+      }
+      if ((k === "x" || k === "X") && onShowXrefs) {
+        e.preventDefault();
+        onShowXrefs({
+          va: selectedVa || activeVa || funcVa,
+          name: symbolName,
+        });
+        return;
+      }
+      if (k === "Escape" && !searchOpen && onGoBack) {
+        e.preventDefault();
+        onGoBack();
+      }
+    },
+    [
+      activeLine,
+      activeVa,
+      funcVa,
+      isAsm,
+      onGoBack,
+      onOpenJumpModal,
+      onShowXrefs,
+      onTabSwitch,
+      onToggleGraph,
+      searchOpen,
+      selectedRowIdx,
+      selectedVa,
+      symbolName,
+      topVisibleLine,
+    ],
+  );
 
   const activeMatchRow = matchRows.length > 0 ? matchRows[activeMatchIdx % matchRows.length] : -1;
   const trimmedSearch = searchQuery.trim();
   const lineHeightPx = Math.round(fontSize * 1.62);
 
   return (
-    <div className={cn("flex min-h-0 flex-col bg-background", fillHeight && "h-full")}>
-      {/* Compact Read-Only Pane Header */}
+    <div
+      ref={rootRef}
+      tabIndex={0}
+      onFocus={() => onPaneFocus?.()}
+      onMouseDown={() => onPaneFocus?.()}
+      onKeyDown={handleKeyDown}
+      className={cn(
+        "flex min-h-0 flex-col bg-background outline-none",
+        fillHeight && "h-full",
+      )}
+    >
+      {/* Compact Pane Header */}
       <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b bg-muted/35 px-2.5">
         <div className="flex min-w-0 items-center gap-2">
+          {isActivePane !== undefined && (
+            <span
+              className={cn(
+                "size-1.5 shrink-0 rounded-full transition-colors",
+                isActivePane ? "bg-blue-500" : "bg-muted-foreground/30",
+              )}
+            />
+          )}
           {headerSlot ?? (
             <>
               {title && <span className="truncate text-xs font-medium text-foreground">{title}</span>}
@@ -1569,7 +1772,7 @@ export function RECodeViewer({
               variant="ghost"
               size="icon"
               className="h-6 w-6"
-              title="Find in view"
+              title="Find in view (Ctrl+F)"
               onClick={() => {
                 setSearchOpen(true);
                 window.setTimeout(() => searchInputRef.current?.focus(), 20);
@@ -1655,6 +1858,11 @@ export function RECodeViewer({
           className="min-h-0 flex-1 overflow-auto font-mono select-text"
           style={{ fontSize, lineHeight: `${lineHeightPx}px` }}
         >
+          {loadingTop && (
+            <div className="py-1 text-center font-sans text-[10.5px] text-muted-foreground">
+              Loading previous addresses…
+            </div>
+          )}
           <div className="min-w-fit py-2">
             {isAsm
               ? asmRows.map((row, idx) => {
@@ -1663,20 +1871,27 @@ export function RECodeViewer({
                     highlightVaNorm !== null &&
                     (row.type === "insn" || row.type === "label") &&
                     row.vaHex.toLowerCase() === highlightVaNorm;
+                  const isSelected = selectedRowIdx === idx;
 
                   if (row.type === "label") {
                     return (
                       <div
                         key={idx}
                         data-row-idx={idx}
+                        onClick={() => {
+                          setSelectedRowIdx(idx);
+                          setSelectedVa(row.vaHex);
+                          onCursorChange?.({ va: row.vaHex, rowIdx: idx, tokenText: row.labelName });
+                        }}
                         className={cn(
                           "flex items-baseline gap-3 px-3 pt-2 pb-0.5 whitespace-pre",
                           (isMatch || isVaTarget) && "bg-amber-500/15",
+                          !isMatch && !isVaTarget && isSelected && "bg-blue-500/10",
                         )}
                       >
                         <span
                           style={{ minWidth: `${addrColCh}ch` }}
-                          className="shrink-0 select-none text-muted-foreground/75"
+                          className="shrink-0 text-muted-foreground/75"
                         >
                           {row.addr}
                         </span>
@@ -1696,14 +1911,20 @@ export function RECodeViewer({
                       <div
                         key={idx}
                         data-row-idx={idx}
+                        onClick={() => {
+                          setSelectedRowIdx(idx);
+                          setSelectedVa(row.vaHex);
+                          onCursorChange?.({ va: row.vaHex, rowIdx: idx, tokenText: row.mnemonic });
+                        }}
                         className={cn(
                           "flex items-baseline gap-3 px-3 whitespace-pre hover:bg-muted/35",
                           (isMatch || isVaTarget) && "bg-amber-500/15",
+                          !isMatch && !isVaTarget && isSelected && "bg-blue-500/10",
                         )}
                       >
                         <span
                           style={{ minWidth: `${addrColCh}ch` }}
-                          className="shrink-0 select-none text-muted-foreground/75"
+                          className="shrink-0 text-muted-foreground/75"
                         >
                           {row.addr}
                         </span>
@@ -1723,13 +1944,31 @@ export function RECodeViewer({
                         </span>
                         <span className="min-w-0">
                           {row.operands.map((tk, ti) => {
+                            if (tk.localLabel) {
+                              return (
+                                <button
+                                  key={ti}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleJumpLocalLabel(tk.localLabel!, row.vaHex);
+                                  }}
+                                  className={cn("cursor-pointer hover:underline", tokenClassName(tk.kind))}
+                                >
+                                  {highlightSearchText(tk.text, trimmedSearch)}
+                                </button>
+                              );
+                            }
                             const nav = clickableTargetForToken(tk);
                             if (nav && onNavigate) {
                               return (
                                 <button
                                   key={ti}
                                   type="button"
-                                  onClick={() => onNavigate(nav)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onNavigate(nav);
+                                  }}
                                   className={cn("cursor-pointer hover:underline", tokenClassName(tk.kind))}
                                 >
                                   {highlightSearchText(tk.text, trimmedSearch)}
@@ -1764,14 +2003,20 @@ export function RECodeViewer({
                   const tokens = tokenizeCodeLine(line, isXml, symbolKinds);
                   const isMatch = idx === activeMatchRow;
                   const isLineTarget = highlightLineNum === idx;
+                  const isSelected = selectedRowIdx === idx;
                   return (
                     <div
                       key={idx}
                       data-row-idx={idx}
+                      onClick={() => {
+                        setSelectedRowIdx(idx);
+                        onCursorChange?.({ rowIdx: idx });
+                      }}
                       className={cn(
                         "flex items-baseline px-2 hover:bg-muted/35",
                         wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre",
                         (isMatch || isLineTarget) && "bg-amber-500/15",
+                        !isMatch && !isLineTarget && isSelected && "bg-blue-500/10",
                       )}
                     >
                       <span className="mr-3 w-10 shrink-0 select-none text-right text-[11px] text-muted-foreground/60">
@@ -1788,7 +2033,10 @@ export function RECodeViewer({
                                 <button
                                   key={ti}
                                   type="button"
-                                  onClick={() => onNavigate(nav)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onNavigate({ ...nav, openNewTab: true });
+                                  }}
                                   className={cn("cursor-pointer hover:underline", tokenClassName(tk.kind))}
                                 >
                                   {highlightSearchText(tk.text, trimmedSearch)}
@@ -1807,6 +2055,11 @@ export function RECodeViewer({
                   );
                 })}
           </div>
+          {loadingBottom && (
+            <div className="py-1 text-center font-sans text-[10.5px] text-muted-foreground">
+              Loading next addresses…
+            </div>
+          )}
         </div>
       )}
     </div>

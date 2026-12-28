@@ -219,14 +219,14 @@ export function REIntelSourcesSection({
       toast.success(t("Intel source deleted"));
       await onRefresh();
     } catch (e) {
-      const err = e as Error & { status?: number; payload?: { referencing_claim_ids?: number[] } };
+      const err = e as Error & { status?: number; payload?: { referencing_claim_ids?: number[]; referencing_source_ids?: number[] } };
       const baseMsg = err?.message || String(e);
       if (!force && (err?.status === 409 || baseMsg.includes("referenced by"))) {
-        const refIds = err?.payload?.referencing_claim_ids;
-        const suffix =
-          Array.isArray(refIds) && refIds.length > 0
-            ? ` (${refIds.map((id) => `claim:${id}`).join(", ")})`
-            : "";
+        const refs = [
+          ...(err.payload?.referencing_source_ids ?? []).map((id) => `src:${id}`),
+          ...(err.payload?.referencing_claim_ids ?? []).map((id) => `claim:${id}`),
+        ];
+        const suffix = refs.length ? ` (${refs.join(", ")})` : "";
         setPendingForceDelete({ id: sid, message: `${baseMsg}${suffix}` });
         return;
       }

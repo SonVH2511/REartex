@@ -2383,6 +2383,7 @@ export interface REFlowTopologyDiagnostics {
 }
 
 export interface REReportFlowRecord {
+  revision?: string;
   graph: REFlowGraph;
   source_execution_hash?: string;
   current_execution_hash?: string;

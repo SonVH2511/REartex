@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	analyzeJobDefaultWait    = 120 * time.Second
-	analyzeJobMaxWait        = 300 * time.Second
-	analyzeJobHardTimeout    = 15 * time.Minute
-	analyzeJobMaxRetained    = 200
+	analyzeJobDefaultWait = 120 * time.Second
+	analyzeJobMaxWait     = 300 * time.Second
+	analyzeJobHardTimeout = 15 * time.Minute
+	analyzeJobMaxRetained = 200
 )
 
 type analyzeRunOutcome struct {
@@ -96,16 +96,20 @@ type reAnalyzeJob struct {
 	Assertions      []string
 	RequestSig      string
 
+	// Immutable after registration. The sequence disambiguates clock ticks.
+	seq       uint64
+	startedAt time.Time
+
 	mu         sync.RWMutex
 	status     string // running | completed | failed | cancelled
-	startedAt  time.Time
 	finishedAt *time.Time
 	errMsg     string
 	httpStatus int
 	result     map[string]any
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	committing bool
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
 type reAnalyzeJobSnapshot struct {
@@ -114,6 +118,7 @@ type reAnalyzeJobSnapshot struct {
 	ArtifactID      int64          `json:"artifact_id"`
 	Provider        string         `json:"provider"`
 	Status          string         `json:"status"`
+	Committing      bool           `json:"committing,omitempty"`
 	StartAddress    string         `json:"start_address,omitempty"`
 	StopAddress     string         `json:"stop_address,omitempty"`
 	TargetAddresses string         `json:"target_addresses,omitempty"`
@@ -155,6 +160,7 @@ func (j *reAnalyzeJob) snapshot() reAnalyzeJobSnapshot {
 		ArtifactID:      j.ArtifactID,
 		Provider:        j.Provider,
 		Status:          j.status,
+		Committing:      j.committing && j.status == "running",
 		StartAddress:    j.StartAddress,
 		StopAddress:     j.StopAddress,
 		TargetAddresses: j.TargetAddresses,
@@ -243,14 +249,10 @@ func (m *reAnalyzeJobManager) startOrJoin(
 	m.mu.Lock()
 	if existingID, ok := m.activeByKey[key]; ok {
 		if existing, exists := m.jobs[existingID]; exists {
-			existing.mu.RLock()
-			running := existing.status == "running"
-			existing.mu.RUnlock()
-			if running {
-				mismatch := existing.RequestSig != reqSig
-				m.mu.Unlock()
-				return existing, true, mismatch
-			}
+			// A cancelled worker can still be cleaning up the provider's cache.
+			// Only the worker releases this reservation after runFn returns.
+			m.mu.Unlock()
+			return existing, true, existing.RequestSig != reqSig
 		}
 		delete(m.activeByKey, key)
 	}
@@ -271,6 +273,7 @@ func (m *reAnalyzeJobManager) startOrJoin(
 		Deobfuscate:     normSpec.Deobfuscate,
 		Assertions:      append([]string(nil), normSpec.Assertions...),
 		RequestSig:      reqSig,
+		seq:             seq,
 		status:          "running",
 		startedAt:       time.Now().UTC(),
 		cancel:          cancel,
@@ -284,25 +287,23 @@ func (m *reAnalyzeJobManager) startOrJoin(
 	go func() {
 		defer close(job.done)
 		defer cancel()
-		outcome := runFn(runCtx)
+		outcome := runFn(context.WithValue(runCtx, analyzeJobContextKey{}, job))
 		now := time.Now().UTC()
 
 		job.mu.Lock()
+		job.finishedAt = &now
 		if job.status == "running" {
-			job.finishedAt = &now
-			if outcome.Err != nil {
-				if errors.Is(outcome.Err, context.Canceled) {
-					job.status = "cancelled"
-				} else {
-					job.status = "failed"
-				}
+			switch {
+			case errors.Is(outcome.Err, context.Canceled):
+				job.markCancelledLocked(outcome.Err.Error())
+			case outcome.Err != nil:
+				job.status = "failed"
 				job.errMsg = outcome.Err.Error()
-				if outcome.HTTPStatus > 0 {
-					job.httpStatus = outcome.HTTPStatus
-				} else {
+				job.httpStatus = outcome.HTTPStatus
+				if job.httpStatus <= 0 {
 					job.httpStatus = http.StatusBadRequest
 				}
-			} else {
+			default:
 				job.status = "completed"
 				job.httpStatus = http.StatusCreated
 				job.result = outcome.Payload
@@ -320,6 +321,26 @@ func (m *reAnalyzeJobManager) startOrJoin(
 	return job, false, false
 }
 
+type analyzeJobContextKey struct{}
+
+// Once persistent writes begin, cancellation must not report a rollback.
+func beginAnalyzeCommit(ctx context.Context) error {
+	job, ok := ctx.Value(analyzeJobContextKey{}).(*reAnalyzeJob)
+	if !ok {
+		return errors.New("missing analysis job")
+	}
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if job.status != "running" {
+		return context.Canceled
+	}
+	job.committing = true
+	return nil
+}
+
 func (m *reAnalyzeJobManager) get(taskID int64, jobID string) (*reAnalyzeJob, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -328,6 +349,13 @@ func (m *reAnalyzeJobManager) get(taskID int64, jobID string) (*reAnalyzeJob, bo
 		return nil, false
 	}
 	return j, true
+}
+
+func (j *reAnalyzeJob) olderThan(other *reAnalyzeJob) bool {
+	if j.startedAt.Equal(other.startedAt) {
+		return j.seq < other.seq
+	}
+	return j.startedAt.Before(other.startedAt)
 }
 
 func (m *reAnalyzeJobManager) listForTask(taskID int64, limit int) []reAnalyzeJobSnapshot {
@@ -343,17 +371,23 @@ func (m *reAnalyzeJobManager) listForTask(taskID int64, limit int) []reAnalyzeJo
 	}
 	m.mu.Unlock()
 
+	sort.Slice(matched, func(i, k int) bool { return matched[k].olderThan(matched[i]) })
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
 	snaps := make([]reAnalyzeJobSnapshot, 0, len(matched))
 	for _, j := range matched {
 		snaps = append(snaps, j.snapshot())
 	}
-	sort.Slice(snaps, func(i, k int) bool {
-		return snaps[i].StartedAt.After(snaps[k].StartedAt)
-	})
-	if len(snaps) > limit {
-		snaps = snaps[:limit]
-	}
 	return snaps
+}
+
+// A synchronous waiter reads the terminal HTTP status after done closes,
+// including when the operator cancelled before the worker returned.
+func (j *reAnalyzeJob) markCancelledLocked(reason string) {
+	j.status = "cancelled"
+	j.errMsg = reason
+	j.httpStatus = http.StatusConflict
 }
 
 func (m *reAnalyzeJobManager) cancelJob(taskID int64, jobID string) (reAnalyzeJobSnapshot, bool) {
@@ -363,19 +397,14 @@ func (m *reAnalyzeJobManager) cancelJob(taskID int64, jobID string) (reAnalyzeJo
 		m.mu.Unlock()
 		return reAnalyzeJobSnapshot{}, false
 	}
-	if m.activeByKey[j.Key] == j.ID {
-		delete(m.activeByKey, j.Key)
-	}
 	m.mu.Unlock()
 
-	now := time.Now().UTC()
 	j.mu.Lock()
-	if j.status == "running" {
-		j.status = "cancelled"
-		j.errMsg = "cancelled by operator"
-		j.finishedAt = &now
+	var cancelFn context.CancelFunc
+	if j.status == "running" && !j.committing {
+		j.markCancelledLocked("cancelled by operator")
+		cancelFn = j.cancel
 	}
-	cancelFn := j.cancel
 	j.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
@@ -387,26 +416,18 @@ func (m *reAnalyzeJobManager) pruneLocked() {
 	if len(m.jobs) <= analyzeJobMaxRetained {
 		return
 	}
-	type pair struct {
-		id  string
-		ts  time.Time
-		run bool
-	}
-	all := make([]pair, 0, len(m.jobs))
+	finished := make([]*reAnalyzeJob, 0, len(m.jobs))
 	for id, j := range m.jobs {
-		j.mu.RLock()
-		all = append(all, pair{id: id, ts: j.startedAt, run: j.status == "running"})
-		j.mu.RUnlock()
+		if m.activeByKey[j.Key] != id {
+			finished = append(finished, j)
+		}
 	}
-	sort.Slice(all, func(i, k int) bool { return all[i].ts.Before(all[k].ts) })
-	for _, p := range all {
+	sort.Slice(finished, func(i, k int) bool { return finished[i].olderThan(finished[k]) })
+	for _, j := range finished {
 		if len(m.jobs) <= analyzeJobMaxRetained {
 			break
 		}
-		if p.run {
-			continue
-		}
-		delete(m.jobs, p.id)
+		delete(m.jobs, j.ID)
 	}
 }
 
@@ -458,6 +479,13 @@ func (s *Server) reCancelAnalyzeJob(w http.ResponseWriter, r *http.Request) {
 	snap, found := s.reAnalyzeJobs().cancelJob(taskID, jid)
 	if !found {
 		writeErr(w, http.StatusNotFound, "analyze job not found")
+		return
+	}
+	if snap.Committing {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "Analysis results are already being saved. Cancellation is too late.",
+			"code":  "analysis_committing", "job": snap,
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)

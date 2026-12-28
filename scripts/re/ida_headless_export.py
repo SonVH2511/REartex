@@ -42,6 +42,7 @@ try:
     import ida_pro
     import ida_kernwin
     import ida_segment
+    import ida_ua
     import idautils
     import idc
 except ImportError:
@@ -334,12 +335,78 @@ def collect_whole_binary_xrefs(all_funcs, max_xrefs=250000, max_sec=20.0):
     return xrefs
 
 
+def _prepare_targeted_fast_func(req_ea):
+    """Create and locally analyze a single target function (plus its direct
+    1-hop call/thunk callees in non-packed sections) under `idat64 -A -a`
+    without triggering whole-binary auto-analysis on giant packed/VM sections."""
+    fn = ida_funcs.get_func(req_ea)
+    if not fn:
+        ida_ua.create_insn(req_ea)
+        ida_funcs.add_func(req_ea)
+        fn = ida_funcs.get_func(req_ea)
+    if not fn:
+        return None
+    try:
+        ida_auto.plan_and_wait(fn.start_ea, fn.end_ea)
+    except Exception:
+        pass
+    fn = ida_funcs.get_func(fn.start_ea) or fn
+
+    # Create direct 1-hop callees / IAT jump thunks in small sections (< 2 MiB)
+    # so Hex-Rays resolves thunk names (`CreateToolhelp32Snapshot`, etc.) and SP deltas.
+    created_callees = False
+    callee_budget = 64
+    for head in idautils.FuncItems(fn.start_ea):
+        if callee_budget <= 0:
+            break
+        for xr in idautils.XrefsFrom(head, 0):
+            if not xr.iscode or xr.to == idc.BADADDR:
+                continue
+            if fn.start_ea <= xr.to < fn.end_ea:
+                continue
+            if xr.type not in (16, 17, 18, 19):  # fl_CF, fl_CN, fl_JF, fl_JN
+                continue
+            if ida_funcs.get_func(xr.to) is not None:
+                continue
+            tseg = ida_segment.getseg(xr.to)
+            if not tseg or (tseg.end_ea - tseg.start_ea) >= (2 * 1024 * 1024):
+                continue
+            ida_ua.create_insn(xr.to)
+            ida_funcs.add_func(xr.to)
+            cfn = ida_funcs.get_func(xr.to)
+            if cfn:
+                try:
+                    ida_auto.plan_and_wait(cfn.start_ea, cfn.end_ea)
+                except Exception:
+                    pass
+                created_callees = True
+            callee_budget -= 1
+            if callee_budget <= 0:
+                break
+
+    if created_callees:
+        try:
+            ida_auto.plan_and_wait(fn.start_ea, fn.end_ea)
+        except Exception:
+            pass
+        fn = ida_funcs.get_func(fn.start_ea) or fn
+    return fn
+
+
 def run_export(out_json, save_i64_path="", mode="whole", target_csv="", max_funcs=80000):
     t_start = time.time()
-    ida_auto.auto_wait()
-    auto_wait_sec = round(time.time() - t_start, 2)
+    auto_wait_sec = 0.0
+    if mode != "targeted_fast":
+        ida_auto.auto_wait()
+        auto_wait_sec = round(time.time() - t_start, 2)
+    else:
+        # Never write/pollute a persistent .i64 in targeted_fast mode.
+        try:
+            ida_loader.set_database_flag(ida_loader.DBFL_KILL, True)
+        except Exception:
+            pass
 
-    if save_i64_path and (mode == "whole" or not os.path.exists(save_i64_path)):
+    if mode != "targeted_fast" and save_i64_path and (mode == "whole" or not os.path.exists(save_i64_path)):
         try:
             try:
                 ida_loader.flush_buffers()
@@ -358,21 +425,37 @@ def run_export(out_json, save_i64_path="", mode="whole", target_csv="", max_func
     image_base = ida_nalt.get_imagebase()
     targets = parse_target_vas(target_csv, image_base)
 
-    # Mode "hydrate": fast targeted Hex-Rays extraction from an already-built .i64
-    if mode == "hydrate" and targets:
+    # Modes "hydrate" (cached .i64) & "targeted_fast" (-a on large unanalyzed binaries)
+    if mode in ("hydrate", "targeted_fast") and targets:
         hexrays_mod = init_hexrays(64)
         functions = []
         xrefs = []
         exported_starts = set()
-        for req_ea in targets[:64]:
-            fn = ida_funcs.get_func(req_ea)
-            if not fn:
-                ida_funcs.add_func(req_ea)
+        queue = list(targets[:64])
+        idx_q = 0
+        while idx_q < len(queue) and len(exported_starts) < 96:
+            req_ea = queue[idx_q]
+            idx_q += 1
+            if mode == "targeted_fast":
+                fn = _prepare_targeted_fast_func(req_ea)
+            else:
                 fn = ida_funcs.get_func(req_ea)
+                if not fn:
+                    ida_funcs.add_func(req_ea)
+                    fn = ida_funcs.get_func(req_ea)
             start_ea = fn.start_ea if fn else req_ea
             if start_ea in exported_starts:
                 continue
             exported_starts.add(start_ea)
+            if mode == "targeted_fast" and fn and (fn.end_ea - fn.start_ea) <= 16:
+                # If target is a short jump thunk (e.g. patched .text -> .devirt jmp),
+                # also analyze & export its immediate jump target so Hex-Rays resolves both!
+                for xr in idautils.XrefsFrom(fn.start_ea, 0):
+                    if xr.iscode and xr.to != idc.BADADDR and xr.to not in exported_starts:
+                        tseg = ida_segment.getseg(xr.to)
+                        if tseg and (tseg.end_ea - tseg.start_ea) < (2 * 1024 * 1024):
+                            if xr.to not in queue:
+                                queue.append(int(xr.to))
             rec = build_func_record(start_ea, image_base, hexrays_mod, True, True, focus_ea=req_ea)
             functions.append(rec)
             if fn:
@@ -420,7 +503,7 @@ def run_export(out_json, save_i64_path="", mode="whole", target_csv="", max_func
             "provider": "ida",
             "provider_version": str(ida_kernwin.get_kernel_version() or ""),
             "summary": {
-                "mode": "hydrate_from_cached_i64",
+                "mode": "targeted_fast_no_auto" if mode == "targeted_fast" else "hydrate_from_cached_i64",
                 "image_base": int(image_base),
                 "hexrays_available": hexrays_mod is not None,
                 "functions_exported": len(functions),

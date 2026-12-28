@@ -67,6 +67,7 @@ import type {
   REClientReport,
   REFlowGraph,
   REFlowTopologyDiagnostics,
+  REReportFlowRecord,
   REIOC,
   REMalwareDossier,
   REReportSourceStatus,
@@ -351,6 +352,10 @@ export function ReportTab({
   const savedMutationSeqRef = React.useRef<number>(0);
   const flowUserEditedRef = React.useRef<boolean>(false);
   const flowWriteSeqRef = React.useRef(0);
+  const flowRevisionRef = React.useRef("new");
+  const [flowConflict, setFlowConflict] = React.useState<REReportFlowRecord | null>(null);
+  const executionHashRef = React.useRef<string | undefined>(undefined);
+  const flowSavedSeqRef = React.useRef(0);
   const editorStateRef = React.useRef<{
     taskId: string;
     lang: "vi" | "en";
@@ -574,6 +579,7 @@ export function ReportTab({
       const reqTaskId = taskId;
       const reqSeq = ++dossierReqSeqRef.current;
       const startMutationSeq = savedMutationSeqRef.current;
+      const startFlowSeq = flowSavedSeqRef.current;
       try {
         // A failed read must not offer an unrelated graph as an editable replacement.
         // Older servers lack the dedicated route. All other errors require a retry.
@@ -608,7 +614,7 @@ export function ReportTab({
           ...(keepHistory ? { ti_lookups: prev.ti_lookups } : {}),
         }));
         // Even a 404 cannot imply "no graph" when the dossier contains one.
-        if (flowResult && (flowResult.rfResp?.report_flow || !d.report_flow)) {
+        if (startFlowSeq === flowSavedSeqRef.current && flowResult && (flowResult.rfResp?.report_flow || !d.report_flow)) {
           setFlowRead("ready");
           const { rfResp, fallbackFgResp } = flowResult;
           const activeRF = rfResp?.report_flow ?? null;
@@ -618,7 +624,10 @@ export function ReportTab({
           setReportFlowSourceChanged(Boolean(rfResp?.source_changed || activeRF?.source_changed));
           setReportFlowTopology(rfResp?.topology ?? activeRF?.topology ?? null);
           setFlowSvg((activeRF ? rfResp?.svg : fallbackFgResp?.svg) || "");
+          executionHashRef.current = rfResp?.current_execution_hash || activeRF?.current_execution_hash;
           if (!flowUserEditedRef.current) {
+            // Background refreshes must never rebase a dirty draft onto a newer revision.
+            flowRevisionRef.current = activeRF?.revision || activeRF?.updated_at || "new";
             if (activeRF?.graph) {
               setFlowJsonText(JSON.stringify(activeRF.graph, null, 2));
             } else if (fallbackFgResp?.flow_graph) {
@@ -627,7 +636,7 @@ export function ReportTab({
               setFlowJsonText(JSON.stringify(STARTER_FLOW, null, 2));
             }
           }
-        } else {
+        } else if (startFlowSeq === flowSavedSeqRef.current) {
           setFlowRead("failed");
         }
         // Only update saved snapshot if no newer local Save completed while this GET was in flight.
@@ -791,6 +800,11 @@ export function ReportTab({
         client_report: null,
       });
       flowWriteSeqRef.current++;
+      flowRevisionRef.current = "new";
+      setFlowConflict(null);
+      executionHashRef.current = undefined;
+      setUploadingFlowImage(false);
+      setIsCustomReportFlow(false);
       setSavingFlow(false);
       setSeedingFlow(false);
       setFlowRead("loading");
@@ -1539,6 +1553,23 @@ export function ReportTab({
     }
   }
 
+  function showFlowError(error: unknown) {
+    const err = error as Error & { status?: number; payload?: { code?: string; report_flow?: REReportFlowRecord } };
+    if (err.status === 409 && err.payload?.report_flow) {
+      setConfirmOverwriteSeed(false);
+      setFlowConflict(err.payload.report_flow);
+      return;
+    }
+    toast.error(error instanceof SyntaxError ? t("Invalid flow JSON: {error}", { error: error.message }) : err.message);
+  }
+
+  function rememberFlowWrite(record: REReportFlowRecord) {
+    setFlowConflict(null);
+    flowSavedSeqRef.current++;
+    flowRevisionRef.current = record.revision || record.updated_at || "new";
+    executionHashRef.current = record.current_execution_hash;
+  }
+
   const flowBusy = savingFlow || seedingFlow || uploadingFlowImage;
   const flowWriteBlocked = flowBusy || flowRead !== "ready";
 
@@ -1549,8 +1580,15 @@ export function ReportTab({
     const seq = ++flowWriteSeqRef.current;
     setUploadingFlowImage(true);
     try {
-      const res = await api.reUploadReportFlowImage(taskId, file);
+      const res = await api.reUploadReportFlowImage(taskId, file, { expectedRevision: flowRevisionRef.current });
       if (seq !== flowWriteSeqRef.current) return;
+      rememberFlowWrite(res.report_flow);
+      // The upload replaces the draft. Use the committed graph immediately,
+      // even if the following request for the new preview fails.
+      flowUserEditedRef.current = false;
+      setFlowJsonText(JSON.stringify(res.report_flow.graph, null, 2));
+      setConfirmOverwriteSeed(false);
+      setFlowSvg("");
       setHasReportFlow(true);
       setIsCustomReportFlow(true);
       setReportFlowSourceChanged(Boolean(res.source_changed));
@@ -1558,29 +1596,32 @@ export function ReportTab({
       await loadDossier();
     } catch (err) {
       if (seq !== flowWriteSeqRef.current) return;
-      toast.error((err as Error).message);
+      showFlowError(err);
     } finally {
       if (seq === flowWriteSeqRef.current) setUploadingFlowImage(false);
     }
   }
 
-  async function handleSaveFlow(opts?: { acknowledgeSourceChange?: boolean }) {
+  async function handleSaveFlow(opts?: { acknowledgeSourceChange?: boolean; reviewedRevision?: string }) {
     if (flowWriteBlocked) return;
     const seq = ++flowWriteSeqRef.current;
     setSavingFlow(true);
     try {
-      const parsed = JSON.parse(flowJsonText) as REFlowGraph;
+      const parsed = opts?.acknowledgeSourceChange ? null : JSON.parse(flowJsonText) as REFlowGraph;
       const res = await api.reSaveReportFlow(taskId, parsed, {
         acknowledgeSourceChange: opts?.acknowledgeSourceChange,
+        expectedRevision: opts?.reviewedRevision ?? flowRevisionRef.current,
+        expectedExecutionHash: executionHashRef.current,
       });
       if (seq !== flowWriteSeqRef.current) return;
+      rememberFlowWrite(res.report_flow);
       setFlowSvg(res.svg);
       setHasReportFlow(true);
       setIsCustomReportFlow(Boolean(res.is_custom_diagram || res.report_flow?.is_custom_diagram));
       setReportFlowSourceChanged(Boolean(res.source_changed));
       setReportFlowTopology(res.topology ?? res.report_flow?.topology ?? null);
       setConfirmOverwriteSeed(false);
-      flowUserEditedRef.current = false;
+      if (!opts?.acknowledgeSourceChange) flowUserEditedRef.current = false;
       toast.success(
         opts?.acknowledgeSourceChange
           ? t("Report Flow edits kept; Execution Flow drift notice dismissed")
@@ -1589,7 +1630,7 @@ export function ReportTab({
       void loadDossier({ metadataOnly: true });
     } catch (e) {
       if (seq !== flowWriteSeqRef.current) return;
-      toast.error(t("Invalid flow JSON: {error}", { error: (e as Error).message }));
+      showFlowError(e);
     } finally {
       if (seq === flowWriteSeqRef.current) setSavingFlow(false);
     }
@@ -1604,8 +1645,9 @@ export function ReportTab({
     const seq = ++flowWriteSeqRef.current;
     setSeedingFlow(true);
     try {
-      const res = await api.reSeedReportFlow(taskId, overwrite);
+      const res = await api.reSeedReportFlow(taskId, overwrite, flowRevisionRef.current, executionHashRef.current);
       if (seq !== flowWriteSeqRef.current) return;
+      rememberFlowWrite(res.report_flow);
       setFlowSvg(res.svg);
       setHasReportFlow(true);
       setIsCustomReportFlow(false);
@@ -1625,7 +1667,7 @@ export function ReportTab({
         setConfirmOverwriteSeed(true);
         toast.info(t("Report Flow already exists — confirm overwrite to replace current edits."));
       } else {
-        toast.error(err.message);
+        showFlowError(err);
       }
     } finally {
       if (seq === flowWriteSeqRef.current) setSeedingFlow(false);
@@ -2248,6 +2290,35 @@ export function ReportTab({
 
           {/* 2. Decoupled Report Flow Diagram (independent from Binary Topology Execution Flow) */}
           <TabsContent value="flow" className="space-y-3">
+            {flowConflict && (
+              <div role="alert" className="space-y-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs">
+                <strong>{t("Version conflict detected")}</strong>
+                <p>{t("Another session updated this report since your last load or save. Your current edits are preserved.")}</p>
+                <details>
+                  <summary className="cursor-pointer">
+                    {flowConflict.graph.title} · {flowConflict.revision} {flowConflict.is_custom_diagram && t("Custom Artwork")}
+                  </summary>
+                  <pre className="mt-2 max-h-60 overflow-auto">{JSON.stringify(flowConflict.graph, null, 2)}</pre>
+                </details>
+                <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="outline" disabled={flowBusy} onClick={() => {
+                    flowUserEditedRef.current = false;
+                    setFlowConflict(null);
+                    setFlowRead("loading");
+                    void loadDossier({ metadataOnly: true });
+                  }}>
+                    {t("Reload latest saved")}
+                  </Button>
+                  {flowUserEditedRef.current && flowConflict.revision && (
+                    <Button size="sm" variant="destructive" disabled={flowWriteBlocked}
+                      onClick={() => void handleSaveFlow({ reviewedRevision: flowConflict.revision })}>
+                      {t("Overwrite with my draft")}
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" onClick={() => setFlowConflict(null)}>{t("Dismiss")}</Button>
+                </div>
+              </div>
+            )}
             {flowRead === "failed" && (
               <div role="alert" className="flex items-center gap-3 text-sm">
                 {t("Report Flow unavailable. Retry before saving changes.")}

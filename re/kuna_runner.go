@@ -243,14 +243,13 @@ func runKuna(ctx context.Context, blobPath string, am *AddressMap, opts StaticRu
 		return bundle, nil
 	}
 
-	// Targeted decompile / devirtualize mode (1..12 functions).
+	// Targeted decompile / devirtualize mode (1..64 functions per batch).
+	const kunaMaxTargetedFunctions = 64
 	parts := strings.FieldsFunc(targetSpec, func(r rune) bool { return r == ',' || r == ';' || r == ' ' })
-	targets := make([]uint64, 0, len(parts))
+	targets := make([]uint64, 0, min(len(parts), kunaMaxTargetedFunctions))
 	seen := make(map[uint64]bool, len(parts))
+	truncatedTargets := 0
 	for _, p := range parts {
-		if len(targets) >= 12 {
-			break
-		}
 		_, va, pErr := ParseAddressString(p)
 		if pErr != nil {
 			continue
@@ -262,7 +261,11 @@ func runKuna(ctx context.Context, blobPath string, am *AddressMap, opts StaticRu
 		}
 		if !seen[va] {
 			seen[va] = true
-			targets = append(targets, va)
+			if len(targets) < kunaMaxTargetedFunctions {
+				targets = append(targets, va)
+			} else {
+				truncatedTargets++
+			}
 		}
 	}
 	if len(targets) == 0 {
@@ -445,6 +448,13 @@ func runKuna(ctx context.Context, blobPath string, am *AddressMap, opts StaticRu
 	}
 	if bloatWarnings > 0 || timeoutWarnings > 0 {
 		bundle.Summary["pivot_hint"] = kunaBloatPivotHint
+	}
+	if truncatedTargets > 0 {
+		bundle.Summary["truncated_targets"] = truncatedTargets
+		bundle.Summary["warnings"] = []string{
+			fmt.Sprintf("target_addresses contained %d unique targets; truncated to first %d (%d dropped — split remaining VAs into another batch)",
+				len(targets)+truncatedTargets, kunaMaxTargetedFunctions, truncatedTargets),
+		}
 	}
 	if len(fnErrors) > 0 {
 		bundle.Summary["errors"] = fnErrors

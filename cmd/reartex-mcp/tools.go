@@ -1314,6 +1314,7 @@ func (s *MCPServer) registerTools() {
 			Name:        "reartex_set_report_flow",
 			Description: "Save the decoupled Report Flow diagram (independent of Binary Topology Execution Flow). Supports multi-zone swimlanes (stage.zone), parallel/conditional branching (layout='auto_branched'), inline substeps (stage.substeps), dashed inferred/external edges, and traceable evidence_refs (fact:N, finding:N, src:N, claim:N).",
 			InputSchema: objSchema(map[string]any{
+				"expected_revision":         strProp("Pass report_flow.revision from reartex_get_report_flow, or new for creation"),
 				"task_id":                   intProp("REartex task ID"),
 				"title":                     strProp("Diagram title (English)"),
 				"layout":                    strProp("Layout hint: auto_branched (default) | swimlanes | two_row_zigzag"),
@@ -1322,9 +1323,10 @@ func (s *MCPServer) registerTools() {
 				"stages":                    map[string]any{"type": "array", "description": "Array of FlowStage objects (id, step, title, zone, icon, artifacts, action, technique, details, substeps, status, evidence_refs)"},
 				"edges":                     map[string]any{"type": "array", "description": "Array of FlowEdge objects (from, to, label, kind, status, evidence_refs)"},
 				"capabilities":              map[string]any{"type": "array", "description": "Optional terminal capability items ({icon, label})"},
+				"expected_execution_hash":   strProp("Execution Flow current_execution_hash seen before acknowledging or seeding"),
 				"acknowledge_source_change": boolProp("Set true to acknowledge Execution Flow drift without overwriting your Report Flow edits"),
 				"strict":                    boolProp("Set true to fail closed (422) if any confirmed stage/edge lacks valid evidence_refs"),
-			}, "task_id", "title", "stages"),
+			}, "task_id"),
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
 			tid := argInt64(args, "task_id")
@@ -1332,6 +1334,7 @@ func (s *MCPServer) registerTools() {
 				return "task_id is required", true
 			}
 			payload := map[string]any{
+				"expected_revision":         argStr(args, "expected_revision"),
 				"title":                     argStr(args, "title"),
 				"layout":                    argStr(args, "layout"),
 				"summary_bar":               argStr(args, "summary_bar"),
@@ -1339,6 +1342,7 @@ func (s *MCPServer) registerTools() {
 				"stages":                    args["stages"],
 				"edges":                     args["edges"],
 				"capabilities":              args["capabilities"],
+				"expected_execution_hash":   argStr(args, "expected_execution_hash"),
 				"acknowledge_source_change": argBool(args, "acknowledge_source_change", false),
 			}
 			q := ""
@@ -1354,11 +1358,12 @@ func (s *MCPServer) registerTools() {
 			Name:        "reartex_upload_report_flow_image",
 			Description: "Upload bespoke agent-generated Report Flow artwork (hand-crafted 1920x1080 SVG or rendered PNG/JPEG following malware-report-flow skill & references/lxbase_flow_reference.png) directly as assets/report_flow.png|svg. Preferred over JSON box auto-rendering for publication-grade client reports.",
 			InputSchema: objSchema(map[string]any{
-				"task_id":      intProp("REartex task ID"),
-				"svg":          strProp("Bespoke 1920x1080 SVG markup (preferred for crisp vector icons and exact technical text)"),
-				"image_base64": strProp("Base64-encoded PNG or JPEG flow diagram"),
-				"title":        strProp("Optional diagram title metadata"),
-				"summary_bar":  strProp("Optional short summary line"),
+				"expected_revision": strProp("Pass report_flow.revision from reartex_get_report_flow, or new for creation"),
+				"task_id":           intProp("REartex task ID"),
+				"svg":               strProp("Bespoke 1920x1080 SVG markup (preferred for crisp vector icons and exact technical text)"),
+				"image_base64":      strProp("Base64-encoded PNG or JPEG flow diagram"),
+				"title":             strProp("Optional diagram title metadata"),
+				"summary_bar":       strProp("Optional short summary line"),
 			}, "task_id"),
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
@@ -1372,10 +1377,11 @@ func (s *MCPServer) registerTools() {
 				return "either svg or image_base64 is required", true
 			}
 			payload := map[string]any{
-				"svg":          svg,
-				"image_base64": imgB64,
-				"title":        argStr(args, "title"),
-				"summary_bar":  argStr(args, "summary_bar"),
+				"expected_revision": argStr(args, "expected_revision"),
+				"svg":               svg,
+				"image_base64":      imgB64,
+				"title":             argStr(args, "title"),
+				"summary_bar":       argStr(args, "summary_bar"),
 			}
 			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/report-flow/image", tid), payload, 30*time.Second)
 		},
@@ -1386,8 +1392,10 @@ func (s *MCPServer) registerTools() {
 			Name:        "reartex_seed_report_flow",
 			Description: "One-way seed the decoupled Report Flow from Binary Topology's current Execution Flow (records source_execution_hash & preserves evidence_refs). Fails with 409 if a Report Flow already exists unless overwrite=true.",
 			InputSchema: objSchema(map[string]any{
-				"task_id":   intProp("REartex task ID"),
-				"overwrite": boolProp("Must be true to overwrite an existing Report Flow (default false preserves edits)"),
+				"expected_revision":       strProp("Pass report_flow.revision from reartex_get_report_flow, or new for creation"),
+				"task_id":                 intProp("REartex task ID"),
+				"expected_execution_hash": strProp("Execution Flow current_execution_hash seen before acknowledging or seeding"),
+				"overwrite":               boolProp("Must be true to overwrite an existing Report Flow (default false preserves edits)"),
 			}, "task_id"),
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, bool) {
@@ -1396,7 +1404,9 @@ func (s *MCPServer) registerTools() {
 				return "task_id is required", true
 			}
 			payload := map[string]any{
-				"overwrite": argBool(args, "overwrite", false),
+				"expected_revision":       argStr(args, "expected_revision"),
+				"expected_execution_hash": argStr(args, "expected_execution_hash"),
+				"overwrite":               argBool(args, "overwrite", false),
 			}
 			return s.callAPI(ctx, http.MethodPost, fmt.Sprintf("/api/tasks/%d/re/report-flow/seed", tid), payload, 20*time.Second)
 		},

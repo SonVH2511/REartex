@@ -1964,8 +1964,8 @@ export const api = {
     }>(`/tasks/${encodeURIComponent(taskId)}/re/report-flow${includeSvg ? "" : "?include_svg=0"}`),
   reSaveReportFlow: (
     taskId: string,
-    fg: REFlowGraph,
-    opts?: { strict?: boolean; acknowledgeSourceChange?: boolean; customSvg?: string },
+    fg: REFlowGraph | null,
+    opts?: { strict?: boolean; acknowledgeSourceChange?: boolean; customSvg?: string; expectedRevision?: string; expectedExecutionHash?: string },
   ) =>
     put<{
       report_flow: REReportFlowRecord;
@@ -1978,15 +1978,16 @@ export const api = {
     }>(
       `/tasks/${encodeURIComponent(taskId)}/re/report-flow${opts?.strict ? "?strict=1" : ""}`,
       {
-        ...fg,
-        ...(opts?.acknowledgeSourceChange ? { acknowledge_source_change: true } : {}),
-        ...(opts?.customSvg ? { custom_svg: opts.customSvg } : {}),
+        ...(opts?.acknowledgeSourceChange
+          ? { acknowledge_source_change: true, expected_execution_hash: opts.expectedExecutionHash }
+          : { graph: fg, custom_svg: opts?.customSvg }),
+        expected_revision: opts?.expectedRevision,
       },
     ),
   reUploadReportFlowImage: async (
     taskId: string,
     file: File,
-    opts?: { title?: string; summaryBar?: string },
+    opts?: { title?: string; summaryBar?: string; expectedRevision?: string },
   ): Promise<{
     report_flow: REReportFlowRecord;
     is_custom_diagram: boolean;
@@ -1998,6 +1999,7 @@ export const api = {
     form.append("file", file);
     if (opts?.title) form.append("title", opts.title);
     if (opts?.summaryBar) form.append("summary_bar", opts.summaryBar);
+    if (opts?.expectedRevision) form.append("expected_revision", opts.expectedRevision);
     const token = getToken();
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -2015,8 +2017,9 @@ export const api = {
       /* raw error */
     }
     if (!res.ok) {
-      throw new Error((parsed.error as string) || `Upload failed (${res.status})`);
+      throw new ApiError((parsed.error as string) || `Upload failed (${res.status})`, res.status, parsed);
     }
+    if (token === getToken()) taskWritten(`/tasks/${encodeURIComponent(taskId)}/re/report-flow/image`);
     return parsed as {
       report_flow: REReportFlowRecord;
       is_custom_diagram: boolean;
@@ -2025,7 +2028,7 @@ export const api = {
       source_changed: boolean;
     };
   },
-  reSeedReportFlow: (taskId: string, overwrite = false) =>
+  reSeedReportFlow: (taskId: string, overwrite = false, expectedRevision?: string, expectedExecutionHash?: string) =>
     post<{
       seeded: boolean;
       report_flow: REReportFlowRecord;
@@ -2034,7 +2037,9 @@ export const api = {
       topology?: REFlowTopologyDiagnostics;
       warnings?: string[];
       source_changed: boolean;
-    }>(`/tasks/${encodeURIComponent(taskId)}/re/report-flow/seed`, { overwrite }),
+    }>(`/tasks/${encodeURIComponent(taskId)}/re/report-flow/seed`, {
+      overwrite, expected_revision: expectedRevision, expected_execution_hash: expectedExecutionHash,
+    }),
   reFetchAuthedBlobUrl: async (path: string): Promise<string> => {
     const token = getToken();
     const headers: Record<string, string> = {};
@@ -2103,9 +2108,9 @@ export const api = {
       artifact_id: number;
       symbol_id?: number;
       va?: string;
-      language?: "pseudocode" | "asm";
-      start_line: number;
-      end_line: number;
+      language?: "pseudocode" | "asm" | "cfg" | "cfg_overview";
+      start_line?: number;
+      end_line?: number;
       theme?: "light" | "dark";
       include_sticky_scope?: boolean;
       strip_overlay_meta?: boolean;

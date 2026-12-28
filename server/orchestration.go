@@ -508,26 +508,9 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 		})
 }
 
-// deriveTaskStatus mirrors listTasks' status derivation for the list_tasks tool.
+// The API and list_tasks must agree even while the LLM chain is exhausted.
 func (s *Server) deriveTaskStatus(t *Task) string {
-	lifecycle := t.lifecycleSnapshot()
-	switch {
-	case isTerminalStatus(lifecycle.Status):
-		return lifecycle.Status
-	case lifecycle.Queued:
-		return "queued"
-	case s.taskHasRunningSolverJob(t.ID):
-		return "running"
-	case t.hasActiveExternalBrain() && lifecycle.Status == "running":
-		return "running"
-	case lifecycle.Paused || s.engine.IsPaused(t.ID):
-		return "paused"
-	case lifecycle.Status == "running":
-		return "running"
-	case s.engine.ReadyFor(t) && s.engine.Started(t.ID):
-		return "running"
-	}
-	return "created"
+	return s.resolvedTaskStatus(t)
 }
 
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they

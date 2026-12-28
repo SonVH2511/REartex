@@ -77,10 +77,9 @@ func (s *Server) buildSolverJobCallback(pg *db.DB, blobs *re.BlobStore, t *Task,
 					continue
 				}
 				if insp, iErr := re.InspectBytes(ex.Data, ex.Filename); iErr == nil {
-					if saved, sErr := pg.UpsertREArtifact(insp, taskID, "extracted", "re_python_solve_job", nil); sErr == nil && saved != nil {
+					if saved, sErr := pg.UpsertREArtifactWithParent(insp, taskID, "extracted", "re_python_solve_job", nil, primaryArtID); sErr == nil && saved != nil {
 						extractedIDs = append(extractedIDs, saved.ID)
 						if primaryArtID > 0 && saved.ID != primaryArtID {
-							_ = pg.SetTaskArtifactParent(taskID, saved.ID, primaryArtID)
 							stageLinks = append(stageLinks, map[string]int64{
 								"from_artifact_id": primaryArtID,
 								"to_artifact_id":   saved.ID,

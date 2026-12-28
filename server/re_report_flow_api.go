@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -79,6 +80,17 @@ func (s *Server) reGetReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func reportFlowWriteError(w http.ResponseWriter, pg *db.DB, taskID int64, status int, err error) {
+	if errors.Is(err, db.ErrReportFlowConflict) {
+		current, _, _ := pg.GetREReportFlowGraph(taskID)
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": err.Error(), "code": "report_flow_conflict", "report_flow": current,
+		})
+		return
+	}
+	writeErr(w, status, err.Error())
+}
+
 func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -96,6 +108,9 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	// Extract optional wrapper fields without triggering unknown-key warnings in ParseAndNormalizeFlowGraphJSON.
 	var meta struct {
+		ExpectedRevision        string          `json:"expected_revision"`
+		ExpectedExecutionHash   string          `json:"expected_execution_hash"`
+		UpdatedAt               time.Time       `json:"updated_at"`
 		AcknowledgeSourceChange bool            `json:"acknowledge_source_change"`
 		UpdatedBy               string          `json:"updated_by"`
 		CustomSVG               string          `json:"custom_svg"`
@@ -103,7 +118,29 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		SummaryBar              string          `json:"summary_bar"`
 		Graph                   json.RawMessage `json:"graph"`
 	}
-	_ = json.Unmarshal(rawBody, &meta)
+	if err := json.Unmarshal(rawBody, &meta); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if meta.AcknowledgeSourceChange {
+		if meta.ExpectedRevision == "" && !meta.UpdatedAt.IsZero() {
+			meta.ExpectedRevision = meta.UpdatedAt.UTC().Format(time.RFC3339Nano)
+		}
+		saved, svg, err := pg.AcknowledgeREReportFlow(taskID, db.SaveREReportFlowOptions{
+			UpdatedBy: meta.UpdatedBy, ExpectedRevision: meta.ExpectedRevision,
+			ExpectedExecutionHash: meta.ExpectedExecutionHash,
+		})
+		if err != nil {
+			reportFlowWriteError(w, pg, taskID, http.StatusInternalServerError, err)
+			return
+		}
+		prov, warnings := pg.ResolveREFlowProvenance(taskID, &saved.Graph)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"report_flow": saved, "svg": svg, "provenance": prov, "warnings": warnings,
+			"topology": saved.Topology, "source_changed": saved.SourceChanged, "is_custom_diagram": saved.IsCustomDiagram,
+		})
+		return
+	}
 	customSVG := strings.TrimSpace(meta.CustomSVG)
 	graphPayload := rawBody
 	if len(meta.Graph) > 0 && string(meta.Graph) != "null" {
@@ -113,6 +150,8 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 		var rawMap map[string]json.RawMessage
 		if json.Unmarshal(rawBody, &rawMap) == nil {
 			delete(rawMap, "acknowledge_source_change")
+			delete(rawMap, "expected_revision")
+			delete(rawMap, "expected_execution_hash")
 			delete(rawMap, "updated_by")
 			delete(rawMap, "custom_svg")
 			if cleaned, mErr := json.Marshal(rawMap); mErr == nil {
@@ -138,7 +177,15 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 			fg = parsed
 			parseWarnings = pw
 		} else {
-			if existing, _, gErr := pg.GetREReportFlowGraph(taskID); gErr == nil && existing != nil {
+			existing, _, gErr := pg.GetREReportFlowGraph(taskID)
+			if gErr != nil {
+				writeErr(w, http.StatusInternalServerError, gErr.Error())
+				return
+			}
+			if meta.ExpectedRevision == "" {
+				meta.ExpectedRevision = "new"
+			}
+			if existing != nil {
 				fg = existing.Graph
 			}
 			if strings.TrimSpace(meta.Title) != "" {
@@ -185,11 +232,11 @@ func (s *Server) reSaveReportFlowGraph(w http.ResponseWriter, r *http.Request) {
 	}
 
 	saved, err := pg.SaveREReportFlowGraph(taskID, fg, svg, db.SaveREReportFlowOptions{
-		UpdatedBy:             meta.UpdatedBy,
-		AcknowledgeSourceHash: meta.AcknowledgeSourceChange,
+		UpdatedBy:        meta.UpdatedBy,
+		ExpectedRevision: meta.ExpectedRevision,
 	})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		reportFlowWriteError(w, pg, taskID, http.StatusBadRequest, err)
 		return
 	}
 	allWarnings := append([]string(nil), parseWarnings...)
@@ -229,6 +276,7 @@ func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request)
 		isSVGHint  bool
 	)
 
+	expectedRevision := r.URL.Query().Get("expected_revision")
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	switch {
 	case strings.HasPrefix(ct, "multipart/form-data"):
@@ -250,6 +298,9 @@ func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request)
 		title = strings.TrimSpace(r.FormValue("title"))
 		summaryBar = strings.TrimSpace(r.FormValue("summary_bar"))
 		updatedBy = strings.TrimSpace(r.FormValue("updated_by"))
+		if rev := r.FormValue("expected_revision"); rev != "" {
+			expectedRevision = rev
+		}
 		if hdr != nil && strings.EqualFold(filepath.Ext(hdr.Filename), ".svg") {
 			isSVGHint = true
 		}
@@ -274,11 +325,12 @@ func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request)
 		summaryBar = strings.TrimSpace(r.URL.Query().Get("summary_bar"))
 	default:
 		var req struct {
-			SVG         string `json:"svg"`
-			ImageBase64 string `json:"image_base64"`
-			Title       string `json:"title"`
-			SummaryBar  string `json:"summary_bar"`
-			UpdatedBy   string `json:"updated_by"`
+			SVG              string `json:"svg"`
+			ImageBase64      string `json:"image_base64"`
+			ExpectedRevision string `json:"expected_revision"`
+			Title            string `json:"title"`
+			SummaryBar       string `json:"summary_bar"`
+			UpdatedBy        string `json:"updated_by"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
 			writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
@@ -287,6 +339,9 @@ func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request)
 		title = strings.TrimSpace(req.Title)
 		summaryBar = strings.TrimSpace(req.SummaryBar)
 		updatedBy = strings.TrimSpace(req.UpdatedBy)
+		if req.ExpectedRevision != "" {
+			expectedRevision = req.ExpectedRevision
+		}
 		if strings.TrimSpace(req.SVG) != "" {
 			rawSVG = req.SVG
 			isSVGHint = true
@@ -340,7 +395,16 @@ func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request)
 
 	// Preserve existing structured graph metadata if present, updating title/summary when supplied.
 	fg := re.FlowGraph{TaskID: taskID, Title: "Infection Flow", Layout: "custom"}
-	if existing, _, gErr := pg.GetREReportFlowGraph(taskID); gErr == nil && existing != nil {
+	existing, _, err := pg.GetREReportFlowGraph(taskID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if expectedRevision == "" {
+		// The graph read above is server-side metadata, not the caller's base.
+		expectedRevision = "new"
+	}
+	if existing != nil {
 		fg = existing.Graph
 	}
 	if title != "" {
@@ -358,10 +422,10 @@ func (s *Server) reUploadReportFlowImage(w http.ResponseWriter, r *http.Request)
 	}
 
 	saved, err := pg.SaveREReportFlowGraph(taskID, fg, finalSVG, db.SaveREReportFlowOptions{
-		UpdatedBy: updatedBy,
+		UpdatedBy: updatedBy, ExpectedRevision: expectedRevision,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		reportFlowWriteError(w, pg, taskID, http.StatusInternalServerError, err)
 		return
 	}
 	resp := map[string]any{
@@ -393,10 +457,15 @@ func (s *Server) reSeedReportFlowFromExecution(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		Overwrite bool   `json:"overwrite"`
-		UpdatedBy string `json:"updated_by"`
+		Overwrite             bool   `json:"overwrite"`
+		ExpectedRevision      string `json:"expected_revision"`
+		ExpectedExecutionHash string `json:"expected_execution_hash"`
+		UpdatedBy             string `json:"updated_by"`
 	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	execFG, _, err := pg.GetREFlowGraph(taskID)
 	if err != nil {
@@ -430,12 +499,14 @@ func (s *Server) reSeedReportFlowFromExecution(w http.ResponseWriter, r *http.Re
 	now := time.Now().UTC()
 	svg := re.RenderFlowGraphSVGWithOptions(seededGraph, re.FlowRenderOptions{HideEvidenceBadges: true})
 	saved, err := pg.SaveREReportFlowGraph(taskID, seededGraph, svg, db.SaveREReportFlowOptions{
-		UpdatedBy:           req.UpdatedBy,
-		SourceExecutionHash: &srcHash,
-		SeededAt:            &now,
+		UpdatedBy:             req.UpdatedBy,
+		SourceExecutionHash:   &srcHash,
+		ExpectedRevision:      req.ExpectedRevision,
+		ExpectedExecutionHash: req.ExpectedExecutionHash,
+		SeededAt:              &now,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+		reportFlowWriteError(w, pg, taskID, http.StatusInternalServerError, err)
 		return
 	}
 	prov, warnings := pg.ResolveREFlowProvenance(taskID, &saved.Graph)

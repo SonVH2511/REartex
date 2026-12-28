@@ -16,6 +16,7 @@ import (
 var (
 	ErrREArtifactNotFound = errors.New("RE artifact not found or not authorized for this task")
 	ErrRESymbolNotFound   = errors.New("RE symbol not found")
+	ErrREArtifactParent   = errors.New("parent_artifact_id must identify another artifact in this task and cannot create a cycle")
 )
 
 func uint64PtrToNullInt64(v *uint64) sql.NullInt64 {
@@ -36,6 +37,16 @@ func nullInt64ToUint64Ptr(n sql.NullInt64) *uint64 {
 // UpsertREArtifact persists an inspected artifact (content-addressed by SHA-256),
 // its initial native symbols (when newly inserted), and optionally links it to taskID.
 func (d *DB) UpsertREArtifact(res *re.InspectionResult, taskID int64, role, provenance string, companyID *int64) (*re.Artifact, error) {
+	return d.UpsertREArtifactWithParent(res, taskID, role, provenance, companyID, 0)
+}
+
+// UpsertREArtifactWithParent keeps the first nonempty filename and parser
+// snapshot per SHA. Role and lineage belong to the task. The initial task
+// provenance is preserved when a later upload changes the role.
+func (d *DB) UpsertREArtifactWithParent(res *re.InspectionResult, taskID int64, role, provenance string, companyID *int64, parentID int64) (*re.Artifact, error) {
+	if parentID < 0 || (parentID > 0 && taskID <= 0) {
+		return nil, ErrREArtifactParent
+	}
 	if d == nil || res == nil {
 		return nil, errors.New("nil DB or inspection result")
 	}
@@ -55,27 +66,45 @@ func (d *DB) UpsertREArtifact(res *re.InspectionResult, taskID int64, role, prov
 	}
 	defer tx.Rollback()
 
-	art := res.Artifact
+	input := res.Artifact
+	var art re.Artifact
 	err = tx.QueryRow(`
 INSERT INTO re_artifacts(sha256, size, filename, format, arch, endianness, bits, hashes, metadata, address_map, company_id)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (sha256) DO UPDATE SET
     filename = CASE WHEN re_artifacts.filename = '' THEN EXCLUDED.filename ELSE re_artifacts.filename END,
     company_id = COALESCE(re_artifacts.company_id, EXCLUDED.company_id)
-RETURNING id, created_at`,
-		art.SHA256, art.Size, utf8Clean(art.Filename), art.Format, art.Arch, art.Endianness, art.Bits,
+RETURNING id, sha256, size, filename, format, arch, endianness, bits, hashes, metadata, company_id, created_at`,
+		input.SHA256, input.Size, utf8Clean(input.Filename), input.Format, input.Arch, input.Endianness, input.Bits,
 		string(hashesJSON), string(metaJSON), string(amJSON), companyID,
-	).Scan(&art.ID, &art.CreatedAt)
+	).Scan(&art.ID, &art.SHA256, &art.Size, &art.Filename, &art.Format, &art.Arch, &art.Endianness,
+		&art.Bits, &hashesJSON, &metaJSON, &art.CompanyID, &art.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	art.ArtifactKey = re.ArtifactKey(art.SHA256)
+	if err := json.Unmarshal(hashesJSON, &art.Hashes); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(metaJSON, &art.Metadata); err != nil {
+		return nil, err
+	}
+	if taskID > 0 {
+		if err := linkTaskArtifact(tx, taskID, &art, role, provenance, parentID); err != nil {
+			return nil, err
+		}
+	}
 
-	// Seed initial native symbols once per artifact if none exist yet.
-	var existingSyms int
-	_ = tx.QueryRow(`SELECT count(*) FROM re_symbols WHERE artifact_id=$1 AND analysis_id IS NULL`, art.ID).Scan(&existingSyms)
-	if existingSyms == 0 && len(res.Symbols) > 0 {
-		for _, sym := range res.Symbols {
+	// A later analysis can promote every native symbol. Its analysis_id no
+	// longer identifies it as a native seed, but the symbol is still present.
+	var hasSymbols bool
+	if len(res.Symbols) > 0 {
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM re_symbols WHERE artifact_id=$1)`, art.ID).Scan(&hasSymbols); err != nil {
+			return nil, err
+		}
+	}
+	if !hasSymbols && len(res.Symbols) > 0 {
+		for _, sym := range mergeNewFunctionSymbols(res.Symbols, 0, "go-native") {
 			stampNewSymbolProvenance(&sym, 0, "go-native")
 			attrsJSON := marshalSymbolAttrs(sym.Attrs)
 			_, err := tx.Exec(`
@@ -92,18 +121,6 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
 		}
 	}
 
-	if taskID > 0 {
-		if _, err := tx.Exec(`
-INSERT INTO task_artifacts(task_id, artifact_id, role, provenance)
-VALUES ($1, $2, $3, $4)
-ON CONFLICT (task_id, artifact_id) DO UPDATE SET role = EXCLUDED.role`,
-			taskID, art.ID, role, utf8Clean(provenance)); err != nil {
-			return nil, err
-		}
-		art.Role = role
-		art.Provenance = provenance
-	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -111,40 +128,104 @@ ON CONFLICT (task_id, artifact_id) DO UPDATE SET role = EXCLUDED.role`,
 	return &art, nil
 }
 
-// SetTaskArtifactParent records an extraction/unpack lineage edge (parentID -> artifactID)
-// inside task_artifacts so cross-stage evidence references can be verified.
-func (d *DB) SetTaskArtifactParent(taskID, artifactID, parentArtifactID int64) error {
-	if d == nil || taskID <= 0 || artifactID <= 0 || parentArtifactID <= 0 || artifactID == parentArtifactID {
-		return nil
+// Lock the lineage writer before walking ancestors. A task can have many
+// concurrent imports, including two attempts to parent A to B and B to A.
+func validateArtifactParent(tx *sql.Tx, taskID, childID, parentID int64) error {
+	if parentID <= 0 || taskID <= 0 || parentID == childID {
+		return ErrREArtifactParent
 	}
-	_, err := d.Exec(`
-UPDATE task_artifacts
-SET parent_artifact_id = $3
-WHERE task_id = $1 AND artifact_id = $2`, taskID, artifactID, parentArtifactID)
-	if err == nil {
-		d.inventoryChanged(taskID)
+	var id int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE id=$1 FOR NO KEY UPDATE`, taskID).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrREArtifactParent
+		}
+		return err
+	}
+	err := tx.QueryRow(`SELECT artifact_id FROM task_artifacts WHERE task_id=$1 AND artifact_id=$2 FOR KEY SHARE`, taskID, parentID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrREArtifactParent
+	}
+	if err != nil {
+		return err
+	}
+	var cycle bool
+	err = tx.QueryRow(`WITH RECURSIVE ancestors(id) AS (
+    SELECT $2::bigint UNION
+    SELECT t.parent_artifact_id FROM task_artifacts t JOIN ancestors a ON t.artifact_id=a.id
+    WHERE t.task_id=$1 AND t.parent_artifact_id IS NOT NULL
+) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=$3)`, taskID, parentID, childID).Scan(&cycle)
+	if err != nil {
+		return err
+	}
+	if cycle {
+		return ErrREArtifactParent
+	}
+	return nil
+}
+
+func linkTaskArtifact(tx *sql.Tx, taskID int64, art *re.Artifact, role, provenance string, parentID int64) error {
+	if parentID != 0 {
+		if err := validateArtifactParent(tx, taskID, art.ID, parentID); err != nil {
+			return err
+		}
+	}
+	err := tx.QueryRow(`
+INSERT INTO task_artifacts(task_id, artifact_id, role, provenance, parent_artifact_id)
+SELECT $1, id, $3, $4, NULLIF($5::bigint, 0) FROM re_artifacts WHERE id=$2
+ON CONFLICT (task_id, artifact_id) DO UPDATE SET
+    role=EXCLUDED.role,
+    parent_artifact_id=COALESCE(EXCLUDED.parent_artifact_id, task_artifacts.parent_artifact_id)
+RETURNING role, provenance, parent_artifact_id`,
+		taskID, art.ID, role, utf8Clean(provenance), parentID).Scan(&art.Role, &art.Provenance, &art.ParentArtifact)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrREArtifactNotFound
 	}
 	return err
 }
 
-// AttachTaskArtifact links an existing artifact ID to taskID.
-func (d *DB) AttachTaskArtifact(taskID, artifactID int64, role, provenance string) error {
-	if role == "" {
-		role = "primary"
-	}
-	if provenance == "" {
-		provenance = "operator_attached"
-	}
-	res, err := d.Exec(`
-INSERT INTO task_artifacts(task_id, artifact_id, role, provenance)
-SELECT $1, id, $3, $4 FROM re_artifacts WHERE id=$2
-ON CONFLICT (task_id, artifact_id) DO UPDATE SET role=EXCLUDED.role`,
-		taskID, artifactID, role, utf8Clean(provenance))
+// SetTaskArtifactParent records an edge between existing links in this task.
+func (d *DB) SetTaskArtifactParent(taskID, artifactID, parentArtifactID int64) error {
+	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer tx.Rollback()
+	if err := validateArtifactParent(tx, taskID, artifactID, parentArtifactID); err != nil {
+		return err
+	}
+	result, err := tx.Exec(`UPDATE task_artifacts SET parent_artifact_id=$3 WHERE task_id=$1 AND artifact_id=$2`, taskID, artifactID, parentArtifactID)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
 		return ErrREArtifactNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.inventoryChanged(taskID)
+	return nil
+}
+
+func (d *DB) AttachTaskArtifact(taskID, artifactID int64, role, provenance string) error {
+	return d.AttachTaskArtifactWithParent(taskID, artifactID, role, provenance, 0)
+}
+
+func (d *DB) AttachTaskArtifactWithParent(taskID, artifactID int64, role, provenance string, parentID int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := linkTaskArtifact(tx, taskID, &re.Artifact{ID: artifactID}, nzDefault(role, "primary"), nzDefault(provenance, "operator_attached"), parentID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	d.inventoryChanged(taskID)
 	return nil
@@ -211,6 +292,38 @@ WHERE ta.task_id = $1 AND ta.artifact_id = $2`, taskID, artifactID).Scan(
 	return &a, &am, nil
 }
 
+// Merge functions before an INSERT. Never fold data symbols or unknown VAs.
+// Only allocate a new slice if this batch actually contains duplicates.
+func mergeNewFunctionSymbols(symbols []re.Symbol, analysisID int64, provider string) []re.Symbol {
+	byVA := make(map[uint64]int)
+	var out []re.Symbol
+	for i, sym := range symbols {
+		if sym.VA != nil && nzDefault(sym.Kind, "function") == "function" {
+			if idx, ok := byVA[*sym.VA]; ok {
+				if out == nil {
+					out = append(make([]re.Symbol, 0, len(symbols)), symbols[:i]...)
+				}
+				base := out[idx]
+				stampNewSymbolProvenance(&base, analysisID, provider)
+				out[idx] = mergeSharedSymbol(base, sym, analysisID, provider)
+				continue
+			}
+			idx := i
+			if out != nil {
+				idx = len(out)
+			}
+			byVA[*sym.VA] = idx
+		}
+		if out != nil {
+			out = append(out, sym)
+		}
+	}
+	if out == nil {
+		return symbols
+	}
+	return out
+}
+
 // InsertREAnalysisBundle records a static analysis or sandbox import run along with
 // all extracted symbols and cross-references in a single transaction.
 func (d *DB) InsertREAnalysisBundle(taskID, artifactID int64, analyst string, bundle *re.ImportedAnalysisBundle) (*re.AnalysisRecord, error) {
@@ -222,6 +335,11 @@ func (d *DB) InsertREAnalysisBundle(taskID, artifactID int64, analyst string, bu
 		return nil, err
 	}
 	defer tx.Rollback()
+	// Serialize imports even if there is no symbol row to lock yet.
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM re_artifacts WHERE id=$1 FOR NO KEY UPDATE`, artifactID).Scan(&lockedID); err != nil {
+		return nil, err
+	}
 
 	sumJSON, _ := json.Marshal(bundle.Summary)
 	if len(sumJSON) == 0 || string(sumJSON) == "null" {
@@ -253,17 +371,24 @@ RETURNING id, created_at`,
 SELECT id, va FROM re_symbols
 WHERE artifact_id = $1 AND kind IN ('function', 'unwind_function') AND va IS NOT NULL
 ORDER BY CASE WHEN kind = 'function' THEN 0 ELSE 1 END, id ASC`, artifactID)
-	if fnErr == nil {
-		for fnRows.Next() {
-			var sid, sva int64
-			if fnRows.Scan(&sid, &sva) == nil {
-				u := uint64(sva)
-				if _, seen := existingByVA[u]; !seen {
-					existingByVA[u] = sid
-				}
-			}
+	if fnErr != nil {
+		return nil, fnErr
+	}
+	for fnRows.Next() {
+		var sid, sva int64
+		if err := fnRows.Scan(&sid, &sva); err != nil {
+			fnRows.Close()
+			return nil, err
 		}
-		_ = fnRows.Close()
+		if _, seen := existingByVA[uint64(sva)]; !seen {
+			existingByVA[uint64(sva)] = sid
+		}
+	}
+	if err := fnRows.Err(); err != nil {
+		return nil, err
+	}
+	if err := fnRows.Close(); err != nil {
+		return nil, err
 	}
 
 	// Load only existing rows that collide by VA with incoming function symbols so
@@ -307,7 +432,7 @@ FOR UPDATE`, collidingIDs)
 	}
 
 	var toInsert []re.Symbol
-	for _, sym := range bundle.Symbols {
+	for _, sym := range mergeNewFunctionSymbols(bundle.Symbols, rec.ID, rec.Provider) {
 		kind := nzDefault(sym.Kind, "function")
 		if kind == "function" && sym.VA != nil {
 			if existID, ok := existingByVA[*sym.VA]; ok {
@@ -589,7 +714,8 @@ RETURNING id, created_at`,
 		return nil, err
 	}
 
-	for _, sym := range bundle.Symbols {
+	// Resolve competing names within the import before applying task overrides.
+	for _, sym := range mergeNewFunctionSymbols(bundle.Symbols, rec.ID, rec.Provider) {
 		if sym.VA == nil {
 			continue
 		}
@@ -1002,10 +1128,26 @@ func (d *DB) CreateREAnnotation(in re.Annotation) (*re.Annotation, error) {
 	if in.Status == "" {
 		in.Status = re.StateObservation
 	}
-	if err := re.ValidateAnnotation(in); err != nil {
+	// Task-only symbols use a synthetic ID that cannot be stored in the
+	// shared symbol FK. Resolve it before validating or dropping that ID.
+	if in.SymbolID != nil {
+		sym, err := d.GetRESymbol(in.TaskID, in.ArtifactID, *in.SymbolID)
+		if err != nil {
+			return nil, err
+		}
+		if in.VA != nil && sym.VA != nil && *in.VA != *sym.VA {
+			return nil, errors.New("annotation VA does not match symbol_id")
+		}
+		if *in.SymbolID <= 0 {
+			if sym.VA == nil {
+				return nil, ErrRESymbolNotFound
+			}
+			in.VA, in.SymbolID = sym.VA, nil
+		}
+	} else if _, _, err := d.GetTaskArtifact(in.TaskID, in.ArtifactID); err != nil {
 		return nil, err
 	}
-	if _, _, err := d.GetTaskArtifact(in.TaskID, in.ArtifactID); err != nil {
+	if err := re.ValidateAnnotation(in); err != nil {
 		return nil, err
 	}
 	if in.Status == re.StateVerified {
@@ -1025,9 +1167,6 @@ func (d *DB) CreateREAnnotation(in re.Annotation) (*re.Annotation, error) {
 	}
 	if in.Author == "" {
 		in.Author = "analyst"
-	}
-	if in.SymbolID != nil && *in.SymbolID <= 0 {
-		in.SymbolID = nil
 	}
 	err := d.QueryRow(`
 INSERT INTO re_annotations(task_id, artifact_id, symbol_id, va, rva, file_offset, renamed_to, label, comment, status, evidence_ref, author)

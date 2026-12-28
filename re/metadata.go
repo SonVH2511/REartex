@@ -282,25 +282,35 @@ func inspectPE(data []byte, art *Artifact, meta *ArtifactMetadata, am *AddressMa
 	meta.Hardening = h
 
 	// Imports + pefile-compatible imphash
+	var impEntries []ImportEntry
 	if impSyms, err := pf.ImportedSymbols(); err == nil && len(impSyms) > 0 {
-		var impTokens []string
-		seenLibs := map[string]bool{}
 		for _, raw := range impSyms {
 			// Go debug/pe formats ImportedSymbols as "symbol:dll"
 			idx := strings.LastIndex(raw, ":")
 			if idx <= 0 {
 				continue
 			}
-			fnName := raw[:idx]
-			dllName := raw[idx+1:]
-			if !seenLibs[dllName] {
-				seenLibs[dllName] = true
-				meta.Libraries = append(meta.Libraries, dllName)
+			impEntries = append(impEntries, ImportEntry{Library: raw[idx+1:], Name: raw[:idx]})
+		}
+	} else if len(dataDirs) > 1 && dataDirs[1].VirtualAddress > 0 && dataDirs[1].Size >= 20 {
+		// Spec-compliant cross-section PE32/PE32+ import table fallback.
+		// Stdlib debug/pe.ImportedSymbols() assumes ILT/Name RVAs reside in the same
+		// section as DataDirectory[1] and fails on rebuilt/repacked PEs (e.g. .devirt
+		// or Scylla-rebuilt import tables) with "original first thunk doesn't fit".
+		impEntries = parsePEImports(data, am, imageBase, art.Bits, dataDirs[1])
+	}
+	if len(impEntries) > 0 {
+		var impTokens []string
+		seenLibs := map[string]bool{}
+		for _, entry := range impEntries {
+			if !seenLibs[entry.Library] {
+				seenLibs[entry.Library] = true
+				meta.Libraries = append(meta.Libraries, entry.Library)
 			}
 			if len(meta.Imports) < 1000 {
-				meta.Imports = append(meta.Imports, ImportEntry{Library: dllName, Name: fnName})
+				meta.Imports = append(meta.Imports, entry)
 			}
-			impTokens = append(impTokens, normalizeImpHashToken(dllName, fnName))
+			impTokens = append(impTokens, normalizeImpHashToken(entry.Library, entry.Name))
 		}
 		if len(impTokens) > 0 {
 			sum := md5.Sum([]byte(strings.Join(impTokens, ",")))
@@ -334,6 +344,99 @@ func inspectPE(data []byte, art *Artifact, meta *ArtifactMetadata, am *AddressMa
 	if dw, err := pf.DWARF(); err == nil {
 		meta.DWARFUnits = extractDWARFCompileUnits(dw, 64)
 	}
+}
+
+func parsePEImports(data []byte, am *AddressMap, imageBase uint64, bits int, dir pe.DataDirectory) []ImportEntry {
+	if am == nil || dir.VirtualAddress == 0 {
+		return nil
+	}
+	entrySize := uint64(4)
+	ordFlag := uint64(0x80000000)
+	if bits == 64 {
+		entrySize = 8
+		ordFlag = 0x8000000000000000
+	}
+
+	readThunkTable := func(dllName string, thunkRVA uint32, maxRemaining int) []ImportEntry {
+		if thunkRVA == 0 || maxRemaining <= 0 {
+			return nil
+		}
+		var out []ImportEntry
+		limit := min(4096, maxRemaining)
+		for j := 0; j < limit; j++ {
+			tVA := imageBase + uint64(thunkRVA) + uint64(j)*entrySize
+			tOff, err := ResolveMappedFileOffset(am.Mappings, am.ZeroFills, tVA, entrySize)
+			if err != nil || tOff+entrySize > uint64(len(data)) {
+				break
+			}
+			var raw uint64
+			if bits == 64 {
+				raw = binary.LittleEndian.Uint64(data[tOff : tOff+8])
+			} else {
+				raw = uint64(binary.LittleEndian.Uint32(data[tOff : tOff+4]))
+			}
+			if raw == 0 {
+				break
+			}
+			var fnName string
+			if raw&ordFlag != 0 {
+				fnName = fmt.Sprintf("ord%d", raw&0xFFFF)
+			} else {
+				nameRVA := raw & 0x7FFFFFFF
+				if nameRVA == 0 {
+					continue
+				}
+				// IMAGE_IMPORT_BY_NAME: uint16 Hint + NUL-terminated ASCII Name
+				sOff, err := ResolveMappedFileOffset(am.Mappings, am.ZeroFills, imageBase+nameRVA+2, 1)
+				if err != nil || sOff >= uint64(len(data)) {
+					continue
+				}
+				fnName = readCString(data, int(sOff), 256)
+			}
+			if fnName != "" {
+				out = append(out, ImportEntry{Library: dllName, Name: fnName})
+			}
+		}
+		return out
+	}
+
+	var result []ImportEntry
+	const maxDescriptors = 512
+	const maxTotalImports = 8192
+	for i := uint64(0); i < maxDescriptors && len(result) < maxTotalImports; i++ {
+		descVA := imageBase + uint64(dir.VirtualAddress) + i*20
+		descOff, err := ResolveMappedFileOffset(am.Mappings, am.ZeroFills, descVA, 20)
+		if err != nil || descOff+20 > uint64(len(data)) {
+			break
+		}
+		origFirstThunk := binary.LittleEndian.Uint32(data[descOff : descOff+4])
+		nameRVA := binary.LittleEndian.Uint32(data[descOff+12 : descOff+16])
+		firstThunk := binary.LittleEndian.Uint32(data[descOff+16 : descOff+20])
+		if origFirstThunk == 0 && nameRVA == 0 && firstThunk == 0 {
+			break
+		}
+		if nameRVA == 0 {
+			continue
+		}
+		nOff, err := ResolveMappedFileOffset(am.Mappings, am.ZeroFills, imageBase+uint64(nameRVA), 1)
+		if err != nil || nOff >= uint64(len(data)) {
+			continue
+		}
+		dllName := readCString(data, int(nOff), 256)
+		if dllName == "" {
+			continue
+		}
+		rem := maxTotalImports - len(result)
+		var ents []ImportEntry
+		if origFirstThunk != 0 {
+			ents = readThunkTable(dllName, origFirstThunk, rem)
+		}
+		if len(ents) == 0 && firstThunk != 0 && firstThunk != origFirstThunk {
+			ents = readThunkTable(dllName, firstThunk, rem)
+		}
+		result = append(result, ents...)
+	}
+	return result
 }
 
 func parsePEExports(data []byte, am *AddressMap, imageBase uint64, dir pe.DataDirectory, meta *ArtifactMetadata, syms *[]Symbol) {

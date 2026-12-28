@@ -46,9 +46,28 @@ func (d *DB) UpsertREIntelSource(src re.IntelSource) (*re.IntelSource, error) {
 	if err != nil {
 		return nil, err
 	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1, $2)`, reIntelLockNamespace, norm.TaskID); err != nil {
+		return nil, err
+	}
+	saved, err := upsertREIntelSource(tx, norm)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return saved, nil
+}
+
+func upsertREIntelSource(tx *sql.Tx, norm re.IntelSource) (*re.IntelSource, error) {
 	if norm.CitedSourceID != nil {
 		var citedTaskID int64
-		if err := d.QueryRow(`SELECT task_id FROM re_intel_sources WHERE id=$1`, *norm.CitedSourceID).Scan(&citedTaskID); err != nil {
+		if err := tx.QueryRow(`SELECT task_id FROM re_intel_sources WHERE id=$1`, *norm.CitedSourceID).Scan(&citedTaskID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, fmt.Errorf("cited_source_id %d not found", *norm.CitedSourceID)
 			}
@@ -59,7 +78,7 @@ func (d *DB) UpsertREIntelSource(src re.IntelSource) (*re.IntelSource, error) {
 		}
 		// Prevent cycles when updating an existing row.
 		if norm.ID > 0 {
-			existing, err := d.ListREIntelSources(norm.TaskID)
+			existing, err := listREIntelSources(tx, norm.TaskID)
 			if err != nil {
 				return nil, err
 			}
@@ -89,7 +108,7 @@ func (d *DB) UpsertREIntelSource(src re.IntelSource) (*re.IntelSource, error) {
 	}
 
 	if norm.ID > 0 {
-		row := d.QueryRow(`
+		row := tx.QueryRow(`
 UPDATE re_intel_sources
 SET title=$1, publisher=$2, url=$3, source_type=$4, published_at=$5, updated_at_src=$6, accessed_at=$7,
     origin_type=$8, cited_source_id=$9, cited_source_ref=$10, access_status=$11,
@@ -107,7 +126,7 @@ RETURNING `+reIntelSourceCols,
 		return &saved, nil
 	}
 
-	row := d.QueryRow(`
+	row := tx.QueryRow(`
 INSERT INTO re_intel_sources(
     task_id, title, publisher, url, source_type, published_at, updated_at_src, accessed_at,
     origin_type, cited_source_id, cited_source_ref, access_status, scope_note
@@ -126,6 +145,10 @@ RETURNING `+reIntelSourceCols,
 
 // ListREIntelSources returns all structured external intelligence sources for a task.
 func (d *DB) ListREIntelSources(taskID int64) ([]re.IntelSource, error) {
+	return listREIntelSources(d, taskID)
+}
+
+func listREIntelSources(d rowsQuerier, taskID int64) ([]re.IntelSource, error) {
 	rows, err := d.Query(`SELECT `+reIntelSourceCols+` FROM re_intel_sources WHERE task_id=$1 ORDER BY id ASC`, taskID)
 	if err != nil {
 		return nil, err
@@ -142,94 +165,91 @@ func (d *DB) ListREIntelSources(taskID int64) ([]re.IntelSource, error) {
 	return out, rows.Err()
 }
 
-// ListREIntelClaimIDsReferencingSource returns the sorted IDs of claims on taskID
-// whose evidence_links reference sourceID (either directly or as cited_original_source_id).
-func (d *DB) ListREIntelClaimIDsReferencingSource(taskID, sourceID int64) ([]int64, error) {
-	claims, err := d.ListREIntelClaims(taskID)
-	if err != nil {
-		return nil, err
-	}
-	var ids []int64
-	for _, cl := range claims {
-		matched := false
-		for _, lk := range cl.EvidenceLinks {
-			if (lk.SourceID != nil && *lk.SourceID == sourceID) ||
-				(lk.CitedOriginalSourceID != nil && *lk.CitedOriginalSourceID == sourceID) {
-				matched = true
-				break
-			}
-		}
-		if matched {
-			ids = append(ids, cl.ID)
-		}
-	}
-	return ids, nil
+// REIntelSourceImpact lists downstream sources (excluding the selected source)
+// and all claims that depend on any part of this citation chain.
+type REIntelSourceImpact struct {
+	SourceIDs []int64 `json:"referencing_source_ids"`
+	ClaimIDs  []int64 `json:"referencing_claim_ids"`
 }
 
-// ErrIntelSourceInUse is returned by DeleteREIntelSourceChecked when force=false
-// and one or more claims on the same task reference the source.
-var ErrIntelSourceInUse = errors.New("intelligence source is referenced by one or more claims")
+// UNION handles convergent paths and terminates even for legacy cyclic data.
+func intelSourceImpact(q rowsQuerier, taskID, sourceID int64) (REIntelSourceImpact, error) {
+	out := REIntelSourceImpact{SourceIDs: []int64{}, ClaimIDs: []int64{}}
+	rows, err := q.Query(`
+WITH RECURSIVE affected(id) AS (
+    SELECT id FROM re_intel_sources WHERE task_id=$1 AND id=$2
+    UNION
+    SELECT s.id FROM re_intel_sources s JOIN affected a ON s.cited_source_id=a.id WHERE s.task_id=$1
+)
+SELECT false AS is_claim, id FROM affected WHERE id <> $2
+UNION ALL
+SELECT true, c.id FROM re_intel_claims c WHERE c.task_id=$1 AND EXISTS (
+    SELECT 1 FROM jsonb_array_elements(NULLIF(c.evidence_links, 'null'::jsonb)) AS link
+    JOIN affected a ON a.id::text IN (link->>'source_id', link->>'cited_original_source_id')
+)
+ORDER BY 1, 2`, taskID, sourceID)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var claim bool
+		var id int64
+		if err := rows.Scan(&claim, &id); err != nil {
+			return out, err
+		}
+		if claim {
+			out.ClaimIDs = append(out.ClaimIDs, id)
+		} else {
+			out.SourceIDs = append(out.SourceIDs, id)
+		}
+	}
+	return out, rows.Err()
+}
 
-// reIntelLockNamespace serializes task-scoped source deletions against concurrent
-// claim writes so a claim can never commit referencing a source deleted in parallel.
+func (d *DB) ListREIntelClaimIDsReferencingSource(taskID, sourceID int64) ([]int64, error) {
+	impact, err := intelSourceImpact(d, taskID, sourceID)
+	return impact.ClaimIDs, err
+}
+
+var ErrIntelSourceInUse = errors.New("intelligence source is referenced by other sources or claims")
+
+// Source rewrites, deletes and claim writes share the same task-scoped lock.
 const reIntelLockNamespace int32 = 733774201
 
-// DeleteREIntelSource deletes one intelligence source row scoped to taskID.
+// DeleteREIntelSource retains the unconditional semantics of the low-level API.
 func (d *DB) DeleteREIntelSource(taskID, sourceID int64) error {
-	_, err := d.Exec(`DELETE FROM re_intel_sources WHERE task_id=$1 AND id=$2`, taskID, sourceID)
+	_, err := d.DeleteREIntelSourceChecked(taskID, sourceID, true)
 	return err
 }
 
-// DeleteREIntelSourceChecked atomically checks referencing claims and deletes
-// sourceID inside a single PostgreSQL transaction protected by a task-scoped
-// advisory lock shared with UpsertREIntelClaim.
 func (d *DB) DeleteREIntelSourceChecked(taskID, sourceID int64, force bool) ([]int64, error) {
+	impact, err := d.DeleteREIntelSourceWithImpact(taskID, sourceID, force)
+	return impact.ClaimIDs, err
+}
+
+// DeleteREIntelSourceWithImpact returns the exact impact seen under the delete lock.
+func (d *DB) DeleteREIntelSourceWithImpact(taskID, sourceID int64, force bool) (REIntelSourceImpact, error) {
+	var impact REIntelSourceImpact
 	tx, err := d.Begin()
 	if err != nil {
-		return nil, err
+		return impact, err
 	}
-	defer tx.Rollback() //nolint:errcheck
+	defer tx.Rollback()
 	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1, $2)`, reIntelLockNamespace, taskID); err != nil {
-		return nil, err
+		return impact, err
 	}
-	if !force {
-		rows, err := tx.Query(`SELECT id, evidence_links FROM re_intel_claims WHERE task_id=$1 ORDER BY id ASC`, taskID)
-		if err != nil {
-			return nil, err
-		}
-		var refs []int64
-		for rows.Next() {
-			var cid int64
-			var raw []byte
-			if err := rows.Scan(&cid, &raw); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			var links []re.IntelEvidenceLink
-			if len(raw) > 0 && json.Unmarshal(raw, &links) == nil {
-				for _, lk := range links {
-					if (lk.SourceID != nil && *lk.SourceID == sourceID) ||
-						(lk.CitedOriginalSourceID != nil && *lk.CitedOriginalSourceID == sourceID) {
-						refs = append(refs, cid)
-						break
-					}
-				}
-			}
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		if len(refs) > 0 {
-			return refs, ErrIntelSourceInUse
-		}
+	impact, err = intelSourceImpact(tx, taskID, sourceID)
+	if err != nil {
+		return impact, err
+	}
+	if !force && (len(impact.ClaimIDs) != 0 || len(impact.SourceIDs) != 0) {
+		return impact, ErrIntelSourceInUse
 	}
 	if _, err := tx.Exec(`DELETE FROM re_intel_sources WHERE task_id=$1 AND id=$2`, taskID, sourceID); err != nil {
-		return nil, err
+		return impact, err
 	}
-	return nil, tx.Commit()
+	return impact, tx.Commit()
 }
 
 // GetREIntelSummary returns lightweight counts for Overview/widgets in a single query

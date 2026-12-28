@@ -32,6 +32,7 @@ type FlowTopologyDiagnostics struct {
 // Execution Flow digest so updates to Execution Flow trigger a non-destructive
 // notice instead of overwriting analyst edits.
 type ReportFlowRecord struct {
+	Revision             string                  `json:"revision"`
 	Graph                FlowGraph               `json:"graph"`
 	SourceExecutionHash  string                  `json:"source_execution_hash,omitempty"`
 	CurrentExecutionHash string                  `json:"current_execution_hash,omitempty"`

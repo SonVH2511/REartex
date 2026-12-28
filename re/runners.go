@@ -1034,13 +1034,9 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 		}
 	}
 
-	// Whole-binary build/re-export writes workI64 via idat64; evict any warm session first.
-	if !hasCachedI64 || targets == "" {
-		invalidateIDASessionByBaseDir(baseDir, opts.TaskID)
-	}
-
 	var inputPath, mode string
 	var cleanupSampleCopy string
+	targetedFast := false
 	if hasCachedI64 {
 		inputPath = workI64
 		if targets != "" {
@@ -1049,15 +1045,40 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 			mode = "whole"
 		}
 	} else {
-		// First time IDA touches this binary: materialize decrypted sample transiently into baseDir to build .i64,
-		// then remove sample.bin once .i64 is packed so plaintext malware never lingers on disk.
-		sampleCopy := filepath.Join(baseDir, "sample.bin")
-		if cErr := copyFileReadOnly(blobPath, sampleCopy); cErr != nil {
-			return nil, cErr
+		// First time IDA touches this binary:
+		// If the caller asked strictly for targeted VAs on a large binary (>= 4 MiB,
+		// e.g. 30+ MiB VMP/packed images), avoid a multi-minute whole-binary auto-analysis
+		// pass by opening a transient copy in tmpDir with `-a` (`targeted_fast` mode) and
+		// leaving the shared sample.i64 baseline untouched for future whole-binary runs.
+		if targets != "" {
+			tmpSample := filepath.Join(tmpDir, "sample.bin")
+			if cErr := copyFileReadOnly(blobPath, tmpSample); cErr != nil {
+				return nil, cErr
+			}
+			if st, sErr := os.Stat(tmpSample); sErr == nil && st.Size() >= 4<<20 {
+				targetedFast = true
+				inputPath = tmpSample
+				mode = "targeted_fast"
+			} else {
+				_ = os.Remove(tmpSample)
+			}
 		}
-		cleanupSampleCopy = sampleCopy
-		inputPath = sampleCopy
-		mode = "whole"
+		if !targetedFast {
+			// Materialize decrypted sample transiently into baseDir to build .i64,
+			// then remove sample.bin once .i64 is packed so plaintext malware never lingers on disk.
+			sampleCopy := filepath.Join(baseDir, "sample.bin")
+			if cErr := copyFileReadOnly(blobPath, sampleCopy); cErr != nil {
+				return nil, cErr
+			}
+			cleanupSampleCopy = sampleCopy
+			inputPath = sampleCopy
+			mode = "whole"
+		}
+	}
+
+	// Whole-binary build/re-export writes workI64 via idat64; evict any warm session first.
+	if (!hasCachedI64 && !targetedFast) || targets == "" {
+		invalidateIDASessionByBaseDir(baseDir, opts.TaskID)
 	}
 
 	extraEnv := tempDirEnv(tmpDir)
@@ -1068,24 +1089,32 @@ func runIDAWithBinary(ctx context.Context, bin, blobPath string, am *AddressMap,
 	_ = os.Remove(saveTmp)
 	defer os.Remove(saveTmp)
 	targetSave := workI64
-	if !hasCachedI64 || mode == "whole" {
+	if targetedFast {
+		targetSave = ""
+	} else if !hasCachedI64 || mode == "whole" {
 		targetSave = saveTmp
 	}
 	scriptArg := fmt.Sprintf(`%s "%s" "%s" "%s" "%s"`, scriptPath, outJSON, targetSave, mode, targets)
-	cliArgs := []string{"-A", "-L" + logFile, "-S" + scriptArg, inputPath}
+	cliArgs := []string{"-A"}
+	if targetedFast {
+		cliArgs = append(cliArgs, "-a")
+	}
+	cliArgs = append(cliArgs, "-L"+logFile, "-S"+scriptArg, inputPath)
 	_, stderr, runErr := runBoundedCmdEnv(ctx, extraEnv, bin, cliArgs...)
 
-	if targetSave == saveTmp && isValidIDBFile(saveTmp) {
+	if !targetedFast && targetSave == saveTmp && isValidIDBFile(saveTmp) {
 		if rErr := os.Rename(saveTmp, workI64); rErr == nil {
 			_ = os.Remove(saveTmp)
 		}
 	}
 
 	// Clean up unpacked temporary IDA database fragments (.id0/.id1/.id2/.nam/.til) and transient sample.bin once .i64 is packed.
-	if st, sErr := os.Stat(workI64); sErr == nil && st.Size() > 0 {
-		cleanIDAUnpackedFragments(workDir, workI64)
-		if cleanupSampleCopy != "" {
-			_ = os.Remove(cleanupSampleCopy)
+	if !targetedFast {
+		if st, sErr := os.Stat(workI64); sErr == nil && st.Size() > 0 {
+			cleanIDAUnpackedFragments(workDir, workI64)
+			if cleanupSampleCopy != "" {
+				_ = os.Remove(cleanupSampleCopy)
+			}
 		}
 	}
 

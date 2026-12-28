@@ -219,10 +219,8 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 	incSection := strings.TrimSpace(utf8Clean(incoming.Section))
 	incKind := strings.TrimSpace(utf8Clean(incoming.Kind))
 	incConf := strings.TrimSpace(utf8Clean(incoming.Confidence))
-	incSrc := strings.TrimSpace(utf8Clean(incoming.Source))
-	if incSrc == "" {
-		incSrc = strings.TrimSpace(utf8Clean(fallbackSource))
-	}
+	// A coalesced batch may have a different provider for each field.
+	incoming.Source = strings.TrimSpace(utf8Clean(nzDefault(incoming.Source, fallbackSource)))
 
 	// Preserve existing inferred field provenance explicitly before any updates.
 	if basePseudo != "" && basePseudoSrc != "" {
@@ -245,8 +243,8 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 	}
 	if incName != "" && isPlaceholderSymbolName(base.Name) {
 		out.Name = incName
-		if incSrc != "" {
-			attrs["name_source"] = incSrc
+		if src := effectiveNameSource(incoming); src != "" {
+			attrs["name_source"] = src
 		}
 	}
 	if incDemangled != "" {
@@ -268,8 +266,8 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 	}
 	if incSig != "" {
 		out.Signature = incSig
-		if incSrc != "" {
-			attrs["signature_source"] = incSrc
+		if src := effectiveSignatureSource(incoming); src != "" {
+			attrs["signature_source"] = src
 		}
 	}
 
@@ -281,9 +279,9 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 		out.Pseudocode = utf8Clean(incoming.Pseudocode)
 		clearPseudocodeOwnedAttrs(attrs)
 		copyNonManagedAttrs(attrs, incoming.Attrs, false)
-		if incSrc != "" {
-			attrs["pseudocode_source"] = incSrc
-			out.Source = incSrc
+		if src := effectivePseudocodeSource(incoming); src != "" {
+			attrs["pseudocode_source"] = src
+			out.Source = src
 		}
 		out.AnalysisID = setSymbolRun(attrs, pseudocodeRunKey, &incomingAnalysisID)
 		if incConf != "" {
@@ -296,14 +294,15 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 		if !hasIncPseudo {
 			copyNonManagedAttrs(attrs, incoming.Attrs, true)
 		}
-		if incSrc != "" {
-			attrs["disasm_source"] = incSrc
+		src := effectiveDisasmSource(incoming)
+		if src != "" {
+			attrs["disasm_source"] = src
 		}
 		run := setSymbolRun(attrs, disasmRunKey, &incomingAnalysisID)
 		// Only let a disasm-only update become primary source when no pseudocode exists.
 		if !hasIncPseudo && basePseudo == "" {
-			if incSrc != "" {
-				out.Source = incSrc
+			if src != "" {
+				out.Source = src
 			}
 			out.AnalysisID = run
 			if incConf != "" {
@@ -320,8 +319,8 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 		if !baseHadCode {
 			promotingStub := base.Kind == "unwind_function" || strings.TrimSpace(base.Source) == "" || strings.EqualFold(strings.TrimSpace(base.Source), "go-native")
 			if promotingStub {
-				if incSrc != "" {
-					out.Source = incSrc
+				if incoming.Source != "" {
+					out.Source = incoming.Source
 				}
 				if incomingAnalysisID > 0 {
 					out.AnalysisID = &incomingAnalysisID
@@ -333,12 +332,51 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 		}
 	}
 
+	mergeSymbolAliases(attrs, out.Name, base, incoming)
 	if len(attrs) > 0 {
 		out.Attrs = attrs
 	} else {
 		out.Attrs = nil
 	}
 	return out
+}
+
+// Collect both stored JSON arrays and in-memory provider lists. The primary
+// name can come from either side (shared import vs. task override).
+func mergeSymbolAliases(attrs map[string]any, primary string, base, incoming re.Symbol) {
+	seen := map[string]bool{primary: true, "": true}
+	var aliases []string
+	addAlias := func(name string) {
+		name = strings.TrimSpace(utf8Clean(name))
+		if !seen[name] {
+			seen[name] = true
+			aliases = append(aliases, name)
+		}
+	}
+	for _, raw := range []any{base.Attrs["aliases"], incoming.Attrs["aliases"]} {
+		switch items := raw.(type) {
+		case []string:
+			for _, name := range items {
+				addAlias(name)
+			}
+		case []any:
+			for _, item := range items {
+				if name, ok := item.(string); ok {
+					addAlias(name)
+				}
+			}
+		}
+	}
+	for _, name := range []string{base.Name, incoming.Name} {
+		if !isPlaceholderSymbolName(name) {
+			addAlias(name)
+		}
+	}
+	if len(aliases) > 0 {
+		attrs["aliases"] = aliases
+	} else {
+		delete(attrs, "aliases")
+	}
 }
 
 // mergeTaskOverrideSymbol merges an incoming task-scoped override onto any
@@ -382,18 +420,17 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 	incDisasm := strings.TrimSpace(utf8Clean(incoming.Disasm))
 	incSig := strings.TrimSpace(utf8Clean(incoming.Signature))
 	incConf := strings.TrimSpace(utf8Clean(incoming.Confidence))
-	incSrc := strings.TrimSpace(utf8Clean(incoming.Source))
-	if incSrc == "" {
-		incSrc = strings.TrimSpace(utf8Clean(fallbackSource))
-	}
+	incoming.Source = strings.TrimSpace(utf8Clean(nzDefault(incoming.Source, fallbackSource)))
 
 	if incKind != "" {
 		out.Kind = incKind
 	}
-	if incName != "" {
+	// Imports should not replace a useful name with a generated placeholder.
+	// Explicit edits (no analysis ID) must still be able to restore any name.
+	if incName != "" && (incoming.AnalysisID == nil || isPlaceholderSymbolName(out.Name) || !isPlaceholderSymbolName(incName)) {
 		out.Name = incName
-		if incSrc != "" {
-			attrs["name_source"] = incSrc
+		if src := effectiveNameSource(incoming); src != "" {
+			attrs["name_source"] = src
 		}
 	}
 	if incDemangled != "" {
@@ -415,8 +452,8 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 	}
 	if incSig != "" {
 		out.Signature = incSig
-		if incSrc != "" {
-			attrs["signature_source"] = incSrc
+		if src := effectiveSignatureSource(incoming); src != "" {
+			attrs["signature_source"] = src
 		}
 	}
 
@@ -428,9 +465,9 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 		clearPseudocodeOwnedAttrs(attrs)
 		copyNonManagedAttrs(attrs, incoming.Attrs, false)
 		setSymbolRun(attrs, pseudocodeRunKey, incoming.AnalysisID)
-		if incSrc != "" {
-			attrs["pseudocode_source"] = incSrc
-			out.Source = incSrc
+		if src := effectivePseudocodeSource(incoming); src != "" {
+			attrs["pseudocode_source"] = src
+			out.Source = src
 		}
 		if incConf != "" {
 			out.Confidence = incConf
@@ -443,12 +480,13 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 		if !hasIncPseudo {
 			copyNonManagedAttrs(attrs, incoming.Attrs, true)
 		}
-		if incSrc != "" {
-			attrs["disasm_source"] = incSrc
+		src := effectiveDisasmSource(incoming)
+		if src != "" {
+			attrs["disasm_source"] = src
 		}
 		if !hasIncPseudo && prevPseudo == "" {
-			if incSrc != "" {
-				out.Source = incSrc
+			if src != "" {
+				out.Source = src
 			}
 			if incConf != "" {
 				out.Confidence = incConf
@@ -458,12 +496,12 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 
 	if !hasIncPseudo && !hasIncDisasm {
 		copyNonManagedAttrs(attrs, incoming.Attrs, true)
-		if incSrc != "" {
-			attrs["override_source"] = incSrc
+		if incoming.Source != "" {
+			attrs["override_source"] = incoming.Source
 		}
 		if prevPseudo == "" && prevDisasm == "" {
-			if incSrc != "" && strings.TrimSpace(out.Source) == "" {
-				out.Source = incSrc
+			if incoming.Source != "" && strings.TrimSpace(out.Source) == "" {
+				out.Source = incoming.Source
 			}
 			if incConf != "" && strings.TrimSpace(out.Confidence) == "" {
 				out.Confidence = incConf
@@ -471,6 +509,9 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 		}
 	}
 
+	if incoming.AnalysisID != nil {
+		mergeSymbolAliases(attrs, out.Name, existing, incoming)
+	}
 	if len(attrs) > 0 {
 		out.Attrs = attrs
 	} else {
@@ -628,6 +669,7 @@ func mergeReadSymbolWithOverride(base re.Symbol, hasBase bool, ov re.Symbol, has
 		}
 	}
 
+	mergeSymbolAliases(attrs, out.Name, base, ov)
 	if len(attrs) > 0 {
 		out.Attrs = attrs
 	} else {

@@ -105,13 +105,14 @@ func (s *Server) reDeleteIntelSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
-	refs, err := pg.DeleteREIntelSourceChecked(taskID, sid, force)
+	impact, err := pg.DeleteREIntelSourceWithImpact(taskID, sid, force)
 	if errors.Is(err, db.ErrIntelSourceInUse) {
 		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":                 fmt.Sprintf("source src:%d is referenced by %d claim(s); unlink claims first or pass ?force=1 to delete anyway", sid, len(refs)),
-			"code":                  "intel_source_in_use",
-			"source_id":             sid,
-			"referencing_claim_ids": refs,
+			"error":                  fmt.Sprintf("Source src:%d is referenced by %d source(s) and %d claim(s). Deleting it will break their citation links.", sid, len(impact.SourceIDs), len(impact.ClaimIDs)),
+			"code":                   "intel_source_in_use",
+			"source_id":              sid,
+			"referencing_claim_ids":  impact.ClaimIDs,
+			"referencing_source_ids": impact.SourceIDs,
 		})
 		return
 	}
@@ -119,7 +120,7 @@ func (s *Server) reDeleteIntelSource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "impact": impact})
 }
 
 func (s *Server) reGetIntelSummary(w http.ResponseWriter, r *http.Request) {

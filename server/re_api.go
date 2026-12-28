@@ -132,16 +132,6 @@ func (s *Server) reUploadArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, _, err := blobs.Put(bytes.NewReader(raw)); err != nil {
-		writeErr(w, http.StatusInternalServerError, "blob store write failed: "+err.Error())
-		return
-	}
-	inspected, err := re.InspectBytes(raw, filename)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "static inspection failed: "+err.Error())
-		return
-	}
-
 	var taskID int64
 	if rawTID := strings.TrimSpace(r.URL.Query().Get("task_id")); rawTID != "" {
 		tid, err := strconv.ParseInt(rawTID, 10, 64)
@@ -167,6 +157,30 @@ func (s *Server) reUploadArtifact(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		parentArtifactID = pid
+		// Reject a missing or cross-task parent before creating a blob. The
+		// transactional link checks the parent again under lock.
+		if taskID == 0 {
+			writeErr(w, http.StatusBadRequest, db.ErrREArtifactParent.Error())
+			return
+		}
+		if _, _, err := pg.GetTaskArtifact(taskID, pid); err != nil {
+			if errors.Is(err, db.ErrREArtifactNotFound) {
+				writeErr(w, http.StatusBadRequest, db.ErrREArtifactParent.Error())
+			} else {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+	}
+
+	inspected, err := re.InspectBytes(raw, filename)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "static inspection failed: "+err.Error())
+		return
+	}
+	if _, _, err := blobs.Put(bytes.NewReader(raw)); err != nil {
+		writeErr(w, http.StatusInternalServerError, "blob store write failed: "+err.Error())
+		return
 	}
 	var companyID *int64
 	if rawCID := strings.TrimSpace(r.URL.Query().Get("company_id")); rawCID != "" {
@@ -185,16 +199,14 @@ func (s *Server) reUploadArtifact(w http.ResponseWriter, r *http.Request) {
 	if provenance == "" {
 		provenance = "operator_upload"
 	}
-	saved, err := pg.UpsertREArtifact(inspected, taskID, role, provenance, companyID)
+	saved, err := pg.UpsertREArtifactWithParent(inspected, taskID, role, provenance, companyID, parentArtifactID)
+	if errors.Is(err, db.ErrREArtifactParent) {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if taskID > 0 && parentArtifactID > 0 && saved != nil && saved.ID != parentArtifactID {
-		if err := pg.SetTaskArtifactParent(taskID, saved.ID, parentArtifactID); err == nil {
-			pCopy := parentArtifactID
-			saved.ParentArtifact = &pCopy
-		}
 	}
 	writeJSON(w, http.StatusCreated, saved)
 }
@@ -312,17 +324,21 @@ func (s *Server) reAttachTaskArtifact(w http.ResponseWriter, r *http.Request) {
 		Provenance       string `json:"provenance"`
 		ParentArtifactID int64  `json:"parent_artifact_id"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	if err := pg.AttachTaskArtifact(taskID, aid, req.Role, req.Provenance); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := pg.AttachTaskArtifactWithParent(taskID, aid, req.Role, req.Provenance, req.ParentArtifactID); err != nil {
+		if errors.Is(err, db.ErrREArtifactParent) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if errors.Is(err, db.ErrREArtifactNotFound) {
 			writeErr(w, http.StatusNotFound, err.Error())
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
-	}
-	if req.ParentArtifactID > 0 && req.ParentArtifactID != aid {
-		_ = pg.SetTaskArtifactParent(taskID, aid, req.ParentArtifactID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -755,102 +771,8 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 
 	// The viewer can paint the listing before launching a cold IDA process.
 	// The default response stays synchronous for API clients and explicit reloads.
-	pending := false
-	if s.m.REBlobs() != nil && sym.VA != nil {
-		if blobPath, bErr := s.m.REBlobs().BlobPath(art.SHA256); bErr == nil {
-			hasActiveOps, _ := pg.HasActiveREIDBOps(taskID, aid)
-			hasTaskOv, _ := pg.HasTaskSymbolOverride(taskID, aid, *sym.VA)
-			useTaskOverride := hasActiveOps || hasTaskOv || sym.ID <= 0
-
-			// 1. Lazy Hex-Rays pseudocode + IDA disasm hydration from task-private (or baseline) .i64
-			hydratedDB := false
-			canHydrate := sym.Kind == "function" && sym.Pseudocode == "" && re.HasCachedIDADatabaseForTask(blobPath, taskID)
-			pending = canHydrate && sym.ID > 0 && r.URL.Query().Get("view") == "preview"
-			if canHydrate && !pending {
-				if bundle, hErr := re.HydrateIDASymbolForTask(r.Context(), blobPath, taskID, am, *sym.VA); hErr == nil && len(bundle.Symbols) > 0 {
-					hyd := bundle.Symbols[0]
-					if hyd.Pseudocode != "" || hyd.Disasm != "" {
-						if useTaskOverride {
-							vaCopy := *sym.VA
-							_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{
-								VA:         &vaCopy,
-								Pseudocode: hyd.Pseudocode,
-								Disasm:     hyd.Disasm,
-								Signature:  hyd.Signature,
-								Source:     hyd.Source,
-								Attrs:      hyd.Attrs,
-							})
-							hasTaskOv = true
-						} else {
-							_ = pg.HydrateRESymbol(aid, sym.ID, hyd.Pseudocode, hyd.Disasm, hyd.Signature, hyd.Source)
-						}
-						hydratedDB = true
-						if hyd.Pseudocode != "" {
-							sym.Pseudocode = hyd.Pseudocode
-						}
-						if hyd.Disasm != "" {
-							sym.Disasm = hyd.Disasm
-						}
-						if hyd.Signature != "" {
-							sym.Signature = hyd.Signature
-						}
-					}
-				}
-			}
-			// Preview short, file-backed functions without starting a second process.
-			// This display-only listing is never used for a database update.
-			if pending && sym.Disasm == "" && art.Size <= 32<<20 && (art.Arch == "x86_64" || art.Arch == "x86") {
-				if raw, err := s.m.REBlobs().ReadVerified(art.SHA256); err == nil {
-					sym.Disasm = previewListing(raw, am, *sym.VA, sym.Size, art.Bits)
-				}
-			}
-			// Fallback for other architectures, incomplete mappings or unsupported instructions.
-			if sym.Disasm == "" && (sym.Kind == "function" || sym.Kind == "export" || sym.Kind == "symbol") {
-				if asmText, dErr := re.DisassembleFunctionSlice(r.Context(), blobPath, *sym.VA, sym.Size); dErr == nil && asmText != "" {
-					// A temporary LLVM preview must never replace IDA's listing in storage.
-					if !pending {
-						if sym.ID > 0 && !useTaskOverride {
-							_ = pg.HydrateRESymbol(aid, sym.ID, "", asmText, "", "llvm-objdump")
-						} else {
-							vaCopy := *sym.VA
-							_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: asmText, Source: "llvm-objdump"})
-							hasTaskOv = true
-						}
-						hydratedDB = true
-					}
-					sym.Disasm = asmText
-				}
-			}
-			// 3. Backfill exact opcode hex bytes onto legacy byte-less IDA disassembly lines (~50us pure Go)
-			if sym.Disasm != "" && am != nil && !pending {
-				if raw, rErr := s.m.REBlobs().ReadVerified(art.SHA256); rErr == nil {
-					if enriched, changed := re.EnsureDisasmHasBytes(raw, am, sym.Disasm, *sym.VA+sym.Size); changed {
-						sym.Disasm = enriched
-						if hasTaskOv || useTaskOverride || sym.ID <= 0 {
-							vaCopy := *sym.VA
-							_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: enriched})
-						} else {
-							_, _ = pg.Exec(`UPDATE re_symbols SET disasm = $1 WHERE artifact_id = $2 AND id = $3`, enriched, aid, sym.ID)
-						}
-						hydratedDB = true
-					}
-				}
-			}
-			// Reload persisted provenance (Source, Confidence, Attrs) so API metadata matches PG 1:1.
-			if hydratedDB && !pending {
-				var refreshed *re.Symbol
-				var rErr error
-				if sym.ID != 0 {
-					refreshed, rErr = pg.GetRESymbol(taskID, aid, sym.ID)
-				} else if sym.VA != nil {
-					refreshed, rErr = pg.GetRESymbolByVA(taskID, aid, *sym.VA)
-				}
-				if rErr == nil && refreshed != nil {
-					sym = refreshed
-				}
-			}
-		}
-	}
+	var pending bool
+	sym, pending = s.hydrateSymbolBodies(r.Context(), pg, taskID, aid, art, am, sym, r.URL.Query().Get("view") == "preview", true)
 	if s.m.REBlobs() != nil && re.GetCachedBinaryAttribution(art.SHA256) == nil {
 		if raw, rErr := s.m.REBlobs().ReadVerified(art.SHA256); rErr == nil {
 			_, _ = pg.ComputeREBinaryAttribution(taskID, aid, raw, am)
@@ -872,6 +794,154 @@ func (s *Server) reGetArtifactSymbol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sym)
+}
+
+// hydrateSymbolBodies fills missing pseudocode and/or disassembly on a native symbol
+// without overwriting already-present fields (preserving multi-provider provenance such
+// as Kuna pseudocode paired with IDA or llvm-objdump disassembly).
+// When previewOnly is true, expensive IDA .i64 hydration is deferred and pending=true
+// is returned so the viewer can paint immediately using fast preview disassembly.
+func (s *Server) hydrateSymbolBodies(
+	ctx context.Context,
+	pg *db.DB,
+	taskID, aid int64,
+	art *re.Artifact,
+	am *re.AddressMap,
+	sym *re.Symbol,
+	previewOnly bool,
+	wantPseudoIfEmpty bool,
+) (*re.Symbol, bool) {
+	if sym == nil || s.m.REBlobs() == nil || sym.VA == nil {
+		return sym, false
+	}
+	blobPath, bErr := s.m.REBlobs().BlobPath(art.SHA256)
+	if bErr != nil {
+		return sym, false
+	}
+
+	hasActiveOps, _ := pg.HasActiveREIDBOps(taskID, aid)
+	hasTaskOv, _ := pg.HasTaskSymbolOverride(taskID, aid, *sym.VA)
+	useTaskOverride := hasActiveOps || hasTaskOv || sym.ID <= 0
+
+	needPseudo := wantPseudoIfEmpty && strings.TrimSpace(sym.Pseudocode) == ""
+	needDisasm := strings.TrimSpace(sym.Disasm) == ""
+
+	// 1. Lazy Hex-Rays pseudocode + IDA disasm hydration from task-private (or baseline) .i64.
+	// Also runs when Pseudocode is already present (e.g., IDA >600-function bulk export or Kuna)
+	// but Disasm is missing, without overwriting the existing Pseudocode or its provenance.
+	hydratedDB := false
+	canHydrate := sym.Kind == "function" && (needPseudo || needDisasm) && re.HasCachedIDADatabaseForTask(blobPath, taskID)
+	pending := canHydrate && sym.ID > 0 && previewOnly
+	if canHydrate && !pending {
+		if bundle, hErr := re.HydrateIDASymbolForTask(ctx, blobPath, taskID, am, *sym.VA); hErr == nil && len(bundle.Symbols) > 0 {
+			hyd := bundle.Symbols[0]
+			var hydPseudo, hydDisasm, hydSig string
+			var hydAttrs map[string]any
+			if needPseudo && hyd.Pseudocode != "" {
+				hydPseudo = hyd.Pseudocode
+				hydAttrs = hyd.Attrs
+			}
+			if needDisasm && hyd.Disasm != "" {
+				hydDisasm = hyd.Disasm
+			}
+			if strings.TrimSpace(sym.Signature) == "" && hyd.Signature != "" {
+				hydSig = hyd.Signature
+			}
+			if hydPseudo != "" || hydDisasm != "" {
+				if useTaskOverride {
+					vaCopy := *sym.VA
+					_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{
+						VA:         &vaCopy,
+						Pseudocode: hydPseudo,
+						Disasm:     hydDisasm,
+						Signature:  hydSig,
+						Source:     hyd.Source,
+						Attrs:      hydAttrs,
+					})
+					hasTaskOv = true
+				} else {
+					_ = pg.HydrateRESymbol(aid, sym.ID, hydPseudo, hydDisasm, hydSig, hyd.Source)
+				}
+				hydratedDB = true
+				if hydPseudo != "" {
+					sym.Pseudocode = hydPseudo
+				}
+				if hydDisasm != "" {
+					sym.Disasm = hydDisasm
+				}
+				if hydSig != "" {
+					sym.Signature = hydSig
+				}
+			}
+		}
+	}
+
+	// 2. Preview short, file-backed functions without starting a second process.
+	// This display-only listing is never used for a database update.
+	if pending && sym.Disasm == "" && art.Size <= 32<<20 && (art.Arch == "x86_64" || art.Arch == "x86") {
+		if raw, err := s.m.REBlobs().ReadVerified(art.SHA256); err == nil {
+			sym.Disasm = previewListing(raw, am, *sym.VA, sym.Size, art.Bits)
+		}
+	}
+
+	// 3. Fallback for other architectures, incomplete mappings, or hosts with llvm-objdump.
+	if sym.Disasm == "" && (sym.Kind == "function" || sym.Kind == "export" || sym.Kind == "symbol") {
+		if asmText, dErr := re.DisassembleFunctionSlice(ctx, blobPath, *sym.VA, sym.Size); dErr == nil && asmText != "" {
+			// A temporary LLVM preview must never replace IDA's listing in storage.
+			if !pending {
+				if sym.ID > 0 && !useTaskOverride {
+					_ = pg.HydrateRESymbol(aid, sym.ID, "", asmText, "", "llvm-objdump")
+				} else {
+					vaCopy := *sym.VA
+					_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: asmText, Source: "llvm-objdump"})
+					hasTaskOv = true
+				}
+				hydratedDB = true
+			}
+			sym.Disasm = asmText
+		}
+	}
+
+	// 4. Pure-Go display-only fallback when neither IDA .i64 nor llvm-objdump produced disassembly
+	// (e.g., Windows hosts without LLVM tools) so ASM and CFG views still work out of the box.
+	if sym.Disasm == "" && !pending && art.Size <= 32<<20 && (art.Arch == "x86_64" || art.Arch == "x86") {
+		if raw, err := s.m.REBlobs().ReadVerified(art.SHA256); err == nil {
+			if preview := previewListing(raw, am, *sym.VA, sym.Size, art.Bits); preview != "" {
+				sym.Disasm = preview
+			}
+		}
+	}
+
+	// 5. Backfill exact opcode hex bytes onto legacy byte-less IDA disassembly lines (~50us pure Go).
+	if sym.Disasm != "" && am != nil && !pending {
+		if raw, rErr := s.m.REBlobs().ReadVerified(art.SHA256); rErr == nil {
+			if enriched, changed := re.EnsureDisasmHasBytes(raw, am, sym.Disasm, *sym.VA+sym.Size); changed {
+				sym.Disasm = enriched
+				if hasTaskOv || useTaskOverride || sym.ID <= 0 {
+					vaCopy := *sym.VA
+					_, _ = pg.UpsertRESymbolOverrideForTask(taskID, aid, re.Symbol{VA: &vaCopy, Disasm: enriched})
+				} else {
+					_, _ = pg.Exec(`UPDATE re_symbols SET disasm = $1 WHERE artifact_id = $2 AND id = $3`, enriched, aid, sym.ID)
+				}
+				hydratedDB = true
+			}
+		}
+	}
+
+	// Reload persisted provenance (Source, Confidence, Attrs) so API metadata matches PG 1:1.
+	if hydratedDB && !pending {
+		var refreshed *re.Symbol
+		var rErr error
+		if sym.ID != 0 {
+			refreshed, rErr = pg.GetRESymbol(taskID, aid, sym.ID)
+		} else if sym.VA != nil {
+			refreshed, rErr = pg.GetRESymbolByVA(taskID, aid, *sym.VA)
+		}
+		if rErr == nil && refreshed != nil {
+			sym = refreshed
+		}
+	}
+	return sym, pending
 }
 
 func (s *Server) reListArtifactXrefs(w http.ResponseWriter, r *http.Request) {
@@ -1129,6 +1199,9 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 			if rErr != nil {
 				return analyzeRunOutcome{Err: rErr, HTTPStatus: http.StatusBadRequest}
 			}
+			if err := beginAnalyzeCommit(runCtx); err != nil {
+				return analyzeRunOutcome{Err: err, HTTPStatus: http.StatusConflict}
+			}
 			rec, iErr := pg.InsertREAnalysisBundle(taskID, aid, "operator", bundle)
 			if iErr != nil {
 				return analyzeRunOutcome{Err: iErr, HTTPStatus: http.StatusInternalServerError}
@@ -1142,7 +1215,7 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 				if insp, iErr := re.InspectBytes(ex.Data, ex.Filename); iErr == nil {
-					if saved, sErr := pg.UpsertREArtifact(insp, taskID, "unpacked", bundle.Provider+"_unpack", nil); sErr == nil {
+					if saved, sErr := pg.UpsertREArtifactWithParent(insp, taskID, "unpacked", bundle.Provider+"_unpack", nil, aid); sErr == nil {
 						extracted = append(extracted, saved)
 					}
 				}
@@ -1212,6 +1285,15 @@ func (s *Server) reRunStaticProvider(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	if alreadyRunning {
+		if snap := job.snapshot(); snap.Status == "cancelled" {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"code": "analysis_cancelling", "error": "The cancelled analysis is still stopping. Retry after cleanup.",
+				"job_id": snap.JobID, "job": snap,
+			})
+			return
+		}
+	}
 	if alreadyRunning && paramMismatch {
 		snap := job.snapshot()
 		msg := fmt.Sprintf(
@@ -1345,12 +1427,9 @@ func (s *Server) reExtractArtifactArchive(w http.ResponseWriter, r *http.Request
 		if iErr != nil {
 			continue
 		}
-		saved, sErr := pg.UpsertREArtifact(insp, taskID, role, "archive_extract", nil)
+		saved, sErr := pg.UpsertREArtifactWithParent(insp, taskID, role, "archive_extract", nil, aid)
 		if sErr != nil || saved == nil {
 			continue
-		}
-		if saved.ID != aid {
-			_ = pg.SetTaskArtifactParent(taskID, saved.ID, aid)
 		}
 		extracted = append(extracted, saved)
 		names = append(names, fmt.Sprintf("#%d:%s(%dB)", saved.ID, saved.Filename, saved.Size))
