@@ -245,6 +245,8 @@ func (d *DB) UpsertRESymbolOverrideForTask(taskID, artifactID int64, sym re.Symb
 		return nil, err
 	}
 	defer tx.Rollback()
+	// An ad-hoc edit is not an analysis run, even if the caller copied a symbol.
+	sym.AnalysisID = nil
 	if err := upsertTaskSymbolOverrideTx(tx, taskID, artifactID, sym, ""); err != nil {
 		return nil, err
 	}

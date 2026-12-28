@@ -121,7 +121,7 @@ func restoreTaskArchiveV4Tables(tx *sql.Tx, taskID int64, snapshot *TaskArchiveS
 	} else {
 		warnings = append(warnings, w...)
 	}
-	if w, err := restoreRERemappedRows(tx, "re_task_symbol_overrides", snapshot.Tables["re_task_symbol_overrides"], artMap, nil, nil, true, false); err != nil {
+	if w, err := restoreRERemappedRows(tx, "re_task_symbol_overrides", snapshot.Tables["re_task_symbol_overrides"], artMap, nil, analysisMap, true, false); err != nil {
 		return nil, fmt.Errorf("restore re_task_symbol_overrides: %w", err)
 	} else {
 		warnings = append(warnings, w...)
@@ -285,6 +285,24 @@ RETURNING id`, string(enc)).Scan(&insertedID); err != nil {
 	return idMap, nil
 }
 
+// Each field can come from a different run. An unmapped archive ID must not
+// refer to an unrelated analysis that happens to have that ID at destination.
+func remapSymbolRuns(row map[string]any, analysisMap map[int64]int64) {
+	attrs, ok := row["attrs"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, key := range []string{pseudocodeRunKey, disasmRunKey} {
+		if old := symbolRun(attrs, key); old != nil {
+			if id := analysisMap[*old]; id > 0 {
+				attrs[key] = id
+				continue
+			}
+		}
+		delete(attrs, key)
+	}
+}
+
 func restoreArchiveRESymbols(tx *sql.Tx, raw json.RawMessage, artMap, analysisMap map[int64]int64) (map[int64]int64, error) {
 	idMap := map[int64]int64{}
 	if rawRowCount(raw) == 0 {
@@ -317,6 +335,7 @@ func restoreArchiveRESymbols(tx *sql.Tx, raw json.RawMessage, artMap, analysisMa
 				row["analysis_id"] = nil
 			}
 		}
+		remapSymbolRuns(row, analysisMap)
 		enc, err := json.Marshal(row)
 		if err != nil {
 			return nil, err
@@ -489,6 +508,7 @@ func restoreRERemappedRows(
 			}
 		}
 		if table == "re_task_symbol_overrides" {
+			remapSymbolRuns(row, analysisMap)
 			if row["attrs"] == nil {
 				row["attrs"] = map[string]any{}
 			}

@@ -594,6 +594,8 @@ RETURNING id, created_at`,
 			continue
 		}
 		symCopy := sym
+		// Only the record created by this transaction owns the imported fields.
+		symCopy.AnalysisID = &rec.ID
 		if strings.TrimSpace(symCopy.Kind) == "" {
 			symCopy.Kind = "function"
 		}
@@ -913,10 +915,11 @@ UPDATE re_symbols SET
     disasm     = $2,
     signature  = $3,
     source     = $4,
-    attrs      = $5
-WHERE artifact_id = $6 AND id = $7`,
+    attrs      = $5,
+    analysis_id = $6
+WHERE artifact_id = $7 AND id = $8`,
 		utf8Clean(merged.Pseudocode), utf8Clean(merged.Disasm), utf8Clean(merged.Signature),
-		utf8Clean(merged.Source), marshalSymbolAttrs(merged.Attrs), artifactID, symbolID,
+		utf8Clean(merged.Source), marshalSymbolAttrs(merged.Attrs), merged.AnalysisID, artifactID, symbolID,
 	); err != nil {
 		return err
 	}

@@ -35,14 +35,41 @@ var pseudocodeOwnedAttrSet = func() map[string]bool {
 	return m
 }()
 
+const (
+	pseudocodeRunKey = "pseudocode_analysis_id"
+	disasmRunKey     = "disasm_analysis_id"
+)
+
 var provenanceManagedAttrSet = map[string]bool{
-	"pseudocode_source":      true,
-	"disasm_source":          true,
-	"signature_source":       true,
-	"name_source":            true,
-	"override_source":        true,
-	"pseudocode_analysis_id": true,
-	"disasm_analysis_id":     true,
+	"pseudocode_source": true,
+	"disasm_source":     true,
+	"signature_source":  true,
+	"name_source":       true,
+	"override_source":   true,
+	pseudocodeRunKey:    true,
+	disasmRunKey:        true,
+}
+
+// Replacing a body also replaces its analysis reference. A lazy read or an
+// analyst edit has no run, so it must not inherit the previous body's ID.
+func setSymbolRun(attrs map[string]any, key string, id *int64) *int64 {
+	if id == nil || *id <= 0 {
+		delete(attrs, key)
+		return nil
+	}
+	attrs[key] = *id
+	return id
+}
+
+func symbolRun(attrs map[string]any, key string) *int64 {
+	id, ok := attrs[key].(int64)
+	if !ok {
+		id, ok = jsonInt64(attrs[key])
+	}
+	if !ok || id <= 0 {
+		return nil
+	}
+	return &id
 }
 
 func cloneAttrsMap(src map[string]any) map[string]any {
@@ -142,24 +169,20 @@ func stampNewSymbolProvenance(sym *re.Symbol, analysisID int64, fallbackSource s
 		if attrString(attrs, "pseudocode_source") == "" && src != "" {
 			attrs["pseudocode_source"] = src
 		}
-		if analysisID > 0 {
-			attrs["pseudocode_analysis_id"] = analysisID
-		}
+		setSymbolRun(attrs, pseudocodeRunKey, &analysisID)
 	} else {
 		clearPseudocodeOwnedAttrs(attrs)
 		delete(attrs, "pseudocode_source")
-		delete(attrs, "pseudocode_analysis_id")
+		delete(attrs, pseudocodeRunKey)
 	}
 	if strings.TrimSpace(sym.Disasm) != "" {
 		if attrString(attrs, "disasm_source") == "" && src != "" {
 			attrs["disasm_source"] = src
 		}
-		if analysisID > 0 {
-			attrs["disasm_analysis_id"] = analysisID
-		}
+		setSymbolRun(attrs, disasmRunKey, &analysisID)
 	} else {
 		delete(attrs, "disasm_source")
-		delete(attrs, "disasm_analysis_id")
+		delete(attrs, disasmRunKey)
 	}
 	if strings.TrimSpace(sym.Signature) != "" && attrString(attrs, "signature_source") == "" && src != "" {
 		attrs["signature_source"] = src
@@ -262,12 +285,7 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 			attrs["pseudocode_source"] = incSrc
 			out.Source = incSrc
 		}
-		if incomingAnalysisID > 0 {
-			out.AnalysisID = &incomingAnalysisID
-			attrs["pseudocode_analysis_id"] = incomingAnalysisID
-		} else {
-			delete(attrs, "pseudocode_analysis_id")
-		}
+		out.AnalysisID = setSymbolRun(attrs, pseudocodeRunKey, &incomingAnalysisID)
 		if incConf != "" {
 			out.Confidence = incConf
 		}
@@ -281,17 +299,13 @@ func mergeSharedSymbol(base re.Symbol, incoming re.Symbol, incomingAnalysisID in
 		if incSrc != "" {
 			attrs["disasm_source"] = incSrc
 		}
-		if incomingAnalysisID > 0 {
-			attrs["disasm_analysis_id"] = incomingAnalysisID
-		}
+		run := setSymbolRun(attrs, disasmRunKey, &incomingAnalysisID)
 		// Only let a disasm-only update become primary source when no pseudocode exists.
 		if !hasIncPseudo && basePseudo == "" {
 			if incSrc != "" {
 				out.Source = incSrc
 			}
-			if incomingAnalysisID > 0 {
-				out.AnalysisID = &incomingAnalysisID
-			}
+			out.AnalysisID = run
 			if incConf != "" {
 				out.Confidence = incConf
 			}
@@ -413,6 +427,7 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 		out.Pseudocode = utf8Clean(incoming.Pseudocode)
 		clearPseudocodeOwnedAttrs(attrs)
 		copyNonManagedAttrs(attrs, incoming.Attrs, false)
+		setSymbolRun(attrs, pseudocodeRunKey, incoming.AnalysisID)
 		if incSrc != "" {
 			attrs["pseudocode_source"] = incSrc
 			out.Source = incSrc
@@ -424,6 +439,7 @@ func mergeTaskOverrideSymbol(existing re.Symbol, hasExisting bool, incoming re.S
 
 	if hasIncDisasm {
 		out.Disasm = utf8Clean(incoming.Disasm)
+		setSymbolRun(attrs, disasmRunKey, incoming.AnalysisID)
 		if !hasIncPseudo {
 			copyNonManagedAttrs(attrs, incoming.Attrs, true)
 		}
@@ -566,7 +582,7 @@ func mergeReadSymbolWithOverride(base re.Symbol, hasBase bool, ov re.Symbol, has
 		// (e.g. stale baseline kuna_warnings) and apply the override's own attrs.
 		clearPseudocodeOwnedAttrs(attrs)
 		copyNonManagedAttrs(attrs, ov.Attrs, false)
-		delete(attrs, "pseudocode_analysis_id")
+		out.AnalysisID = setSymbolRun(attrs, pseudocodeRunKey, symbolRun(ov.Attrs, pseudocodeRunKey))
 		if ovPseudoSrc != "" {
 			attrs["pseudocode_source"] = ovPseudoSrc
 			out.Source = ovPseudoSrc
@@ -581,11 +597,12 @@ func mergeReadSymbolWithOverride(base re.Symbol, hasBase bool, ov re.Symbol, has
 		if ovPseudo == "" {
 			copyNonManagedAttrs(attrs, ov.Attrs, true)
 		}
-		delete(attrs, "disasm_analysis_id")
+		run := setSymbolRun(attrs, disasmRunKey, symbolRun(ov.Attrs, disasmRunKey))
 		if ovDisasmSrc != "" {
 			attrs["disasm_source"] = ovDisasmSrc
 		}
 		if ovPseudo == "" && basePseudo == "" {
+			out.AnalysisID = run
 			if ovDisasmSrc != "" {
 				out.Source = ovDisasmSrc
 			}
@@ -625,6 +642,7 @@ func normalizeReadSymbolProvenance(sym *re.Symbol) {
 	}
 	attrs := cloneAttrsMap(sym.Attrs)
 	if strings.TrimSpace(sym.Pseudocode) != "" {
+		sym.AnalysisID = symbolRun(attrs, pseudocodeRunKey)
 		if src := effectivePseudocodeSource(*sym); src != "" {
 			attrs["pseudocode_source"] = src
 			sym.Source = src
@@ -632,8 +650,12 @@ func normalizeReadSymbolProvenance(sym *re.Symbol) {
 	} else {
 		clearPseudocodeOwnedAttrs(attrs)
 		delete(attrs, "pseudocode_source")
+		delete(attrs, pseudocodeRunKey)
 	}
 	if strings.TrimSpace(sym.Disasm) != "" {
+		if strings.TrimSpace(sym.Pseudocode) == "" {
+			sym.AnalysisID = symbolRun(attrs, disasmRunKey)
+		}
 		if src := effectiveDisasmSource(*sym); src != "" {
 			attrs["disasm_source"] = src
 			if strings.TrimSpace(sym.Pseudocode) == "" {
@@ -642,6 +664,7 @@ func normalizeReadSymbolProvenance(sym *re.Symbol) {
 		}
 	} else {
 		delete(attrs, "disasm_source")
+		delete(attrs, disasmRunKey)
 	}
 	if strings.TrimSpace(sym.Signature) != "" {
 		if src := effectiveSignatureSource(*sym); src != "" {
@@ -682,22 +705,12 @@ func unmarshalSymbolAttrs(raw []byte) map[string]any {
 	return m
 }
 
-type sqlTxQuerier interface {
-	Exec(query string, args ...any) (sql.Result, error)
-	QueryRow(query string, args ...any) *sql.Row
-}
-
-func upsertTaskSymbolOverrideTx(tx sqlTxQuerier, taskID, artifactID int64, sym re.Symbol, fallbackSource string) error {
-	if taskID <= 0 || artifactID <= 0 || sym.VA == nil {
-		return errors.New("invalid task_id, artifact_id, or nil VA")
-	}
-	va := *sym.VA
+func lockTaskSymbolOverride(tx *sql.Tx, taskID, artifactID int64, va uint64) (re.Symbol, error) {
 	var (
-		existing       re.Symbol
-		hasExisting    bool
-		rva, foff      sql.NullInt64
-		sz             int64
-		attrsRaw       []byte
+		existing  re.Symbol
+		rva, foff sql.NullInt64
+		sz        int64
+		attrsRaw  []byte
 	)
 	err := tx.QueryRow(`
 SELECT kind, name, demangled_name, section, rva, file_offset, size,
@@ -709,47 +722,69 @@ FOR UPDATE`, taskID, artifactID, int64(va)).Scan(
 		&rva, &foff, &sz, &existing.Pseudocode, &existing.Disasm, &existing.Signature,
 		&existing.Confidence, &existing.Source, &attrsRaw,
 	)
-	if err == nil {
-		hasExisting = true
-		existing.VA = &va
-		existing.RVA = nullInt64ToUint64Ptr(rva)
-		existing.FileOffset = nullInt64ToUint64Ptr(foff)
-		if sz > 0 {
-			existing.Size = uint64(sz)
-		}
-		existing.Attrs = unmarshalSymbolAttrs(attrsRaw)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
+	if err != nil {
+		return re.Symbol{}, err
 	}
+	existing.VA = &va
+	existing.RVA = nullInt64ToUint64Ptr(rva)
+	existing.FileOffset = nullInt64ToUint64Ptr(foff)
+	if sz > 0 {
+		existing.Size = uint64(sz)
+	}
+	existing.Attrs = unmarshalSymbolAttrs(attrsRaw)
+	return existing, nil
+}
 
-	merged := mergeTaskOverrideSymbol(existing, hasExisting, sym, fallbackSource)
-	_, err = tx.Exec(`
+func upsertTaskSymbolOverrideTx(tx *sql.Tx, taskID, artifactID int64, sym re.Symbol, fallbackSource string) error {
+	if taskID <= 0 || artifactID <= 0 || sym.VA == nil {
+		return errors.New("invalid task_id, artifact_id, or nil VA")
+	}
+	const insert = `
 INSERT INTO re_task_symbol_overrides(
     task_id, artifact_id, va, kind, name, demangled_name, section,
     rva, file_offset, size, pseudocode, disasm, signature, confidence, source, attrs
 )
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
-    kind           = EXCLUDED.kind,
-    name           = EXCLUDED.name,
-    demangled_name = EXCLUDED.demangled_name,
-    section        = EXCLUDED.section,
-    rva            = EXCLUDED.rva,
-    file_offset    = EXCLUDED.file_offset,
-    size           = EXCLUDED.size,
-    pseudocode     = EXCLUDED.pseudocode,
-    disasm         = EXCLUDED.disasm,
-    signature      = EXCLUDED.signature,
-    confidence     = EXCLUDED.confidence,
-    source         = EXCLUDED.source,
-    attrs          = EXCLUDED.attrs`,
-		taskID, artifactID, int64(va),
-		utf8Clean(merged.Kind), utf8Clean(merged.Name), utf8Clean(merged.DemangledName), utf8Clean(merged.Section),
-		uint64PtrToNullInt64(merged.RVA), uint64PtrToNullInt64(merged.FileOffset), int64(merged.Size),
-		utf8Clean(merged.Pseudocode), utf8Clean(merged.Disasm), utf8Clean(merged.Signature),
-		utf8Clean(merged.Confidence), utf8Clean(merged.Source), marshalSymbolAttrs(merged.Attrs),
-	)
-	return err
+ON CONFLICT (task_id, artifact_id, va) DO NOTHING`
+	const update = `
+UPDATE re_task_symbol_overrides SET
+    kind=$4, name=$5, demangled_name=$6, section=$7, rva=$8, file_offset=$9,
+    size=$10, pseudocode=$11, disasm=$12, signature=$13, confidence=$14, source=$15, attrs=$16
+WHERE task_id=$1 AND artifact_id=$2 AND va=$3`
+
+	// FOR UPDATE cannot lock a missing key. On a concurrent first insert, fetch
+	// the winner in a new READ COMMITTED statement and merge the original edit again.
+	for {
+		existing, err := lockTaskSymbolOverride(tx, taskID, artifactID, *sym.VA)
+		hasExisting := err == nil
+		query := update
+		if errors.Is(err, sql.ErrNoRows) {
+			query = insert
+		} else if err != nil {
+			return err
+		}
+		merged := mergeTaskOverrideSymbol(existing, hasExisting, sym, fallbackSource)
+		result, err := tx.Exec(query,
+			taskID, artifactID, int64(*sym.VA),
+			utf8Clean(merged.Kind), utf8Clean(merged.Name), utf8Clean(merged.DemangledName), utf8Clean(merged.Section),
+			uint64PtrToNullInt64(merged.RVA), uint64PtrToNullInt64(merged.FileOffset), int64(merged.Size),
+			utf8Clean(merged.Pseudocode), utf8Clean(merged.Disasm), utf8Clean(merged.Signature),
+			utf8Clean(merged.Confidence), utf8Clean(merged.Source), marshalSymbolAttrs(merged.Attrs),
+		)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 1 {
+			return nil
+		}
+		if hasExisting {
+			return errors.New("locked symbol override was not updated")
+		}
+	}
 }
 
 // scanMergedRESymbol reads a paired (baseline re_symbols, optional task override)
@@ -757,18 +792,18 @@ ON CONFLICT (task_id, artifact_id, va) DO UPDATE SET
 // the canonical provenance overlay.
 func scanMergedRESymbol(row interface{ Scan(...any) error }) (re.Symbol, error) {
 	var (
-		hasBase, hasOv                bool
-		base, ov                      re.Symbol
-		bAnID                         sql.NullInt64
-		bVA, bRVA, bFoff              sql.NullInt64
-		bSz                           int64
-		bAttrsRaw                     []byte
-		oVA, oRVA, oFoff              sql.NullInt64
-		oSz                           int64
-		oAttrsRaw                     []byte
-		oKind, oName, oDemangled      string
-		oSection, oPseudo, oDisasm    string
-		oSig, oConf, oSource          string
+		hasBase, hasOv             bool
+		base, ov                   re.Symbol
+		bAnID                      sql.NullInt64
+		bVA, bRVA, bFoff           sql.NullInt64
+		bSz                        int64
+		bAttrsRaw                  []byte
+		oVA, oRVA, oFoff           sql.NullInt64
+		oSz                        int64
+		oAttrsRaw                  []byte
+		oKind, oName, oDemangled   string
+		oSection, oPseudo, oDisasm string
+		oSig, oConf, oSource       string
 	)
 	err := row.Scan(
 		&hasBase, &base.ID, &base.ArtifactID, &bAnID, &base.Kind, &base.Name, &base.DemangledName, &base.Section,
