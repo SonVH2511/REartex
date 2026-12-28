@@ -42,12 +42,11 @@ The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/example
 
 ## Latest Release
 
-**v1.6.3** · 24 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.6.3)
+**v1.6.4** · 28 December 2026 · [Release notes & binaries](https://github.com/SonVH2511/REartex/releases/tag/v1.6.4)
 
-- **Skill-driven custom Report Flow artwork (`POST /re/report-flow/image`)**: Replaced rigid JSON box-filling as the primary client diagram path with agent-authored 1920×1080 SVG/PNG diagrams following [malware-report-flow](skills/malware-report-flow/SKILL.md). Added XML-sanitized custom SVG storage, lossless PNG pass-through, `re_upload_report_flow_image` / MCP `reartex_upload_report_flow_image`, an **Upload Flow (SVG/PNG)** button + `Custom Artwork` badge in the Report Flow tab, and verbatim preservation across Web UI preview, ZIP bundles, and Word `.docx` exports.
-- **Read-only GitHub update checker**: Added passive release/tag checking (`GET /api/update-check`), a manual **Check now** dialog in the workspace header, and a toggle under **System → Settings**. REartex never auto-downloads or executes updates.
-- **Overlay symbol IDs & `/analyze` conflict guard**: Accepted negative task-overlay symbol IDs (`symbol_id < 0`) across server, MCP, and agent endpoints, and rejected mismatched `/analyze` job retries with HTTP `409 Conflict`.
-- **Includes all v1.6.2, v1.6.1 & v1.6.0 highlights**: Async `/analyze` jobs with per-artifact dedup lock, unique surrogate IDs for task-overlay symbols (Migration `0031`), print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, lean read-only Functions & annotations reviewer, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, and multi-provider symbol provenance.
+- **Restored interactive CFG graph & full Functions & annotations views**: Brought back the interactive Control Flow Graph (draggable blocks, complexity/CFF overview, CFG/CFG-Overview PoC capture) alongside split `Pseudocode` / `ASM` / `Linear` views, `G` jump, `Tab`/`F5` sync, Xrefs, direct annotation editing, and lazy disassembly hydration.
+- **Bug fixes & i18n polish**: Fixed Report Flow custom-artwork preservation and revision conflict guards, task-overlay annotation coordinates, transitive TI source deletion checks, artifact parent lineage & same-VA symbol merging/provenance, `/analyze` cancel/concurrency handling, desktop Back-button splash recovery, and completed Turkish (`tr`) and Simplified Chinese (`zh-CN`) UI translations.
+- **Includes all v1.6.3–v1.6.0 highlights**: Skill-driven custom Report Flow artwork (`POST /re/report-flow/image`), read-only GitHub update checker, async `/analyze` jobs with per-artifact dedup lock, unique overlay symbol IDs, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, and multi-provider symbol provenance.
 
 ## Roadmap
 
