@@ -4,8 +4,8 @@
 
 # REartex
 
-**A self-hosted Cyber Threat Intelligence (CTI) & Reverse Engineering workspace for analysts and AI agents.**<br>
-Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core into a unified platform for Threat Intelligence teams — shipping reverse engineering, malware analysis, and evidence-backed reporting today, with campaign hunting, expanded OSINT pivoting, and vulnerability research on the [roadmap](#roadmap).
+**A self-hosted Reverse Engineering, CTF & Malware Analysis workspace for analysts and AI agents.**<br>
+Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core — shipping curated RE/CTF prompts & skills, solver workflows, binary/malware analysis, and evidence-backed reporting today, with broader CTI capabilities planned on the [roadmap](#roadmap).
 
 **[How I built REartex ↗](https://sonvh2511.github.io/post/?slug=blog4)** (Vietnamese)
 
@@ -22,9 +22,10 @@ Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core int
 
 | In the workspace | What you can do |
 | --- | --- |
+| [RE & CTF skills & solvers](#solver-results) | Guide AI agents with bundled RE/CTF prompts & playbooks (methodology, custom VMs, packers, crypto/Z3/GF(2)/lattice solvers) and checkpointed background solver jobs. |
 | [Binary analysis](#binary-topology) | Follow a call across files, read pseudocode beside the function graph and annotate the instructions behind a finding. |
 | [Malware analysis](#malware-report-workbench) | Map behavior across stages, review indicators and C2 commands, and capture the code that supports each conclusion. |
-| [Threat intelligence](#malware-analysis-and-threat-intelligence) | Trace claims to original sources, check indicators against public records and count independent observations. |
+| [Intel & IOC lookups](#malware-analysis-and-threat-intelligence) | Trace claims to original sources, check indicators against public records and count independent observations. |
 | [Reporting](#client-report) | Edit a report in English or Vietnamese, review figures and export a Word document or a Markdown bundle. |
 | [Investigation review](#analysis-coverage) | Find gaps in the evidence and see which questions led to each finding. |
 | [Agent handoff](#agent-handoff) | Continue a saved investigation with the built-in workers, an external MCP client or the CLI. |
@@ -55,7 +56,7 @@ The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/example
 > [!NOTE]
 > **Planned — not yet implemented:** The capabilities listed below represent future direction and are **not available in current releases yet**. See [Features](#features) and [Latest Release](#latest-release) for everything implemented and usable today.
 
-REartex started with deep single-sample reverse engineering and malware reporting, and is expanding beyond RE into a broader **Threat Intelligence (TI) team workspace** — connecting reverse engineers, CTI analysts, threat hunters, and vulnerability researchers in one evidence-backed platform.
+REartex started with curated prompts & skills for CTF and reverse engineering, binary analysis, and malware reporting — and plans to expand toward broader **Cyber Threat Intelligence (CTI)** workflows in future releases.
 
 | Planned area | Status | What we are building toward |
 | --- | --- | --- |
