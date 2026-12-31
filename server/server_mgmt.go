@@ -128,10 +128,12 @@ func (b *bodyLimitWriter) Unwrap() http.ResponseWriter { return b.ResponseWriter
 
 // limitRequestBody caps a non-multipart body at decodeMaxBytes and passes the
 // real ResponseWriter into MaxBytesReader. A handler that then answers 400 for
-// that read is rewritten to 413.
+// that read is rewritten to 413. Raw binary uploads to /api/re/artifacts/upload
+// are exempt here because reUploadArtifact installs its own limit using
+// re.EffectiveMaxArtifactBytes() (up to 512 MiB).
 func limitRequestBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Body == nil || r.Body == http.NoBody || isMultipart(r) {
+		if r.Body == nil || r.Body == http.NoBody || isMultipart(r) || isRawArtifactUpload(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -139,6 +141,10 @@ func limitRequestBody(next http.Handler) http.Handler {
 		r.Body = body
 		next.ServeHTTP(&bodyLimitWriter{ResponseWriter: w, tooLarge: func() bool { return body.tooLarge }}, r)
 	})
+}
+
+func isRawArtifactUpload(r *http.Request) bool {
+	return r != nil && r.Method == http.MethodPost && r.URL != nil && r.URL.Path == "/api/re/artifacts/upload"
 }
 
 func isMultipart(r *http.Request) bool {

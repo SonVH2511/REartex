@@ -26,6 +26,8 @@
   "Save icon": "Simgeyi kaydet",
   "Loading pseudocode…": "Sözde kod yükleniyor…",
   "Hide to system tray": "Sistem tepsisine gizle",
+  "External Agent Active": "Harici Ajan Aktif",
+  "Internal auto-engine is paused while an external agent or solver job is actively driving this task.": "Dahili otomatik motor duraklatıldı; bu görevi şu anda harici bir ajan veya çözücü iş yürütüyor.",
   "Function inventory": "İşlev envanteri",
   "Active intents": "Etkin niyetler",
   "Activities": "Etkinlikler",

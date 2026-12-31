@@ -1271,7 +1271,19 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusBadge domain="task" value={task.status} dot />
+          {task.paused && !["done", "failed", "timeout"].includes(task.status) && task.external_brain_active && (
+            <Badge
+              variant="outline"
+              className="gap-1 border-blue-500/30 bg-blue-500/10 px-1.5 py-0 text-[10px] font-medium text-blue-600 dark:text-blue-400"
+              title={t("Internal auto-engine is paused while an external agent or solver job is actively driving this task.")}
+            >
+              <span className="size-1.5 animate-pulse rounded-full bg-blue-500" />
+              {t("External Agent Active")}
+            </Badge>
+          )}
+        </div>
       </TableCell>
       <TableCell className="text-muted-foreground text-center text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (

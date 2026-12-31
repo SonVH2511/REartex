@@ -462,7 +462,8 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 				"fact_type":   oaEnum("Fact classification (default observation)", []string{"observation", "math_model", "dead_end", "hypothesis", "milestone"}, "observation"),
 				"source":      oaEnum("Evidence source (default tool_output)", []string{"tool_output", "operator_input", "inference", "target_response"}, "tool_output"),
 				"confidence":  oaEnum("Confidence level (default observed)", []string{"observed", "derived", "inferred"}, "observed"),
-				"activity_id": oaInt("Pass activity_id from /re/solve or /analyze for backend_executed provenance", 2108),
+				"activity_id":            oaInt("Pass activity_id from /re/solve or /analyze for backend_executed provenance", 2108),
+				"provenance_activity_id": oaInt("Accepted alias of activity_id (matching /brain/handoff output); conflicts with activity_id return HTTP 400", 2108),
 				"summary":     oaStr("Concise factual summary", "Verified artifact length is 16 bytes"),
 				"detail":      oaStr("Optional extended detail"),
 				"evidence":    oaStr("Optional verbatim output lines", "len=16 sha256=..."),
@@ -630,7 +631,7 @@ func brainAPICatalog() []brainAPIEndpointDoc {
 			Group:          "Backend Python Solver & Async Jobs",
 			Method:         "GET",
 			Path:           "/api/tasks/{id}/re/solve/jobs",
-			Summary:        "List async solver jobs (or GET /api/tasks/{id}/re/solve/jobs/{jid} for one job's live status, checkpoint preview & activity_id)",
+			Summary:        "List async solver jobs (or GET /api/tasks/{id}/re/solve/jobs/{jid} for one job's live status, stdout_tail, checkpoint preview & result_activity_id)",
 			QueryParams:    []string{"limit=20"},
 			ResponseStatus: "200",
 			ResponseSchema: oaObj(map[string]any{

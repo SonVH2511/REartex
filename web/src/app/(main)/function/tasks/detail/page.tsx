@@ -402,6 +402,7 @@ function TaskDetailInner() {
           base.goals_met = at.goals_met;
           base.engine_mode = s?.engine_mode ?? at.engine_mode;
           base.paused = at.paused;
+          base.external_brain_active = at.external_brain_active ?? s?.external_brain_active ?? base.external_brain_active;
         }
         setTask(base);
         setPaused(at?.paused ?? base.paused ?? false);
@@ -539,6 +540,22 @@ function TaskDetailInner() {
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {!terminal && paused && task.external_brain_active && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant="outline"
+                  className="gap-1.5 border-blue-500/30 bg-blue-500/10 font-medium text-blue-600 dark:text-blue-400"
+                >
+                  <span className="size-1.5 animate-pulse rounded-full bg-blue-500" />
+                  {t("External Agent Active")}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                {t("Internal auto-engine is paused while an external agent or solver job is actively driving this task.")}
+              </TooltipContent>
+            </Tooltip>
+          )}
           {canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>

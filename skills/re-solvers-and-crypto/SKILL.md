@@ -21,11 +21,17 @@ Never invert a cipher or constraint system in your head, and never feed standard
 
 ## 1. Primitive Recognition & Exact Bit-Width Inversion
 
-Before reading 500 lines of loop assembly, scan artifact bytes for standard magic constants (`references/crypto-fingerprints-and-inversion.md`). Before writing an inverse in `re_python_solve`, audit four assembly traps:
+Before reading 500 lines of loop assembly, scan artifact bytes for standard magic constants (`references/crypto-fingerprints-and-inversion.md`). Before writing an inverse in `re_python_solve`, audit five assembly traps:
 1. **Reverse composition order** (undo last-to-first).
 2. **Non-coprime modular multipliers** (`y = (a*x + b) mod 2^k` with `gcd(a, 2^k) = g > 1` yields `g` candidates per byte — keep all `g` for neighbor constraints; see `references/crypto-fingerprints-and-inversion.md`).
 3. **Sign-extension vs zero-extension** (`movsx` / signed `char` vs `movzx` / 32-bit zero-extending writes).
 4. **Loop-boundary carry** (autokey/CFB using plaintext vs CBC using ciphertext).
+5. **Lazy Barrett / non-canonical modular reduction (`[0, 2*P)`)**: obfuscated modular arithmetic (especially mod prime `P`) frequently omits the final conditional subtraction, leaving outputs in `[0, 2*P)` rather than `[0, P)` — always test `(got - pred) % P == 0` and allow `+P` slack before blaming your model.
+
+### Pre-Brute-Force & Native-Seed Gate (Before Any Search `> 2^24`)
+Downstream `SHA-256` / `ChaCha20` tags or `2,000..6,500` loop rounds are usually an **anti-brute-force wall**, not proof of one-wayness. Before running any search `> 2^24`:
+1. **Audit for designed invertibility**: check epilogues for **branchless zero-checks** (`err = A | (B ^ CONST)`, adding `C * err` into output -> solve `err == 0`) and round bodies for invertible algebra (`| 1` odd masks, `2*x^2 + odd*(x+1)` 2-adic Hensel/Newton bijections, unbalanced Feistel leaving top/bottom bits intact, or smooth-totient prime modexp for Pohlig-Hellman).
+2. **Verify OS/API seeds natively**: when seeds come from nontrivial Win32/OS API chains (`InitOnceExecuteOnce`, `LCMapStringEx`, `FlsAlloc`, `FormatMessageW`), verify them with a tiny standalone native C mirror of **only those OS APIs** (never executing the target binary). **Never call `mu.emu_start()` recursively inside a Unicorn hook** — nested emulation silently corrupts CPU/callback state.
 
 ---
 
@@ -67,7 +73,7 @@ State which input variables define a distinct answer (blocking only those leaves
 
 ## 4B. Auto-Promoted Solver Runs & Atomic Checkpoints
 
-`run-solve` (`POST /api/tasks/{id}/re/solve`) waits up to `wait_seconds` (default 30s). With `auto_promote`, a still-running job returns HTTP `202` + `job_id` and continues within `timeout_seconds` (default 600s; capped at 180s without promotion). Poll `job-status` for the actual result; `job-resume` starts a new run from the saved checkpoint directory. Use atomic same-directory replacement, include an input digest/seed guard, and verify resume equivalence against a continuous run before long sweeps. Runnable example: [references/checkpoint-example.md](references/checkpoint-example.md).
+`run-solve` (`POST /api/tasks/{id}/re/solve`) waits up to `wait_seconds` (default 30s). With `auto_promote`, a still-running job returns HTTP `202` + `job_id` and continues within `timeout_seconds` (default 600s; capped at 180s without promotion). Poll `job-status` (`stdout_tail`, `result_activity_id`) for the actual result; `job-resume` starts a new run from the saved checkpoint directory. For multi-stage Unicorn E2E verifications (positive + negative controls), split them into **parallel** async jobs with explicit `timeout_seconds >= 1200` rather than running everything serially in one 600s job. Use atomic same-directory replacement, include an input digest/seed guard, and verify resume equivalence against a continuous run before long sweeps. Runnable example: [references/checkpoint-example.md](references/checkpoint-example.md).
 
 ---
 

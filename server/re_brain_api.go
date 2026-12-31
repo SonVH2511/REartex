@@ -551,23 +551,31 @@ func (s *Server) brainRecordFact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		IntentID   int64           `json:"intent_id"`
-		FactType   string          `json:"fact_type"` // observation | math_model | dead_end | hypothesis | milestone
-		Summary    string          `json:"summary"`
-		Detail     string          `json:"detail"`
-		Evidence   string          `json:"evidence"`
-		Source     string          `json:"source"`     // tool_output | operator_input | inference | target_response
-		Confidence string          `json:"confidence"` // observed | derived | inferred
-		ActivityID int64           `json:"activity_id"`
-		AssetIDs   []int64         `json:"asset_ids"`
-		Worker     string          `json:"worker"`
-		Structured json.RawMessage `json:"structured"` // optional machine-readable JSON (math model, params, test vectors, equation)
-		Scope      json.RawMessage `json:"scope"`      // optional exact tested bounds/variants for dead_end or bounded claims
-		ModelRef   string          `json:"model_ref"`  // optional artifact/fact reference for reproducible verifier/checkpoint
+		IntentID             int64           `json:"intent_id"`
+		FactType             string          `json:"fact_type"` // observation | math_model | dead_end | hypothesis | milestone
+		Summary              string          `json:"summary"`
+		Detail               string          `json:"detail"`
+		Evidence             string          `json:"evidence"`
+		Source               string          `json:"source"`     // tool_output | operator_input | inference | target_response
+		Confidence           string          `json:"confidence"` // observed | derived | inferred
+		ActivityID           int64           `json:"activity_id"`
+		ProvenanceActivityID int64           `json:"provenance_activity_id"` // alias of activity_id matching handoff output
+		AssetIDs             []int64         `json:"asset_ids"`
+		Worker               string          `json:"worker"`
+		Structured           json.RawMessage `json:"structured"` // optional machine-readable JSON (math model, params, test vectors, equation)
+		Scope                json.RawMessage `json:"scope"`      // optional exact tested bounds/variants for dead_end or bounded claims
+		ModelRef             string          `json:"model_ref"`  // optional artifact/fact reference for reproducible verifier/checkpoint
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return
+	}
+	if req.ActivityID > 0 && req.ProvenanceActivityID > 0 && req.ActivityID != req.ProvenanceActivityID {
+		writeErr(w, http.StatusBadRequest, "conflicting activity_id and provenance_activity_id")
+		return
+	}
+	if req.ActivityID == 0 && req.ProvenanceActivityID > 0 {
+		req.ActivityID = req.ProvenanceActivityID
 	}
 	factType := strings.ToLower(strings.TrimSpace(req.FactType))
 	switch factType {

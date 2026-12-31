@@ -1907,11 +1907,12 @@ type FindingSeverityCounts struct{ Critical, High, Medium, Low int }
 
 // TaskListMetrics contains the aggregates rendered in task lists.
 type TaskListMetrics struct {
-	Tokens         TokenUsage
-	LastActivity   int64
-	Goals          GoalCounts
-	RunningIntents int                   // number of rows with kind='intent' and state='running', i.e. the number of running Workers
-	Findings       FindingSeverityCounts // this task's vulnerability count in the findings table (bucketed by severity)
+	Tokens                 TokenUsage
+	LastActivity           int64
+	Goals                  GoalCounts
+	RunningIntents         int                   // number of rows with kind='intent' and state='running', i.e. the number of running Workers
+	RunningExternalIntents int                   // running intents owned by an external brain/MCP worker
+	Findings               FindingSeverityCounts // this task's vulnerability count in the findings table (bucketed by severity)
 }
 
 // taskListMetricsQuery is the select shared by TaskListMetricsAll and
@@ -1930,6 +1931,7 @@ const taskListMetricsQuery = `
 		       COALESCE(goal_metrics.total,0),
 		       COALESCE(goal_metrics.met,0),
 		       COALESCE(intent_metrics.running,0),
+		       COALESCE(intent_metrics.running_external,0),
 		       COALESCE(finding_metrics.critical,0),
 		       COALESCE(finding_metrics.high,0),
 		       COALESCE(finding_metrics.medium,0),
@@ -1957,7 +1959,8 @@ const taskListMetricsQuery = `
 			WHERE exploration_id=task.exploration_id AND kind='goal'
 		) goal_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS running
+			SELECT COUNT(*) AS running,
+			       COUNT(*) FILTER (WHERE origin='external-brain' OR COALESCE(payload->>'external_brain', '')='true') AS running_external
 			FROM exploration_nodes
 			WHERE exploration_id=task.exploration_id AND kind='intent' AND state='running'
 		) intent_metrics ON true
@@ -1985,6 +1988,7 @@ func scanTaskListMetrics(row interface{ Scan(...any) error }) (int64, TaskListMe
 		&metrics.Goals.Total,
 		&metrics.Goals.Met,
 		&metrics.RunningIntents,
+		&metrics.RunningExternalIntents,
 		&metrics.Findings.Critical,
 		&metrics.Findings.High,
 		&metrics.Findings.Medium,

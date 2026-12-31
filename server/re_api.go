@@ -1053,12 +1053,30 @@ func (s *Server) reImportArtifactAnalysis(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if rec != nil {
-		rec.Warnings = buildAnalysisImportWarnings(bundle)
+		var checkVAs []uint64
+		for _, sym := range bundle.Symbols {
+			kind := strings.ToLower(strings.TrimSpace(sym.Kind))
+			if kind != "" && kind != "function" {
+				continue
+			}
+			if sym.VA != nil && strings.TrimSpace(sym.Disasm) == "" && strings.TrimSpace(sym.Pseudocode) == "" {
+				checkVAs = append(checkVAs, *sym.VA)
+			}
+		}
+		var existingCodeVAs map[uint64]bool
+		if len(checkVAs) > 0 {
+			existingCodeVAs, _ = pg.ExistingCodeSymbolVAs(taskID, aid, checkVAs)
+		}
+		rec.Warnings = buildAnalysisImportWarningsWithExisting(bundle, existingCodeVAs)
 	}
 	writeJSON(w, http.StatusCreated, rec)
 }
 
 func buildAnalysisImportWarnings(bundle *re.ImportedAnalysisBundle) []string {
+	return buildAnalysisImportWarningsWithExisting(bundle, nil)
+}
+
+func buildAnalysisImportWarningsWithExisting(bundle *re.ImportedAnalysisBundle, existingCodeVAs map[uint64]bool) []string {
 	if bundle == nil {
 		return nil
 	}
@@ -1072,7 +1090,9 @@ func buildAnalysisImportWarnings(bundle *re.ImportedAnalysisBundle) []string {
 		if sym.Size == 0 {
 			zeroSizeCount++
 		}
-		if strings.TrimSpace(sym.Disasm) == "" && strings.TrimSpace(sym.Pseudocode) == "" {
+		hasInlineCode := strings.TrimSpace(sym.Disasm) != "" || strings.TrimSpace(sym.Pseudocode) != ""
+		hasExistingCode := sym.VA != nil && existingCodeVAs != nil && existingCodeVAs[*sym.VA]
+		if !hasInlineCode && !hasExistingCode {
 			noCodeCount++
 		}
 	}

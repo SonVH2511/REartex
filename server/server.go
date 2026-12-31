@@ -1191,9 +1191,13 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	// per-task running state + heartbeat (distinct from "LLM configured").
 	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
 	inFlight := 0
+	inFlightExternal := 0
 	for _, in := range intents {
 		if in.State == "running" {
 			inFlight++
+			if isExternalBrainIntentNode(in) {
+				inFlightExternal++
+			}
 		}
 	}
 	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
@@ -1223,17 +1227,21 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	}
 	out["engine_mode"] = engineMode
 
+	extActive := s.isExternalBrainActiveForTask(t, inFlightExternal)
+	out["external_brain_active"] = extActive
+
 	out["active_task"] = map[string]any{
 		"id": t.ID, "description": t.Description, "goal": t.Goal,
-		"running":       running,
-		"paused":        paused,
-		"engine_mode":   engineMode,
-		"in_flight":     inFlight,
-		"llm_in_flight": activeCalls,
-		"last_activity": last,
-		"stalled":       stalled,
-		"goals_total":   len(goals),
-		"goals_met":     goalsMet,
+		"running":               running,
+		"paused":                paused,
+		"external_brain_active": extActive,
+		"engine_mode":           engineMode,
+		"in_flight":             inFlight,
+		"llm_in_flight":         activeCalls,
+		"last_activity":         last,
+		"stalled":               stalled,
+		"goals_total":           len(goals),
+		"goals_met":             goalsMet,
 	}
 	writeJSON(w, 200, out)
 }
@@ -1281,12 +1289,43 @@ func (s *Server) applyTaskMetrics(dto *TaskDTO, t *Task, metric db.TaskListMetri
 	dto.GoalsTotal = metric.Goals.Total
 	dto.GoalsMet = metric.Goals.Met
 	dto.InFlight = metric.RunningIntents
+	dto.ExternalBrainActive = s.isExternalBrainActiveForTask(t, metric.RunningExternalIntents)
 	dto.Findings = FindingSeverityDTO{
 		Critical: metric.Findings.Critical,
 		High:     metric.Findings.High,
 		Medium:   metric.Findings.Medium,
 		Low:      metric.Findings.Low,
 	}
+}
+
+func isExternalBrainIntentNode(n *db.Node) bool {
+	if n == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(n.Origin), "external-brain") {
+		return true
+	}
+	var p struct {
+		ExternalBrain bool `json:"external_brain"`
+	}
+	if len(n.Payload) > 0 && json.Unmarshal(n.Payload, &p) == nil && p.ExternalBrain {
+		return true
+	}
+	return false
+}
+
+func (s *Server) isExternalBrainActiveForTask(t *Task, runningExternalIntents int) bool {
+	if t == nil {
+		return false
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if isTerminalStatus(lifecycle.Status) {
+		return false
+	}
+	if t.hasActiveExternalBrain() || s.taskHasRunningSolverJob(t.ID) {
+		return true
+	}
+	return runningExternalIntents > 0
 }
 
 func (s *Server) resolvedTaskStatus(t *Task) string {

@@ -145,6 +145,15 @@ def main() -> int:
     p_find.add_argument("--summary", required=True)
     p_find.add_argument("--evidence", default="")
     p_find.add_argument("--worker", default="external-brain")
+    p_find.add_argument("--bind-artifact", type=int, default=0, help="Artifact ID to bind to this finding (required for RE goal proofs)")
+    p_find.add_argument("--va", default="", help="Virtual address for --bind-artifact (hex string e.g. 0x140001580 or uint64)")
+    p_find.add_argument("--rva", default="", help="Optional RVA for --bind-artifact")
+    p_find.add_argument("--file-offset", default="", help="Optional file offset for --bind-artifact")
+    p_find.add_argument("--symbol-name", default="", help="Optional symbol name for --bind-artifact")
+    p_find.add_argument("--bind-role", default="proof", choices=["proof", "supporting", "unpatched_baseline", "patched_target"])
+    p_find.add_argument("--bind-note", default="", help="Optional note for --bind-artifact")
+    p_find.add_argument("--bindings-json", default="", help="JSON array of artifact_bindings objects (for multi-binding findings)")
+    p_find.add_argument("--bindings-file", default="", help="Path to JSON file containing artifact_bindings array")
 
     p_solve = sub.add_parser("run-solve", help="Execute Python script on REartex backend with auto-promote to async job after --wait seconds")
     p_solve.add_argument("--task", type=int, required=True)
@@ -355,6 +364,28 @@ def main() -> int:
             "evidence": args.evidence,
             "worker": args.worker,
         }
+        bindings = load_json_arg(args.bindings_json or None, args.bindings_file or None, "artifact_bindings")
+        if bindings is None:
+            bindings = []
+        elif not isinstance(bindings, list):
+            sys.exit("error: --bindings-json / --bindings-file must decode to a JSON array")
+        if args.bind_artifact > 0:
+            b: dict = {"artifact_id": args.bind_artifact, "role": args.bind_role}
+            if args.va:
+                b["va"] = args.va
+            if args.rva:
+                b["rva"] = args.rva
+            if args.file_offset:
+                b["file_offset"] = args.file_offset
+            if args.symbol_name:
+                b["symbol_name"] = args.symbol_name
+            if args.bind_note:
+                b["note"] = args.bind_note
+            if not any(k in b for k in ("va", "rva", "file_offset", "symbol_name")):
+                sys.exit("error: --bind-artifact requires at least one coordinate (--va, --rva, --file-offset, or --symbol-name)")
+            bindings.append(b)
+        if bindings:
+            payload["artifact_bindings"] = bindings
         _, body = api_call(base, tok, "POST", f"/api/tasks/{args.task}/brain/findings", payload)
         print(body)
     elif args.cmd == "run-solve":

@@ -26,6 +26,8 @@
   "Save icon": "保存图标",
   "Loading pseudocode…": "正在加载伪代码…",
   "Hide to system tray": "隐藏到系统托盘",
+  "External Agent Active": "外部智能体运行中",
+  "Internal auto-engine is paused while an external agent or solver job is actively driving this task.": "内部自动引擎已暂停，外部智能体或求解任务正在驱动此任务。",
   "Function inventory": "函数清单",
   "Active intents": "活动中的意图",
   "Activities": "活动",

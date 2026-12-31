@@ -744,6 +744,47 @@ RETURNING id, created_at`,
 	return rec, nil
 }
 
+// ExistingCodeSymbolVAs returns the subset of vas that already have non-empty
+// disassembly or pseudocode stored for (taskID, artifactID) in either the
+// shared re_symbols baseline or task-scoped re_task_symbol_overrides.
+func (d *DB) ExistingCodeSymbolVAs(taskID, artifactID int64, vas []uint64) (map[uint64]bool, error) {
+	out := make(map[uint64]bool)
+	if len(vas) == 0 {
+		return out, nil
+	}
+	seen := make(map[uint64]struct{}, len(vas))
+	ids := make([]int64, 0, len(vas))
+	for _, va := range vas {
+		if _, dup := seen[va]; dup {
+			continue
+		}
+		seen[va] = struct{}{}
+		ids = append(ids, int64(va))
+	}
+	rows, err := d.Query(`
+SELECT DISTINCT va FROM (
+    SELECT va FROM re_symbols
+    WHERE artifact_id = $1 AND va = ANY($3::bigint[])
+      AND (btrim(COALESCE(disasm, '')) <> '' OR btrim(COALESCE(pseudocode, '')) <> '')
+    UNION ALL
+    SELECT va FROM re_task_symbol_overrides
+    WHERE task_id = $2 AND artifact_id = $1 AND va = ANY($3::bigint[])
+      AND (btrim(COALESCE(disasm, '')) <> '' OR btrim(COALESCE(pseudocode, '')) <> '')
+) t`, artifactID, taskID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var va int64
+		if err := rows.Scan(&va); err != nil {
+			return nil, err
+		}
+		out[uint64(va)] = true
+	}
+	return out, rows.Err()
+}
+
 // ListREAnalysisRecords lists analysis provenance records for an authorized task artifact.
 func (d *DB) ListREAnalysisRecords(taskID, artifactID int64) ([]re.AnalysisRecord, error) {
 	if _, _, err := d.GetTaskArtifact(taskID, artifactID); err != nil {
