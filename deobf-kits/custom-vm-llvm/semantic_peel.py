@@ -31,9 +31,10 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import math
 import random
 import re
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -551,7 +552,8 @@ def collapse_fp_linear_pairs(
     if n_tr <= K + 2:
         raise ValueError(f"num_probes ({num_probes}) too small for {K} params")
 
-    counter = [1000]
+    existing_sp = [int(m) for m in re.findall(r"%__sp_[a-z]+_(\d+)", cur)]
+    counter = [max(existing_sp, default=1000)]
 
     def fresh(tag: str) -> str:
         counter[0] += 1
@@ -1265,4 +1267,1089 @@ def split_vip_header_subcfgs(
             for ev, idxs in selected_headers
         ],
         "regions": regions,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Structured Multi-BB DAG -> 1-BB Branchless If-Converter
+# ---------------------------------------------------------------------------
+
+def if_convert_dag_structured(
+    ll_text: str,
+    prefix: str = "",
+    drop_trap_bb: bool = True,
+) -> Dict[str, Any]:
+    """
+    Convert a pure-arithmetic / pointer-slot multi-BB DAG LLVM IR function
+    (such as lifted VM `PRO`, `LOOP_BODY`, `SUB`, or `REAL_EPI` CFGs containing
+    `br i1`, multi-arm `switch`, `phi`, and optional negative-return `common.ret`
+    trap edges) into a topologically ordered 1-BB branchless SSA representation
+    preserving per-BB metadata:
+
+      - `func_name`: original function name (without `@`)
+      - `params`: formal parameter names (`['%in_0', ...]`)
+      - `bb_order`: topological list of prefixed BB IDs
+      - `bb_reach`: `{bb_id -> reach_i1_var_or_"true"}`
+      - `bb_lines`: `{bb_id -> list[str]}` of emitted SSA lines
+      - `bb_phis`: `{bb_id -> [(phi_dst, [(val_tok, pred_bb_id), ...])]}` for i64 phis
+      - `lines`: flat list of all emitted 1-BB SSA instructions
+      - `out_slots`: `{slot_idx -> merged_ssa_var}` for `store i64` to slot buffers
+      - `ret_val`: merged `ret i64` SSA var (or `None` for void/store-only functions)
+
+    Raises `ValueError` if the input CFG contains a cycle (not a DAG).
+    """
+    txt = strip_poison_flags(ll_text).replace("\r\n", "\n")
+    txt = re.sub(r"%(\d+)\b", r"%_n_\1", txt)
+    lines = txt.splitlines()
+
+    def_line: Optional[str] = None
+    bbs: Dict[str, List[str]] = {}
+    bb_order_orig: List[str] = []
+    cur: Optional[str] = None
+    state = 0
+
+    for raw in lines:
+        s = raw.strip()
+        if state == 0:
+            if s.startswith("define "):
+                def_line = raw
+                state = 1
+            continue
+        if state == 2:
+            continue
+        if s == "}":
+            state = 2
+            continue
+        ml = re.match(r"^([A-Za-z0-9_.-]+):(?:\s*;.*)?$", s)
+        if ml:
+            cur = ml.group(1)
+            bbs[cur] = []
+            bb_order_orig.append(cur)
+            continue
+        if cur is not None and s and not s.startswith(";"):
+            bbs[cur].append(s)
+
+    if def_line is None or not bb_order_orig:
+        raise ValueError("No LLVM function definition or basic blocks found")
+
+    m_fn = re.search(r"@([A-Za-z0-9_.$\\-]+)\s*\(", def_line)
+    func_name = m_fn.group(1) if m_fn else "fn"
+    param_str = def_line.split("(", 1)[1].rsplit(")", 1)[0]
+    params = [p.replace("-", "_") for p in re.findall(r"%[\w.-]+", param_str)]
+    raw_params = set(re.findall(r"%[\w.-]+", param_str))
+
+    def ren_tok(tok: str) -> str:
+        if not tok.startswith("%"):
+            return tok
+        t = tok.replace("-", "_")
+        if tok in raw_params:
+            return t
+        return f"%{prefix}{t[1:]}" if prefix else t
+
+    def ren_expr(s: str) -> str:
+        return re.sub(r"%[\w.-]+", lambda m: ren_tok(m.group(0)), s)
+
+    trap_bbs: Set[str] = set()
+    ret_trap_bb: Optional[str] = None
+    valid_ret_preds: Optional[Set[str]] = None
+    ret_phi_map: Dict[str, str] = {}
+    if drop_trap_bb:
+        for b, insns in bbs.items():
+            if len(insns) == 1 and (
+                insns[0] == "unreachable" or re.match(r"^ret\s+i\d+\s+-\d+$", insns[0])
+            ):
+                trap_bbs.add(b)
+        if "common.ret" in bbs:
+            for ins in bbs["common.ret"]:
+                if " = phi " in ins:
+                    pairs = re.findall(r"\[\s*([^,\]]+),\s*%([^\]\s]+)\s*\]", ins)
+                    neg_p = [p for v, p in pairs if re.match(r"^-\d+$", v.strip())]
+                    pos_p = [(v.strip(), p) for v, p in pairs if not re.match(r"^-\d+$", v.strip())]
+                    if neg_p and pos_p:
+                        ret_trap_bb = "common.ret"
+                        trap_bbs.add("common.ret")
+                        valid_ret_preds = {p for _, p in pos_p}
+                        ret_phi_map = {p: v for v, p in pos_p}
+                        break
+
+    succ: Dict[str, List[str]] = {}
+    pred: Dict[str, List[str]] = defaultdict(list)
+    term_info: Dict[str, Tuple[Any, ...]] = {}
+
+    for b, insns in bbs.items():
+        if b in trap_bbs:
+            continue
+        if not insns:
+            raise ValueError(f"Empty basic block {b}")
+        sw_idx = next((idx for idx, s in enumerate(insns) if s.startswith("switch ")), None)
+        if sw_idx is not None:
+            ms = re.match(r"switch\s+(i\d+)\s+(\S+),\s*label\s+%(\S+)\s*\[", insns[sw_idx])
+            if not ms:
+                raise ValueError(f"Malformed switch in {b}: {insns[sw_idx]}")
+            ty, val, def_lbl = ms.group(1), ms.group(2), ms.group(3)
+            cases: Dict[str, List[str]] = defaultdict(list)
+            for s in insns[sw_idx + 1 :]:
+                if s == "]":
+                    break
+                mc = re.match(r"i\d+\s+(-?\d+),\s*label\s+%(\S+)", s)
+                if mc:
+                    cases[mc.group(2)].append(mc.group(1))
+            non_trap = [(t, cs) for t, cs in cases.items() if t not in trap_bbs]
+            if def_lbl not in trap_bbs:
+                term_info[b] = ("switch_with_def", ty, val, non_trap, def_lbl)
+                targets = [t for t, _ in non_trap] + [def_lbl]
+            else:
+                term_info[b] = ("switch_no_def", ty, val, non_trap)
+                targets = [t for t, _ in non_trap]
+            targets = list(dict.fromkeys(targets))
+            succ[b] = targets
+            for t in targets:
+                pred[t].append(b)
+            continue
+
+        last = insns[-1]
+        if last.startswith("br label %"):
+            t = last.split("%", 1)[1].split()[0].rstrip(",")
+            if t in trap_bbs:
+                if t == ret_trap_bb and valid_ret_preds and b in valid_ret_preds:
+                    term_info[b] = ("ret_valid", ret_phi_map[b])
+                    succ[b] = []
+                else:
+                    term_info[b] = ("trap",)
+                    succ[b] = []
+            else:
+                term_info[b] = ("br", t)
+                succ[b] = [t]
+                pred[t].append(b)
+        elif last.startswith("br i1 "):
+            mb = re.match(r"br i1 (\S+),\s*label %(\S+),\s*label %(\S+)", last)
+            if not mb:
+                raise ValueError(f"Malformed br i1 in {b}: {last}")
+            cond, t1, t2 = mb.group(1), mb.group(2), mb.group(3)
+            if t1 in trap_bbs and t2 not in trap_bbs:
+                term_info[b] = ("br", t2)
+                succ[b] = [t2]
+                pred[t2].append(b)
+            elif t2 in trap_bbs and t1 not in trap_bbs:
+                term_info[b] = ("br", t1)
+                succ[b] = [t1]
+                pred[t1].append(b)
+            else:
+                term_info[b] = ("br_i1", cond, t1, t2)
+                targets = list(dict.fromkeys([t1, t2]))
+                succ[b] = targets
+                for t in targets:
+                    pred[t].append(b)
+        elif last.startswith("ret "):
+            term_info[b] = ("ret_raw", last)
+            succ[b] = []
+        else:
+            raise ValueError(f"Unsupported terminator in {b}: {last}")
+
+    entry_bb = bb_order_orig[0]
+    reach_set: Set[str] = set()
+    q = [entry_bb]
+    while q:
+        u = q.pop(0)
+        if u in reach_set:
+            continue
+        reach_set.add(u)
+        for v in succ.get(u, []):
+            if v not in reach_set:
+                q.append(v)
+
+    indeg = {b: sum(1 for p in pred[b] if p in reach_set) for b in reach_set}
+    q = [b for b in bb_order_orig if b in reach_set and indeg[b] == 0]
+    topo: List[str] = []
+    while q:
+        u = q.pop(0)
+        topo.append(u)
+        for v in succ.get(u, []):
+            if v in reach_set:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    q.append(v)
+
+    if len(topo) != len(reach_set):
+        raise ValueError(
+            f"CFG is cyclic (not a DAG): topological sort covered {len(topo)}/{len(reach_set)} reachable BBs"
+        )
+
+    all_out: List[str] = []
+    bb_order: List[str] = []
+    bb_reach: Dict[str, str] = {}
+    bb_lines: Dict[str, List[str]] = {}
+    bb_phis: Dict[str, List[Tuple[str, List[Tuple[str, str]]]]] = {}
+    stores: Dict[int, List[Tuple[str, str, str]]] = {}
+    gep_off: Dict[str, Tuple[str, int]] = {}
+
+    tc = [0]
+
+    def fresh(tag: str) -> str:
+        tc[0] += 1
+        return f"%{prefix}_ifc_{tag}_{tc[0]}"
+
+    reach_var: Dict[str, str] = {}
+    edge_var: Dict[Tuple[str, str], str] = {}
+    valid_rets: List[Tuple[str, str, str]] = []
+    raw_rets: List[Tuple[str, str, str]] = []
+
+    for b in topo:
+        bid = f"{prefix}{b}"
+        bb_order.append(bid)
+        blines: List[str] = []
+        bphis: List[Tuple[str, List[Tuple[str, str]]]] = []
+
+        if b == entry_bb:
+            reach_var[b] = "true"
+        else:
+            ps = [p for p in pred[b] if p in reach_set]
+            if len(ps) == 1:
+                reach_var[b] = edge_var[(ps[0], b)]
+            else:
+                acc = edge_var[(ps[0], b)]
+                for p in ps[1:]:
+                    ev = edge_var[(p, b)]
+                    if acc == "true" or ev == "true":
+                        acc = "true"
+                    else:
+                        nv = fresh("r")
+                        ln = f"  {nv} = or i1 {acc}, {ev}"
+                        blines.append(ln)
+                        all_out.append(ln)
+                        acc = nv
+                reach_var[b] = acc
+        rb = reach_var[b]
+        bb_reach[bid] = rb
+
+        insns = bbs[b]
+        idx = 0
+        while idx < len(insns) and " = phi " in insns[idx]:
+            s = insns[idx]
+            idx += 1
+            mphi = re.match(r"^(%[\w.-]+)\s*=\s*phi\s+(i\d+|ptr)\s+(.+)$", s)
+            if not mphi:
+                raise ValueError(f"Malformed phi in {b}: {s}")
+            dst, ty, rest = ren_tok(mphi.group(1)), mphi.group(2), mphi.group(3)
+            pairs = re.findall(r"\[\s*([^,\]]+),\s*%([^\]\s]+)\s*\]", rest)
+            live_pairs = [(v.strip(), p) for v, p in pairs if p in reach_set and (p, b) in edge_var]
+            if not live_pairs:
+                raise ValueError(f"Phi {dst} in {b} has no live incoming edges")
+
+            def cv(v: str) -> str:
+                if v in ("undef", "poison"):
+                    return "0" if ty.startswith("i") else "null"
+                return ren_tok(v)
+
+            if ty == "i64":
+                bphis.append((dst, [(cv(v), f"{prefix}{p}") for v, p in live_pairs]))
+            if len(live_pairs) == 1:
+                v0 = cv(live_pairs[0][0])
+                ln = (
+                    f"  {dst} = add {ty} {v0}, 0"
+                    if ty.startswith("i")
+                    else f"  {dst} = bitcast ptr {v0} to ptr"
+                )
+                blines.append(ln)
+                all_out.append(ln)
+            else:
+                acc = cv(live_pairs[0][0])
+                for j, (vj, pj) in enumerate(live_pairs[1:], 1):
+                    vj = cv(vj)
+                    ev = edge_var[(pj, b)]
+                    nm = dst if (j == len(live_pairs) - 1) else fresh("p")
+                    ln = f"  {nm} = select i1 {ev}, {ty} {vj}, {ty} {acc}"
+                    blines.append(ln)
+                    all_out.append(ln)
+                    acc = nm
+
+        ti = term_info[b]
+        body_end = (
+            next(k for k, s in enumerate(insns) if s.startswith("switch "))
+            if ti[0].startswith("switch")
+            else len(insns) - 1
+        )
+        for k in range(idx, body_end):
+            s = insns[k]
+            if s.startswith("call void @llvm.assume"):
+                continue
+            if s.startswith("store i64 "):
+                mst = re.match(r"store i64 (\S+),\s*ptr (\S+)", s)
+                if mst:
+                    vt = ren_tok(mst.group(1).rstrip(","))
+                    pt = ren_tok(mst.group(2).rstrip(","))
+                    _, boff = gep_off.get(pt, (pt, 0))
+                    stores.setdefault(boff, []).append((rb, vt, bid))
+                continue
+            rs = ren_expr(s)
+            m = re.match(r"^(%[\w.]+)\s*=\s*(.+)$", rs)
+            if m:
+                d, rhs = m.group(1), m.group(2)
+                if rhs.startswith("getelementptr "):
+                    mg = re.search(r"ptr (%[\w.]+),\s*i64 (-?\d+)", rhs)
+                    if mg:
+                        step = 8 if "i64, ptr" in rhs else 1
+                        gep_off[d] = (mg.group(1), int(mg.group(2)) * step)
+                    continue
+                if rhs.startswith("load i64, ptr "):
+                    pt = rhs.split("ptr ", 1)[1].split(",", 1)[0].strip()
+                    _, boff = gep_off.get(pt, (pt, 0))
+                    ln = f"  {d} = add i64 %in_slot_{boff // 8}, 0"
+                    blines.append(ln)
+                    all_out.append(ln)
+                    continue
+                ln = f"  {d} = {rhs}"
+                blines.append(ln)
+                all_out.append(ln)
+            else:
+                ln = f"  {rs}"
+                blines.append(ln)
+                all_out.append(ln)
+
+        def emit_e(ln: str) -> None:
+            blines.append(ln)
+            all_out.append(ln)
+
+        def and_r(c: str) -> str:
+            if rb == "true":
+                return c
+            if c == "true":
+                return rb
+            nv = fresh("e")
+            emit_e(f"  {nv} = and i1 {rb}, {c}")
+            return nv
+
+        if ti[0] == "br":
+            edge_var[(b, ti[1])] = rb
+        elif ti[0] == "br_i1":
+            _, cond, t1, t2 = ti
+            cond = ren_tok(cond)
+            if t1 == t2:
+                edge_var[(b, t1)] = rb
+            else:
+                edge_var[(b, t1)] = and_r(cond)
+                nc = fresh("n")
+                emit_e(f"  {nc} = xor i1 {cond}, true")
+                edge_var[(b, t2)] = and_r(nc)
+        elif ti[0] == "switch_no_def":
+            _, ty, val, non_trap = ti
+            val = ren_tok(val)
+            if len(non_trap) == 1:
+                edge_var[(b, non_trap[0][0])] = rb
+            else:
+                any_prev: Optional[str] = None
+                for j, (tgt, cs) in enumerate(non_trap):
+                    if j < len(non_trap) - 1:
+                        c_var: Optional[str] = None
+                        for c_lit in cs:
+                            cv_ = fresh("c")
+                            emit_e(f"  {cv_} = icmp eq {ty} {val}, {c_lit}")
+                            if c_var is None:
+                                c_var = cv_
+                            else:
+                                ov = fresh("o")
+                                emit_e(f"  {ov} = or i1 {c_var}, {cv_}")
+                                c_var = ov
+                        assert c_var is not None
+                        edge_var[(b, tgt)] = and_r(c_var)
+                        if any_prev is None:
+                            any_prev = c_var
+                        else:
+                            ov = fresh("o")
+                            emit_e(f"  {ov} = or i1 {any_prev}, {c_var}")
+                            any_prev = ov
+                    else:
+                        assert any_prev is not None
+                        nc = fresh("n")
+                        emit_e(f"  {nc} = xor i1 {any_prev}, true")
+                        edge_var[(b, tgt)] = and_r(nc)
+        elif ti[0] == "switch_with_def":
+            _, ty, val, non_trap, def_lbl = ti
+            val = ren_tok(val)
+            any_prev = None
+            for tgt, cs in non_trap:
+                c_var = None
+                for c_lit in cs:
+                    cv_ = fresh("c")
+                    emit_e(f"  {cv_} = icmp eq {ty} {val}, {c_lit}")
+                    if c_var is None:
+                        c_var = cv_
+                    else:
+                        ov = fresh("o")
+                        emit_e(f"  {ov} = or i1 {c_var}, {cv_}")
+                        c_var = ov
+                assert c_var is not None
+                edge_var[(b, tgt)] = and_r(c_var)
+                if any_prev is None:
+                    any_prev = c_var
+                else:
+                    ov = fresh("o")
+                    emit_e(f"  {ov} = or i1 {any_prev}, {c_var}")
+                    any_prev = ov
+            if any_prev is None:
+                edge_var[(b, def_lbl)] = rb
+            else:
+                nc = fresh("n")
+                emit_e(f"  {nc} = xor i1 {any_prev}, true")
+                edge_var[(b, def_lbl)] = and_r(nc)
+        elif ti[0] == "ret_valid":
+            valid_rets.append((rb, ren_tok(ti[1]), bid))
+        elif ti[0] == "ret_raw":
+            raw_rets.append((rb, ren_expr(ti[1]), bid))
+
+        bb_lines[bid] = blines
+        bb_phis[bid] = bphis
+
+    out_slots: Dict[int, str] = {}
+    for boff, items in stores.items():
+        if len(items) == 1:
+            out_slots[boff // 8] = items[0][1]
+        else:
+            acc = items[0][1]
+            for rb_, v_, _ in items[1:]:
+                nv = fresh("st")
+                ln = f"  {nv} = select i1 {rb_}, i64 {v_}, i64 {acc}"
+                all_out.append(ln)
+                bb_lines[bb_order[-1]].append(ln)
+                acc = nv
+            out_slots[boff // 8] = acc
+
+    ret_val: Optional[str] = None
+    ret_candidates: List[Tuple[str, str]] = [(rb_, v_) for rb_, v_, _ in valid_rets]
+    for rb_, raw_ret, _ in raw_rets:
+        mr = re.match(r"^ret\s+i64\s+(\S+)$", raw_ret.strip())
+        if mr:
+            ret_candidates.append((rb_, mr.group(1)))
+    if len(ret_candidates) == 1:
+        ret_val = ret_candidates[0][1]
+    elif len(ret_candidates) > 1:
+        acc = ret_candidates[0][1]
+        for rb_, v_ in ret_candidates[1:]:
+            nv = fresh("ret")
+            ln = f"  {nv} = select i1 {rb_}, i64 {v_}, i64 {acc}"
+            all_out.append(ln)
+            bb_lines[bb_order[-1]].append(ln)
+            acc = nv
+        ret_val = acc
+
+    return {
+        "func_name": func_name,
+        "params": params,
+        "bb_order": bb_order,
+        "bb_reach": bb_reach,
+        "bb_lines": bb_lines,
+        "bb_phis": bb_phis,
+        "lines": all_out,
+        "out_slots": out_slots,
+        "ret_val": ret_val,
+    }
+
+
+def if_convert_dag_to_1bb(
+    ll_text: str,
+    func_name: Optional[str] = None,
+    ret_slot: Optional[int] = None,
+    prefix: str = "",
+    drop_trap_bb: bool = True,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Convenience wrapper around `if_convert_dag_structured` returning a complete
+    compilable / evaluable single-BB `define i64 @<func_name>(...)` LLVM IR string
+    plus its structured DAG metadata.
+    """
+    dag = if_convert_dag_structured(ll_text, prefix=prefix, drop_trap_bb=drop_trap_bb)
+    fn = func_name or dag["func_name"]
+    # Collect `%in_slot_k` references if pointer loads were lowered to scalar slot args
+    slot_refs = sorted(
+        {int(m) for m in re.findall(r"%in_slot_(\d+)\b", "\n".join(dag["lines"]))}
+    )
+    if slot_refs:
+        arg_names = [f"%in_slot_{k}" for k in slot_refs]
+    else:
+        arg_names = [p for p in dag["params"] if p != "%out"]
+    if ret_slot is not None:
+        rv = dag["out_slots"][ret_slot]
+    elif dag["ret_val"] is not None:
+        rv = dag["ret_val"]
+    elif dag["out_slots"]:
+        rv = dag["out_slots"][min(dag["out_slots"])]
+    else:
+        rv = "0"
+    sig = ", ".join(f"i64 {p}" for p in arg_names)
+    ir_1bb = f"define i64 @{fn}({sig}) {{\nentry:\n" + "\n".join(dag["lines"]) + f"\n  ret i64 {rv}\n}}\n"
+    return ir_1bb, dag
+
+
+# ---------------------------------------------------------------------------
+# 9. Structural Kogge-Stone A2B & Goubin B2A Gadget Finder
+# ---------------------------------------------------------------------------
+
+@dataclass
+class A2BB2AGadget:
+    kind: str  # "A2B" | "B2A"
+    bb_index: int
+    bb_id: str
+    line_offset: int
+    share_a: str
+    share_b: str
+    hint: str = ""
+
+
+def find_a2b_b2a_gadgets(dag_or_ll: Any) -> List[A2BB2AGadget]:
+    """
+    Structurally locate Boolean-masked A2B/B2A obfuscation checkpoints across
+    either a structured DAG (from `if_convert_dag_structured`) or a straight-line
+    LLVM IR string:
+      - **Goubin B2A (7-op):** `sub(%d, %a)` where `%d = xor(%a, %g2)`, `%a = xor(%g1, %m)`,
+        and a nearby `xor(%g2, %m)` -> unmasked plaintext is `%g1 ^ %g2`.
+      - **Kogge-Stone A2B:** `shl i64 ..., 32` carry-tree finish followed within 40
+        lines by two `xor` shares consuming `shl ..., 1` -> unmasked plaintext is `s1 ^ s2`.
+    """
+    if isinstance(dag_or_ll, str):
+        bb_order = ["entry"]
+        bb_lines = {"entry": [ln for ln in strip_poison_flags(dag_or_ll).splitlines() if ln.strip().startswith("%")]}
+    else:
+        bb_order = dag_or_ll["bb_order"]
+        bb_lines = dag_or_ll["bb_lines"]
+
+    found: List[A2BB2AGadget] = []
+    for bi, bid in enumerate(bb_order):
+        lines = bb_lines[bid]
+        defs: Dict[str, Tuple[str, str, str, int]] = {}
+        parsed: List[Tuple[int, str, str, str, str]] = []
+        for idx, ln in enumerate(lines):
+            s = ln.strip().split(";", 1)[0].strip()
+            m = re.match(
+                r"^(%[\w.]+)\s*=\s*(xor|sub|add|shl|lshr|and|or|mul)\s+(?:(?:nuw|nsw|exact|disjoint)\s+)*i64\s+([^,]+),\s*(.+)$",
+                s,
+            )
+            if m:
+                d, op, a, b = m.group(1), m.group(2), m.group(3).strip(), m.group(4).strip()
+                defs[d] = (op, a, b, idx)
+                parsed.append((idx, d, op, a, b))
+
+        # (A) Goubin B2A pattern
+        for idx, d, op, a, b in parsed:
+            if op == "sub" and a in defs and b in defs:
+                op_d, d1, d2, _ = defs[a]
+                op_a, a1, a2, _ = defs[b]
+                if op_d == "xor" and op_a == "xor":
+                    g2 = d2 if d1 == b else (d1 if d2 == b else None)
+                    if not g2:
+                        continue
+                    for g1_c, m_c in ((a1, a2), (a2, a1)):
+                        if not g1_c.startswith("%") or not m_c.startswith("%"):
+                            continue
+                        for j in range(max(0, idx - 14), min(len(lines), idx + 6)):
+                            sj = lines[j].strip().split(";", 1)[0].strip()
+                            mj = re.match(r"^(%[\w.]+)\s*=\s*xor\s+i64\s+([^,]+),\s*(.+)$", sj)
+                            if mj and {mj.group(2).strip(), mj.group(3).strip()} == {g2, m_c}:
+                                found.append(
+                                    A2BB2AGadget("B2A", bi, bid, idx, g1_c, g2, f"{g1_c} ^ {g2}")
+                                )
+                                break
+
+        # (B) Kogge-Stone A2B pattern
+        sh32_seen = -100
+        for idx, d, op, a, b in parsed:
+            if op == "shl" and b == "32":
+                if idx - sh32_seen > 18:
+                    cands: List[Tuple[int, str]] = []
+                    for j in range(idx + 1, min(len(lines), idx + 40)):
+                        sj = lines[j].strip().split(";", 1)[0].strip()
+                        mj = re.match(r"^(%[\w.]+)\s*=\s*xor\s+i64\s+([^,]+),\s*(.+)$", sj)
+                        if mj:
+                            x1, x2 = mj.group(2).strip(), mj.group(3).strip()
+
+                            def _is_sh1(v: str) -> bool:
+                                if v not in defs:
+                                    return False
+                                dop, da, db, _ = defs[v]
+                                if dop == "shl" and db == "1":
+                                    return True
+                                if dop == "sub" and da == "-2" and db in defs and defs[db][0] == "shl" and defs[db][2] == "1":
+                                    return True
+                                return False
+
+                            if _is_sh1(x1) or _is_sh1(x2):
+                                cands.append((j, mj.group(1)))
+                    if len(cands) >= 2:
+                        s1, s2 = cands[0][1], cands[1][1]
+                        hints: List[str] = []
+                        for k in range(cands[1][0] + 1, min(len(lines), cands[1][0] + 14)):
+                            lk = lines[k].strip()
+                            if any(w in lk for w in ("lshr ", "shl ", "fshl", "and ", "or ", "xor ")) and (
+                                s1 in lk or s2 in lk
+                            ):
+                                hints.append(lk.split("=", 1)[1].strip()[:40])
+                        found.append(
+                            A2BB2AGadget("A2B", bi, bid, idx, s1, s2, "; ".join(hints[:3]))
+                        )
+                sh32_seen = idx
+
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 10. Coupled 1-Bit Dispatcher Switch Forcer
+# ---------------------------------------------------------------------------
+
+def force_coupled_1bit_switches(
+    ll_in: str,
+    params: Sequence[str],
+    verify_probes: int = 64,
+    seed: int = 20261231,
+    opt_fn: Optional[Callable[[str], str]] = None,
+) -> Tuple[str, List[Tuple[str, int]]]:
+    """
+    Detect coupled 1-bit dispatcher switch source variables (nodes taking values
+    strictly in `{0, 1}` — e.g. `and i64 ..., 1`, `lshr i64 ..., 63`, or `zext i1 ... to i64`
+    that feed both branch selection and mask algebra) whose output value is
+    invariant when forced to `0` (or `1`).
+
+    Commits forced constants ONLY after verifying bit-exact equivalence across
+    `verify_probes` (>= 64) completely independent random inputs (with automatic
+    fallback to sequential bisection if joint forcing interacts).
+    """
+    if opt_fn is None:
+        from ir_passes import run_llvm_opt
+        opt_fn = lambda txt: run_llvm_opt(txt, "-O3")
+
+    cur = strip_poison_flags(ll_in)
+    rng = random.Random(seed)
+    P = max(verify_probes, 64)
+    probe_env = {p: [rng.getrandbits(64) for _ in range(P)] for p in params}
+    ver_rng = random.Random(seed ^ 0x517CC1B727220A95)
+    ver_env = {p: [ver_rng.getrandbits(64) for _ in range(P)] for p in params}
+
+    base_probe = _eval_ret_vec(cur, probe_env)
+    base_ver = _eval_ret_vec(cur, ver_env)
+    env = eval_straightline_ll_vec(cur, probe_env, P)
+
+    # Identify candidate 1-bit non-constant i64 SSA variables (values subset of {0, 1}, both 0 and 1 seen)
+    candidates: List[str] = []
+    for ln in cur.splitlines():
+        s = ln.strip()
+        if not s.startswith("%") or " = " not in s:
+            continue
+        d, r = s.split(" = ", 1)
+        d = d.strip()
+        if d in params or d not in env or not _is_i64_rhs(r):
+            continue
+        vals = env[d]
+        if np.all((vals == 0) | (vals == 1)) and np.any(vals == 0) and np.any(vals == 1):
+            candidates.append(d)
+
+    def _apply_forces(txt: str, forced: Sequence[Tuple[str, int]]) -> str:
+        fmap = dict(forced)
+        out_lns = []
+        for ln in txt.splitlines():
+            s = ln.strip()
+            if s.startswith("%") and " = " in s:
+                d = s.split(" = ", 1)[0].strip()
+                if d in fmap:
+                    out_lns.append(f"  {d} = add i64 0, {fmap[d]}")
+                    continue
+            out_lns.append(ln)
+        return "\n".join(out_lns) + "\n"
+
+    indiv: List[Tuple[str, int]] = []
+    for d in candidates:
+        for val in (0, 1):
+            trial = _apply_forces(cur, [(d, val)])
+            try:
+                if np.all(_eval_ret_vec(trial, probe_env) == base_probe) and np.all(
+                    _eval_ret_vec(trial, ver_env) == base_ver
+                ):
+                    indiv.append((d, val))
+                    break
+            except Exception:
+                continue
+
+    if not indiv:
+        return cur, []
+
+    # Try joint commit first; if cross-dependencies exist, fall back to greedy verified commits
+    joint_txt = _apply_forces(cur, indiv)
+    accepted: List[Tuple[str, int]] = []
+    try:
+        joint_opt = strip_poison_flags(opt_fn(joint_txt))
+        if np.all(_eval_ret_vec(joint_opt, ver_env) == base_ver):
+            return joint_opt, indiv
+    except Exception:
+        pass
+
+    for item in indiv:
+        trial_list = accepted + [item]
+        try:
+            t_txt = _apply_forces(cur, trial_list)
+            if np.all(_eval_ret_vec(t_txt, ver_env) == base_ver):
+                accepted.append(item)
+        except Exception:
+            continue
+
+    if not accepted:
+        return cur, []
+    final_opt = strip_poison_flags(opt_fn(_apply_forces(cur, accepted)))
+    if not np.all(_eval_ret_vec(final_opt, ver_env) == base_ver):
+        return cur, []
+    return final_opt, accepted
+
+
+# ---------------------------------------------------------------------------
+# 11. Black-Box Checkpoint Algebra Fitter (incl. Lazy Barrett [0, 2*P))
+# ---------------------------------------------------------------------------
+
+def _rol64(x: int, r: int) -> int:
+    r &= 63
+    x &= M64
+    return ((x << r) | (x >> (64 - r))) & M64 if r else x
+
+
+def _is_probable_prime_64(n: int) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    d, s = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
+        if a % n == 0:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = (x * x) % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def fit_checkpoint_algebra(
+    xs: Sequence[int],
+    ys: Sequence[int],
+    check_rot_affine: bool = True,
+    check_mod_prime: bool = True,
+) -> Dict[str, Any]:
+    """
+    Black-box algebraic classifier between two clean 64-bit intermediate checkpoints
+    `(xs[i] -> ys[i])` across `N >= 6` samples:
+      1. Exact affine mod 2^64: `y == a*x + b`
+      2. Exact quadratic mod 2^64: `y == a*x^2 + b*x + c`
+      3. Exact right-xorshift: `y == x ^ (x >> k)` (`k = 1..63`)
+      4. Exact rotated affine: `y == rol64(a*x + b, r)` (`r = 1..63`)
+      5. Exact XOR-affine: `y == (a*x + b) ^ k` (testing low-bit exact recovery when `y` is affine after `^ k`)
+      6. Hidden modular exponentiation / multiplication prime `P` + **lazy Barrett `[0, 2*P)`**
+         detection: when `xs` contains additive pairs `(a, b, a+b)` (e.g. `0, 1, 2, 3, ...`),
+         computes `gcd(y_a * y_b - y_0 * y_{a+b})` to recover prime `P` and flags whether any
+         output lies in `[P, 2*P)` (lazy Barrett slack!).
+
+    Returns a dict with `matched: bool`, `family: str`, `params: dict`, and `exact_matches: str`.
+    """
+    n = min(len(xs), len(ys))
+    if n < 4:
+        return {"matched": False, "family": "insufficient_samples", "params": {}, "exact_matches": f"0/{n}"}
+    xv = [int(x) & M64 for x in xs[:n]]
+    yv = [int(y) & M64 for y in ys[:n]]
+    mod = 1 << 64
+
+    def _fit_affine(src: Sequence[int], dst: Sequence[int]) -> Optional[Tuple[int, int]]:
+        for i in range(len(src)):
+            for j in range(i + 1, len(src)):
+                dx = (src[j] - src[i]) & M64
+                if dx & 1:
+                    a = ((dst[j] - dst[i]) * pow(dx, -1, mod)) & M64
+                    b = (dst[i] - a * src[i]) & M64
+                    if all(((a * src[k] + b) & M64) == dst[k] for k in range(len(src))):
+                        return a, b
+                    return None
+        return None
+
+    # 1. Exact affine mod 2^64
+    aff = _fit_affine(xv, yv)
+    if aff is not None:
+        return {
+            "matched": True,
+            "family": "affine_mod64",
+            "params": {"a": hex(aff[0]), "b": hex(aff[1])},
+            "exact_matches": f"{n}/{n}",
+        }
+
+    # 2. Exact right-xorshift `x ^ (x >> k)` (or with constant XOR)
+    for k in range(1, 64):
+        c0 = yv[0] ^ (xv[0] ^ (xv[0] >> k))
+        if all(((xv[i] ^ (xv[i] >> k)) ^ c0) == yv[i] for i in range(n)):
+            return {
+                "matched": True,
+                "family": "xorshift_r",
+                "params": {"shift": k, "xor_const": hex(c0)},
+                "exact_matches": f"{n}/{n}",
+            }
+
+    # 3. Exact quadratic mod 2^64: y = a*x^2 + b*x + c (using SNF over Z/2^64Z)
+    if n >= 8:
+        B = np.column_stack(
+            [
+                np.array([(x * x) & M64 for x in xv], dtype=_U64),
+                np.array(xv, dtype=_U64),
+                np.ones(n, dtype=_U64),
+            ]
+        )
+        n_tr = max(4, min(n - 2, 24))
+        snf = snf_z64(B[:n_tr])
+        if snf is not None:
+            cs, _ = solve_with_snf(B, snf, np.array(yv, dtype=_U64), n_tr)
+            if cs is not None:
+                return {
+                    "matched": True,
+                    "family": "quadratic_mod64",
+                    "params": {
+                        "a": hex(int(cs[0]) & M64),
+                        "b": hex(int(cs[1]) & M64),
+                        "c": hex(int(cs[2]) & M64),
+                    },
+                    "exact_matches": f"{n}/{n}",
+                }
+
+    # 4. Exact rotated affine: y == rol64(a*x + b, r)
+    if check_rot_affine:
+        for r in range(1, 64):
+            unrot = [_rol64(y, 64 - r) for y in yv]
+            ra = _fit_affine(xv, unrot)
+            if ra is not None:
+                return {
+                    "matched": True,
+                    "family": "rol_affine_mod64",
+                    "params": {"rol": r, "a": hex(ra[0]), "b": hex(ra[1])},
+                    "exact_matches": f"{n}/{n}",
+                }
+
+    # 5. Hidden prime modulus for `y == (C * g^x) mod P` (including lazy Barrett [0, 2*P)!)
+    if check_mod_prime:
+        by_x = {xv[i]: yv[i] for i in range(n)}
+        if 0 in by_x:
+            y0 = by_x[0]
+            diffs: List[int] = []
+            keys = sorted(by_x.keys())
+            for a in keys:
+                for b in keys:
+                    if a > 0 and b > 0 and (a + b) in by_x:
+                        d = abs(by_x[a] * by_x[b] - y0 * by_x[a + b])
+                        if d > 0:
+                            diffs.append(d)
+            if len(diffs) >= 2:
+                g = 0
+                for d in diffs:
+                    g = math.gcd(g, d)
+                # Strip tiny stray factors (2, 3, 5, 7) if needed to expose large prime factor P
+                p_cand = g
+                for small in (2, 3, 5, 7, 11, 13):
+                    while p_cand > small and p_cand % small == 0 and not _is_probable_prime_64(p_cand):
+                        p_cand //= small
+                if p_cand > (1 << 16) and _is_probable_prime_64(p_cand) and 1 in by_x:
+                    c_mod = y0 % p_cand
+                    if c_mod != 0:
+                        base_g = (by_x[1] * pow(c_mod, -1, p_cand)) % p_cand
+                        if all(((yv[i] - (c_mod * pow(base_g, xv[i], p_cand)) % p_cand) % p_cand) == 0 for i in range(n)):
+                            lazy_barrett = any(yv[i] >= p_cand for i in range(n))
+                            return {
+                                "matched": True,
+                                "family": "modexp_prime_lazy_barrett" if lazy_barrett else "modexp_prime",
+                                "params": {
+                                    "prime_p": hex(p_cand),
+                                    "c": hex(c_mod),
+                                    "base_g": hex(base_g),
+                                    "lazy_barrett_2p": lazy_barrett,
+                                },
+                                "exact_matches": f"{n}/{n}",
+                            }
+
+    return {"matched": False, "family": "unknown", "params": {}, "exact_matches": f"0/{n}"}
+
+
+# ---------------------------------------------------------------------------
+# 12. Sound Iterative All-SSA Equivalence-Class Unmasker (Pure-NumPy + Rollback)
+# ---------------------------------------------------------------------------
+
+def sound_unmask_ir(
+    ll_in: str,
+    params: Sequence[str],
+    max_rounds: int = 8,
+    verify_probes: int = 64,
+    max_classes_per_round: int = 256,
+    seed: int = 20261231,
+    opt_fn: Optional[Callable[[str], str]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Fail-closed iterative unmasker for straight-line 64-bit LLVM IR:
+      1. Groups every non-constant `i64` SSA node by exact `±dv` equivalence class
+         across `P = 48` random probes (prioritizing `lshr(_, k)` classes anchored
+         in their valid range `[0, 2^(64-k)-1]`).
+      2. Tests whether replacing every member of a class with constant offset shifts
+         (across 4 boundary + random values) leaves the function output bit-exact on
+         training probes.
+      3. Commits invariant classes ONLY after out-of-sample `verify_probes` (>= 64)
+         differential verification (with automatic binary-search bisection if two
+         classes have cross-dependencies, and rollback on any failure).
+    """
+    if opt_fn is None:
+        from ir_passes import run_llvm_opt
+        opt_fn = lambda txt: run_llvm_opt(txt, "-O3")
+
+    cur = strip_poison_flags(ll_in)
+    start_lines = len(cur.splitlines())
+    rng = random.Random(seed)
+    ver_rng = random.Random(seed ^ 0xD6E8FEB86659FD93)
+    V = max(verify_probes, 64)
+    ver_env = {p: [ver_rng.getrandbits(64) for _ in range(V)] for p in params}
+    gt_ver = _eval_ret_vec(cur, ver_env)
+
+    total_eliminated = 0
+    rounds_done = 0
+
+    for _ in range(max_rounds):
+        lns = cur.splitlines()
+        P = 48
+        tr_env = {p: [rng.getrandbits(64) for _ in range(P)] for p in params}
+        gt_tr = _eval_ret_vec(cur, tr_env)
+        env = eval_straightline_ll_vec(cur, tr_env, P)
+
+        by_dv: Dict[Tuple[int, ...], List[Tuple[int, str, int, int, int]]] = {}
+        for i, ln in enumerate(lns):
+            s = ln.strip()
+            if not s.startswith("%") or " = " not in s:
+                continue
+            d, r = s.split(" = ", 1)
+            d = d.strip()
+            r = r.split(";", 1)[0].strip()
+            if d in params or d not in env or not _is_i64_rhs(r):
+                continue
+            vals = [int(x) for x in env[d]]
+            dv = tuple((vals[j] - vals[0]) & M64 for j in range(1, P))
+            if all(x == 0 for x in dv):
+                continue
+            ndv = tuple((vals[0] - vals[j]) & M64 for j in range(1, P))
+            key = dv if dv < ndv else ndv
+            sg = 1 if key == dv else -1
+            ml = re.match(r"^lshr\s+(?:exact\s+)?i64\s+%\S+,\s*(\d+)$", r)
+            lk = int(ml.group(1)) if ml else 0
+            by_dv.setdefault(key, []).append((i, d, sg, vals[0], lk))
+
+        lshr_cls: List[Tuple[List[Tuple[int, str, int, int]], int]] = []
+        other_cls: List[Tuple[List[Tuple[int, str, int, int]], int]] = []
+        for grp in by_dv.values():
+            lshr_mems = [m for m in grp if m[4] > 0]
+            anchor = max(lshr_mems, key=lambda m: (m[4], -m[0])) if lshr_mems else grp[0]
+            max_k = anchor[4] if lshr_mems else 0
+            norm = []
+            for li, v, sg, v0, _ in grp:
+                rel_sg = 1 if sg == anchor[2] else -1
+                off = ((v0 - anchor[3]) & M64) if rel_sg == 1 else ((v0 + anchor[3]) & M64)
+                norm.append((li, v, rel_sg, off))
+            if lshr_mems:
+                lshr_cls.append((norm, max_k))
+            else:
+                other_cls.append((norm, 0))
+
+        other_cls.sort(key=lambda x: (-len(x[0]), x[0][0][0]))
+        pool = (lshr_cls + other_cls)[:max_classes_per_round]
+
+        def _apply_classes(
+            base_lns: Sequence[str],
+            cls_list: Sequence[Tuple[List[Tuple[int, str, int, int]], int]],
+            pval: int = 0,
+        ) -> str:
+            rew: Dict[str, str] = {}
+            for norm, _ in cls_list:
+                for _, v, rel_sg, off in norm:
+                    cval = ((pval + off) & M64) if rel_sg == 1 else ((off - pval) & M64)
+                    rew[v] = f"  {v} = add i64 0, {_s64(cval)}"
+            out = []
+            for ln in base_lns:
+                s = ln.strip()
+                if s.startswith("%") and " = " in s:
+                    d = s.split(" = ", 1)[0].strip()
+                    if d in rew:
+                        out.append(rew[d])
+                        continue
+                out.append(ln)
+            return "\n".join(out) + "\n"
+
+        inv_cls: List[Tuple[List[Tuple[int, str, int, int]], int]] = []
+        for item in pool:
+            _, max_k = item
+            mask = ((1 << (64 - max_k)) - 1) if max_k > 0 else M64
+            pvals = (0, 1, mask, 0x13579BDF2468ACE1 & mask)
+            ok = True
+            for pv in pvals:
+                try:
+                    t_ir = _apply_classes(lns, [item], pval=pv)
+                    if not np.all(_eval_ret_vec(t_ir, tr_env) == gt_tr):
+                        ok = False
+                        break
+                except Exception:
+                    ok = False
+                    break
+            if ok:
+                inv_cls.append(item)
+
+        if not inv_cls:
+            break
+
+        def _try_commit(cls_subset: Sequence[Tuple[List[Tuple[int, str, int, int]], int]]) -> Optional[str]:
+            try:
+                cand_raw = _apply_classes(lns, cls_subset, pval=0)
+                cand_opt = strip_poison_flags(opt_fn(cand_raw))
+                if np.all(_eval_ret_vec(cand_opt, ver_env) == gt_ver):
+                    return cand_opt
+            except Exception:
+                pass
+            return None
+
+        accepted_ir = _try_commit(inv_cls)
+        accepted_cnt = len(inv_cls)
+        if accepted_ir is None:
+            # Binary-search bisection for cross-class dependencies
+            acc_items: List[Tuple[List[Tuple[int, str, int, int]], int]] = []
+
+            def _bisect(chunk: List[Tuple[List[Tuple[int, str, int, int]], int]]) -> None:
+                if not chunk:
+                    return
+                if _try_commit(acc_items + chunk) is not None:
+                    acc_items.extend(chunk)
+                    return
+                if len(chunk) == 1:
+                    return
+                mid = len(chunk) // 2
+                _bisect(chunk[:mid])
+                _bisect(chunk[mid:])
+
+            _bisect(inv_cls)
+            accepted_cnt = len(acc_items)
+            accepted_ir = _try_commit(acc_items) if acc_items else None
+
+        if accepted_ir is None or accepted_cnt == 0:
+            break
+
+        rounds_done += 1
+        total_eliminated += accepted_cnt
+        prev_len = len(lns)
+        cur = accepted_ir
+        if len(cur.splitlines()) >= prev_len:
+            break
+
+    return cur, {
+        "start_lines": start_lines,
+        "end_lines": len(cur.splitlines()),
+        "rounds": rounds_done,
+        "classes_eliminated": total_eliminated,
+        "verified_probes": V,
     }

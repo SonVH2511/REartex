@@ -65,20 +65,6 @@ REartex started with curated prompts & skills for CTF and reverse engineering, b
 | **Vulnerability research & N-day analysis** | Planned | Support the vulnerability research / exploit-analysis role inside TI teams: structured binary patch diffing, root-cause and reachability analysis, vulnerability reproduction/verification tracking, and linking exploited CVEs directly to active campaigns and malware tooling. |
 | **Detection engineering & operational CTI delivery** | Planned | Connect verified sample, vulnerability, and campaign records to actionable defensive outputs (YARA/Sigma rule drafting, structured IOC/CTI bundle exports, and executive/technical intelligence briefs). |
 
-## Custom VM Devirtualization (Demo Kit)
-
-Alongside standard `kuna` routing in [re-vm-and-bytecode](skills/re-vm-and-bytecode/SKILL.md), REartex now publishes a **public demo** of its LLVM-based custom VM devirtualization toolkit under [`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md) *(other local deobfuscation kits remain private)*.
-
-- **Zero-host-execution lifting (`devirt_kit.py`, `vm_probe.py`, `concolic_lifter.py`, `vip_cfg_lifter.py`, `branch_stitcher.py`, `cfg_lifter.py`)**: Unicorn/Triton reconnaissance, rolling-key and direct-threaded VM lifting, Z3-guided multi-branch `VM_JCC` stitching, cyclic VIP-CFG loop recovery, and a unified `DevirtSession` CLI (`probe` / `lift` / `patch`).
-- **Z3-verified MBA simplification (`ir_passes.py`, `cobra_mba.py`, `mba_simplify.py`)**: Fixpoint LLVM `-O2`/`-O3` pipeline backed by built-in SiMBA plus optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) (persistent `--server` worker, up to 16 variables) and optional GAMBA — fail-closed with full-width equivalence checks and strict op-count reduction.
-- **Semantic peeling & differential verification (`semantic_peel.py`, `diff_oracle.py`, `pe_devirt_patcher.py`)**: General `Z/2^64Z` Smith Normal Form state peeling, fail-closed paired-mask collapsing, generalized limb-split repair, differential slot-sensitivity probing, Unicorn differential verification, and selective `.devirt` PE patching.
-
-### Field test (spoiler-free)
-
-Using the REartex agent harness, methodology skills, and the LLVM devirtualization workflow above (strictly static analysis and Unicorn emulation — no host execution of untrusted binaries), we solved a public custom-VM crackme challenge ([`ctf.lain.ovh`](https://ctf.lain.ovh/)) and placed **#8** on the solver board. Per the challenge author’s request, **no key, flag, or challenge solution details are included in this repository**.
-
-[![Solver leaderboard listing REartex harness at #8 on a public custom-VM CTF challenge](docs/images/reartex/devirt-ctf-solvers.png)](docs/images/reartex/devirt-ctf-solvers.png)
-
 ## Malware analysis and threat intelligence
 
 Select **Malware Analysis** when creating a reverse engineering task. Use **Report** to compare what you can establish from the sample with what other researchers observed in the field.
@@ -181,6 +167,20 @@ A reviewer can open the original activity behind a finding and check whether the
 ### Solver results
 
 The task tracks the status and output of background calculations. Resuming a calculation requires a checkpoint saved by the script. The run details show the runtime and isolation settings.
+
+## Custom VM Devirtualization (Demo Kit)
+
+Alongside standard `kuna` routing in [re-vm-and-bytecode](skills/re-vm-and-bytecode/SKILL.md), REartex includes a **public demo** of its LLVM-based custom VM devirtualization toolkit under [`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md) *(other local deobfuscation kits remain private)*.
+
+- **Zero-host-execution lifting (`devirt_kit.py`, `vm_probe.py`, `concolic_lifter.py`, `vip_cfg_lifter.py`, `threaded_vm_cfg.py`, `branch_stitcher.py`, `cfg_lifter.py`)**: Unicorn/Triton reconnaissance, rolling-key and direct-threaded multi-arm VM CFG lifting with native Clang `.dll`/`.so` oracle compilation, Z3-guided multi-branch `VM_JCC` stitching, cyclic VIP-CFG loop recovery, and a unified `DevirtSession` CLI (`probe` / `lift` / `patch`).
+- **Z3-verified MBA simplification (`ir_passes.py`, `cobra_mba.py`, `mba_simplify.py`)**: Fixpoint LLVM `-O2`/`-O3` pipeline backed by built-in SiMBA plus optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) (persistent `--server` worker, up to 16 variables) and optional GAMBA — fail-closed with full-width equivalence checks and strict op-count reduction.
+- **Semantic peeling & differential verification (`semantic_peel.py`, `diff_oracle.py`, `pe_devirt_patcher.py`)**: Structured DAG if-conversion, Boolean-masked A2B/B2A gadget detection, general `Z/2^64Z` Smith Normal Form state peeling, sound SSA unmasking, checkpoint algebra fitting (including smooth-prime modular exponentiation), fail-closed paired-mask collapsing, Unicorn differential verification, and selective `.devirt` PE patching.
+
+### deobf-kits test
+
+[This toolkit](deobf-kits/custom-vm-llvm/), [methodology skill set](skills/), and agent harness have been validated end-to-end on a real-case custom-VM crackme challenge ([`ctf.lain.ovh`](https://ctf.lain.ovh/)).
+
+[![Solver board listing the REartex harness on a real-case custom-VM crackme challenge](docs/images/reartex/devirt-ctf-solvers.png)](docs/images/reartex/devirt-ctf-solvers.png)
 
 ## Installation
 
