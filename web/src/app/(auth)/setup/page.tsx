@@ -70,7 +70,7 @@ export default function SetupPage() {
             <div className="absolute size-80 rounded-full border border-indigo-400/10" />
             <div className="absolute size-60 rounded-full border border-violet-400/12" />
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/logo-mark.svg" alt="REartex" width={210} height={119} className="relative" />
+            <img src="/logo-mark.svg" alt="REartex" width={200} height={128} className="relative" />
           </div>
           <div className="relative space-y-1.5">
             <h1 className="text-2xl font-medium tracking-[0.22em] text-zinc-100">
