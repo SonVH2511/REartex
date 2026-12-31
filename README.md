@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="web/public/logo-mark.svg" width="124" alt="REartex logo" />
+<img src="web/public/logo.svg" width="120" alt="REartex logo" />
 
 # REartex
 
