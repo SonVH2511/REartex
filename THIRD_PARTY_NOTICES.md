@@ -5,9 +5,12 @@ recognizers, address-mapping invariants, and reverse-engineering reference
 methodology adapted from open-source MIT-licensed components listed below.
 
 No proprietary or commercial disassembler/decompiler binaries (such as IDA Pro,
-Hex-Rays, Hopper, or JEB) are bundled or distributed with ARTEX. Any optional
-bridges or static JSON importers operate strictly on user-supplied analysis
-outputs under the user's own tool licenses.
+Hex-Rays, Hopper, or JEB) or external third-party MBA simplifier executables
+(such as Trail of Bits CoBRA or GAMBA) are bundled or distributed with ARTEX.
+Any optional bridges, CLI wrappers (e.g. `deobf-kits/custom-vm-llvm/cobra_mba.py`
+invoking a user-installed [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA)
+binary), or static JSON importers operate strictly on user-supplied tools and
+analysis outputs under their respective licenses.
 
 ---
 

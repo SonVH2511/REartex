@@ -49,7 +49,7 @@ The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/example
 - **v1.6.4 stability & i18n fixes**: Hardened Report Flow custom-artwork preservation and optimistic locking, task-overlay annotation coordinates, transitive TI source deletion checks, artifact lineage & same-VA symbol merging, `/analyze` cancel/concurrency handling, desktop Back-button splash recovery, and completed Turkish (`tr`) and Simplified Chinese (`zh-CN`) UI translations.
 - **Skill-driven custom Report Flow artwork (`POST /re/report-flow/image`)**: Replaced rigid JSON box-filling as the primary client diagram path with agent-authored 1920×1080 SVG/PNG diagrams following [malware-report-flow](skills/malware-report-flow/SKILL.md). Added XML-sanitized custom SVG storage, lossless PNG pass-through, `re_upload_report_flow_image` / MCP `reartex_upload_report_flow_image`, an **Upload Flow (SVG/PNG)** button + `Custom Artwork` badge in the Report Flow tab, and verbatim preservation across Web UI preview, ZIP bundles, and Word `.docx` exports.
 - **Read-only GitHub update checker**: Passive release/tag checking (`GET /api/update-check`), a manual **Check now** dialog in the workspace header, and a toggle under **System → Settings**. REartex never auto-downloads or executes updates.
-- **Includes all v1.6.3–v1.6.0 highlights**: Negative overlay symbol IDs & `/analyze` conflict guard (`409 Conflict`), async `/analyze` jobs with per-artifact dedup lock, unique surrogate IDs for task-overlay symbols (Migration `0031`), print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider & optional private `deobf-kits/` workspace *(bring-your-own scripts; not published)*, and multi-provider symbol provenance.
+- **Includes all v1.6.3–v1.6.0 highlights**: Negative overlay symbol IDs & `/analyze` conflict guard (`409 Conflict`), async `/analyze` jobs with per-artifact dedup lock, unique surrogate IDs for task-overlay symbols (Migration `0031`), print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider, public demo custom-VM devirtualization kit in [`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md) (LLVM IR lifting, optional CoBRA/GAMBA+Z3 MBA simplification, semantic `Z/2^64Z` peeling, differential Unicorn verification), and multi-provider symbol provenance.
 
 ## Roadmap
 
@@ -64,6 +64,20 @@ REartex started with curated prompts & skills for CTF and reverse engineering, b
 | **Broader OSINT & infrastructure pivoting** | Planned | Expand read-only pivoting beyond exact-IOC lookups into sample and infrastructure relationships (URLScan DOM/favicon/ASN pivots, MalwareBazaar attribute pivots, VirusTotal relations / passive DNS, Shodan/Censys certificate & JARM pivots) alongside contextual sources such as Telegram OSINT and threat feeds. |
 | **Vulnerability research & N-day analysis** | Planned | Support the vulnerability research / exploit-analysis role inside TI teams: structured binary patch diffing, root-cause and reachability analysis, vulnerability reproduction/verification tracking, and linking exploited CVEs directly to active campaigns and malware tooling. |
 | **Detection engineering & operational CTI delivery** | Planned | Connect verified sample, vulnerability, and campaign records to actionable defensive outputs (YARA/Sigma rule drafting, structured IOC/CTI bundle exports, and executive/technical intelligence briefs). |
+
+## Custom VM Devirtualization (Demo Kit)
+
+Alongside standard `kuna` routing in [re-vm-and-bytecode](skills/re-vm-and-bytecode/SKILL.md), REartex now publishes a **public demo** of its LLVM-based custom VM devirtualization toolkit under [`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md) *(other local deobfuscation kits remain private)*.
+
+- **Zero-host-execution lifting (`devirt_kit.py`, `vm_probe.py`, `concolic_lifter.py`, `vip_cfg_lifter.py`, `branch_stitcher.py`, `cfg_lifter.py`)**: Unicorn/Triton reconnaissance, rolling-key and direct-threaded VM lifting, Z3-guided multi-branch `VM_JCC` stitching, cyclic VIP-CFG loop recovery, and a unified `DevirtSession` CLI (`probe` / `lift` / `patch`).
+- **Z3-verified MBA simplification (`ir_passes.py`, `cobra_mba.py`, `mba_simplify.py`)**: Fixpoint LLVM `-O2`/`-O3` pipeline backed by built-in SiMBA plus optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) (persistent `--server` worker, up to 16 variables) and optional GAMBA — fail-closed with full-width equivalence checks and strict op-count reduction.
+- **Semantic peeling & differential verification (`semantic_peel.py`, `diff_oracle.py`, `pe_devirt_patcher.py`)**: General `Z/2^64Z` Smith Normal Form state peeling, fail-closed paired-mask collapsing, generalized limb-split repair, differential slot-sensitivity probing, Unicorn differential verification, and selective `.devirt` PE patching.
+
+### Field test (spoiler-free)
+
+Using the REartex agent harness, methodology skills, and the LLVM devirtualization workflow above (strictly static analysis and Unicorn emulation — no host execution of untrusted binaries), we solved a public custom-VM crackme challenge ([`ctf.lain.ovh`](https://ctf.lain.ovh/)) and placed **#8** on the solver board. Per the challenge author’s request, **no key, flag, or challenge solution details are included in this repository**.
+
+[![Solver leaderboard listing REartex harness at #8 on a public custom-VM CTF challenge](docs/images/reartex/devirt-ctf-solvers.png)](docs/images/reartex/devirt-ctf-solvers.png)
 
 ## Malware analysis and threat intelligence
 
