@@ -5,7 +5,7 @@
 # REartex
 
 **A self-hosted Reverse Engineering, CTF & Malware Analysis workspace for analysts and AI agents.**<br>
-Evolved from the [ARTEX](https://github.com/BaaRai/ARTEX) orchestration core — shipping curated RE/CTF prompts & skills, solver workflows, binary/malware analysis, and evidence-backed reporting today, with broader CTI capabilities planned on the [roadmap](#roadmap).
+Built on [ARTEX](https://github.com/BaaRai/ARTEX) — includes curated RE/CTF prompts and skills, solver workflows, binary and malware analysis, and evidence-backed reporting, with broader CTI features planned on the [roadmap](#roadmap).
 
 **[How I built REartex ↗](https://sonvh2511.github.io/post/?slug=blog4)** (Vietnamese)
 
@@ -48,24 +48,24 @@ The [showcase collection](https://github.com/SonVH2511/REartex/tree/main/example
 > [!NOTE]
 > Prebuilt releases are usually updated later than the source code (cuz I'm lazy to build). Some features mentioned in this README may already be in the source code but not yet in the latest release binary — if you want the newest version, clone the repository and [build from source](#installation).
 
-- **Public Custom VM Devirtualization Demo Kit ([`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md))**: Published a public LLVM-based custom VM devirtualization toolkit featuring Unicorn/Triton reconnaissance, rolling-key & direct-threaded multi-arm VM CFG lifting (`threaded_vm_cfg.py`) with native Clang `.dll`/`.so` oracle compilation, optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) persistent `--server` MBA simplification (`cobra_mba.py`), structured DAG if-conversion, Boolean-masked A2B/B2A gadget detection, `Z/2^64Z` SNF state peeling, sound SSA unmasking, checkpoint algebra fitting (`semantic_peel.py`), and differential Unicorn verification.
-- **External-Agent UX, Raw Upload & Provenance Hardening**: Added a live **`External Agent Active`** status badge when a paused task has active external leases, solver jobs, or external-brain intents; exempted `POST /api/re/artifacts/upload` from the 32 MiB JSON body cap (restoring up to 512 MiB raw uploads); accepted `provenance_activity_id` as an alias of `activity_id` on `/brain/facts` (rejecting mismatched pairs with `400`); eliminated false `"without disasm or pseudocode"` warnings when importing symbols onto VAs that already have stored IDA/Ghidra code; and added `--bind-artifact` / `--va` / `--bindings-json` flags to `reartex_cli.py log-finding`.
-- **Hardened RE Methodology Skills & Flow References**: Added five devirtualization & solver pivot gates across `re-vm-and-bytecode`, `re-solvers-and-crypto`, `re-methodology`, and `re-artex-api`, plus the AMSP ISO 1920×1080 flow diagram reference for `malware-report-flow`.
-- **Includes all v1.6.4–v1.6.0 highlights**: Interactive CFG graph & full `Pseudocode` / `ASM` / `Linear` views, skill-driven custom Report Flow artwork (`POST /re/report-flow/image`), read-only GitHub update checker, negative overlay symbol IDs & `/analyze` `409 Conflict` guard, async `/analyze` jobs, print-grade 2x-DPI `cfg` / `cfg_overview` PoCs, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization provider, multi-provider symbol provenance, and completed Turkish (`tr`) & Simplified Chinese (`zh-CN`) UI translations.
+- **Public Custom VM Devirtualization Demo Kit ([`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md))**: Published a public demo of our LLVM-based custom VM devirtualization kit — covering Unicorn/Triton lifting, multi-branch VM CFG recovery with compiled native oracles, optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) MBA simplification, algebraic state peeling, and differential verification.
+- **External-Agent UX & Reliability Fixes**: Added a live **`External Agent Active`** badge on paused tasks when an external agent or solver job is still running, restored large binary uploads up to 512 MiB, fixed silent evidence downgrades and false symbol-import warnings, and added artifact/address binding flags to `reartex_cli.py`.
+- **Upgraded RE Playbooks & Flow References**: Refined the VM, solver, methodology, and API skills with clearer pivot rules (avoiding wasted brute-force or blind MBA loops), and added a new 1920×1080 flow diagram reference for malware reports.
+- **Includes all v1.6.x highlights**: Interactive CFG and split `Pseudocode` / `ASM` / `Linear` views, custom SVG/PNG malware flow diagrams, read-only update checker, background decompilation jobs, persistent headless IDA (`idalib`) sessions, `kuna` devirtualization support, and Turkish (`tr`) & Simplified Chinese (`zh-CN`) UI translations.
 
 ## Roadmap
 
 > [!NOTE]
-> **Planned — not yet implemented:** The capabilities listed below represent future direction and are **not available in current releases yet**. See [Features](#features) and [Latest Release](#latest-release) for everything implemented and usable today.
+> **Planned — not yet implemented:** The features below are future plans and are **not available yet**. See [Features](#features) and [Latest Release](#latest-release) for what works today.
 
-REartex started with curated prompts & skills for CTF and reverse engineering, binary analysis, and malware reporting — and plans to expand toward broader **Cyber Threat Intelligence (CTI)** workflows in future releases.
+REartex started with prompts and skills for CTF, reverse engineering, binary analysis, and malware reporting — and plans to grow toward broader **Cyber Threat Intelligence (CTI)** workflows in future updates.
 
-| Planned area | Status | What we are building toward |
+| Planned area | Status | What we want to add |
 | --- | --- | --- |
-| **Campaign hunting & cross-task clustering** | Planned | Introduce a Campaign / Cluster layer across tasks to correlate multiple samples, code-signing certificates, PDB/Rich headers, imphash/TLSH similarity, YARA matches, decoy artifacts, and shared C2 infrastructure — rather than analyzing every sample in isolation. |
-| **Broader OSINT & infrastructure pivoting** | Planned | Expand read-only pivoting beyond exact-IOC lookups into sample and infrastructure relationships (URLScan DOM/favicon/ASN pivots, MalwareBazaar attribute pivots, VirusTotal relations / passive DNS, Shodan/Censys certificate & JARM pivots) alongside contextual sources such as Telegram OSINT and threat feeds. |
-| **Vulnerability research & N-day analysis** | Planned | Support the vulnerability research / exploit-analysis role inside TI teams: structured binary patch diffing, root-cause and reachability analysis, vulnerability reproduction/verification tracking, and linking exploited CVEs directly to active campaigns and malware tooling. |
-| **Detection engineering & operational CTI delivery** | Planned | Connect verified sample, vulnerability, and campaign records to actionable defensive outputs (YARA/Sigma rule drafting, structured IOC/CTI bundle exports, and executive/technical intelligence briefs). |
+| **Campaign hunting & cross-task clustering** | Planned | Group related tasks into campaigns by matching shared certificates, PDB/Rich headers, imphash/TLSH similarity, YARA hits, decoys, and C2 infrastructure. |
+| **Broader OSINT & infrastructure pivoting** | Planned | Pivot beyond single-IOC lookups into related samples and infrastructure (URLScan, MalwareBazaar, VirusTotal relations, passive DNS, Shodan/Censys), plus threat feeds and Telegram OSINT. |
+| **Vulnerability research & N-day analysis** | Planned | Binary patch diffing, root-cause and reachability tracking, PoC verification, and linking exploited CVEs to malware families and campaigns. |
+| **Detection engineering & CTI delivery** | Planned | Turn verified findings into YARA/Sigma rules, structured IOC/CTI bundles, and technical or executive briefs. |
 
 ## Malware analysis and threat intelligence
 
@@ -99,7 +99,7 @@ Lookup history preserves the date, provider responses, family names and tags. Wh
 | --- | --- |
 | **Intel & Sources** | Compare the original passage with the claim and check which observations are independent. |
 | **IOC & C2** | Review defanged indicators by role, stage and verification status. Check command direction and conditions, including handlers that are only stubs. |
-| **Flow** | Upload bespoke 1920×1080 SVG/PNG infection flows generated by an agent (or analyst) following the [malware-report-flow](skills/malware-report-flow/SKILL.md) visual contract, or fall back to structured JSON. REartex preserves custom artwork verbatim across preview, ZIP, and DOCX exports while flagging Execution Flow drift. |
+| **Flow** | Upload custom 1920×1080 SVG/PNG infection diagrams created by an agent or analyst (following [malware-report-flow](skills/malware-report-flow/SKILL.md)), or use the built-in JSON diagram. Uploaded diagrams are kept as-is across previews, ZIP bundles, and Word exports. |
 | **PoCs** | Inspect code captures and imported screenshots at full size. Choose which figures to approve for the client. |
 | **Client Report** | Compare a draft with its preview, review citations and export the approved text and figures. |
 | **Tech Dump** | Generate technical Markdown for an analyst, such as a protocol description or a firmware overview. |
@@ -108,14 +108,14 @@ The Android case below shows how the stages fit together. **Report Flow** export
 
 [![Report Flow for an Android sample showing the stages and a summary of capabilities](docs/images/reartex/report-flow.png)](docs/images/reartex/report-flow.png)
 
-#### Report Flow: Built-in JSON Renderer vs. Skill-Driven AI Artwork
+#### Report Flow: Built-in JSON Diagram vs. AI-Generated Custom Diagram
 
-Filling structured JSON fields works well for interactive Binary Topology navigation (`Execution Flow`), but produces repetitive uniform boxes for client-facing malware reports. Instead, REartex lets agents follow the [malware-report-flow](skills/malware-report-flow/SKILL.md) design contract (`references/lxbase_flow_reference.png` + `assets/style-tokens.json`) to author custom 1920×1080 SVG/PNG diagrams directly — with tailored vector pictograms, inline sub-pipelines, varied card widths, and red checkmark callouts — and upload them via `POST /api/tasks/{id}/re/report-flow/image` (MCP `reartex_upload_report_flow_image`, or **Upload Flow (SVG/PNG)** in the UI). REartex sanitizes custom SVGs, returns uploaded PNGs losslessly, and embeds the exact artwork into the Web UI, ZIP bundle, and Word `.docx` export.
+The built-in JSON diagram works well for navigating **Execution Flow** inside the app, but tends to look repetitive in client reports. Using the [malware-report-flow](skills/malware-report-flow/SKILL.md) skill, an agent can draw a clean 1920×1080 SVG or PNG infection flow directly and upload it via the API, MCP, or the **Upload Flow (SVG/PNG)** button. REartex sanitizes SVGs, keeps PNGs untouched, and embeds the exact image in the Web UI, ZIP export, and Word `.docx` report.
 
-| Built-in JSON box renderer (Before) | AI skill-generated custom artwork (After — `malware-report-flow`) |
+| Built-in JSON diagram (Before) | AI-generated custom diagram (After — `malware-report-flow`) |
 | :---: | :---: |
 | [![Auto-rendered JSON box flow diagram for a Trend Micro AMSP sideloading stager](docs/images/reartex/report-flow-auto-rendered.png)](docs/images/reartex/report-flow-auto-rendered.png) | [![Agent-authored 1920x1080 SVG flow diagram for the same Trend Micro AMSP sideloading stager following the malware-report-flow skill](docs/images/reartex/report-flow-skill-generated.png)](docs/images/reartex/report-flow-skill-generated.png) |
-| Rigid equal-width cards, repeated generic `[BIN]` icons, text compressed into uniform pills. | Bespoke per-stage pictograms (ISO/LNK/terminal/DLL/Registry/Mutex), inline horizontal decode-to-callback pipeline, clear branch/relaunch arrows, and dashed offline Stage-2 boundary. |
+| Uniform boxes, repeated generic icons, and cramped labels. | Clear per-stage icons, horizontal decode-to-callback flow, clean branch arrows, and a clear offline Stage-2 boundary. |
 
 Through the [MCP bridge](#external-agents), an agent can also prepare excerpts with highlighted lines and callouts, or render an offline map comparing two groups of countries. These figures go through the same approval step as screenshots.
 
@@ -172,15 +172,15 @@ The task tracks the status and output of background calculations. Resuming a cal
 
 ## Custom VM Devirtualization (Demo Kit)
 
-Alongside standard `kuna` routing in [re-vm-and-bytecode](skills/re-vm-and-bytecode/SKILL.md), REartex includes a **public demo** of its LLVM-based custom VM devirtualization toolkit under [`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md) *(other local deobfuscation kits remain private)*.
+Alongside `kuna` support in [re-vm-and-bytecode](skills/re-vm-and-bytecode/SKILL.md), REartex includes a **public demo** of its LLVM-based custom VM devirtualization kit in [`deobf-kits/custom-vm-llvm/`](deobf-kits/custom-vm-llvm/README.md) *(other local deobfuscation kits remain private)*.
 
-- **Zero-host-execution lifting (`devirt_kit.py`, `vm_probe.py`, `concolic_lifter.py`, `vip_cfg_lifter.py`, `threaded_vm_cfg.py`, `branch_stitcher.py`, `cfg_lifter.py`)**: Unicorn/Triton reconnaissance, rolling-key and direct-threaded multi-arm VM CFG lifting with native Clang `.dll`/`.so` oracle compilation, Z3-guided multi-branch `VM_JCC` stitching, cyclic VIP-CFG loop recovery, and a unified `DevirtSession` CLI (`probe` / `lift` / `patch`).
-- **Z3-verified MBA simplification (`ir_passes.py`, `cobra_mba.py`, `mba_simplify.py`)**: Fixpoint LLVM `-O2`/`-O3` pipeline backed by built-in SiMBA plus optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) (persistent `--server` worker, up to 16 variables) and optional GAMBA — fail-closed with full-width equivalence checks and strict op-count reduction.
-- **Semantic peeling & differential verification (`semantic_peel.py`, `diff_oracle.py`, `pe_devirt_patcher.py`)**: Structured DAG if-conversion, Boolean-masked A2B/B2A gadget detection, general `Z/2^64Z` Smith Normal Form state peeling, sound SSA unmasking, checkpoint algebra fitting (including smooth-prime modular exponentiation), fail-closed paired-mask collapsing, Unicorn differential verification, and selective `.devirt` PE patching.
+- **Emulated lifting & CFG recovery**: Uses Unicorn/Triton to trace and lift VM handlers to LLVM IR without running untrusted binaries on the host, with multi-branch CFG recovery and optional native `.dll`/`.so` oracle compilation via Clang.
+- **Verified MBA simplification**: Runs iterative LLVM `-O2`/`-O3` passes combined with built-in Z3/SiMBA simplification plus optional [Trail of Bits CoBRA](https://github.com/trailofbits/CoBRA) and GAMBA — only keeping simplifications proven equivalent.
+- **State peeling & verification**: Peels algebraic/masked state layers (`semantic_peel.py`), cross-checks simplified code against the original VM in Unicorn, and supports patching recovered code back into PE binaries. See [the kit README](deobf-kits/custom-vm-llvm/README.md) for module details.
 
 ### deobf-kits test
 
-[This toolkit](deobf-kits/custom-vm-llvm/), [methodology skill set](skills/), and agent harness have been validated end-to-end on a real-case custom-VM crackme challenge ([`ctf.lain.ovh`](https://ctf.lain.ovh/)).
+[This toolkit](deobf-kits/custom-vm-llvm/), [methodology skill set](skills/), and agent harness were tested on a real-case custom-VM crackme challenge ([`ctf.lain.ovh`](https://ctf.lain.ovh/)).
 
 [![Solver board listing the REartex harness on a real-case custom-VM crackme challenge](docs/images/reartex/devirt-ctf-solvers.png)](docs/images/reartex/devirt-ctf-solvers.png)
 
