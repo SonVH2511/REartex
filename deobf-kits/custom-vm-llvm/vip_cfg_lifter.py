@@ -30,7 +30,7 @@ import re
 import struct
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import capstone
 from capstone import x86_const as cs_x86
@@ -66,11 +66,13 @@ from diff_oracle import (
     DEFAULT_STACK_SIZE,
     DEFAULT_STUB_BASE,
     MockFn,
+    RDTSCSpec,
     TestVector,
     _page_align_down,
     _page_align_up,
     build_synthetic_teb_peb_blobs,
     install_spoof_cpuid_hook,
+    next_rdtsc_value,
     setup_windows_teb_peb,
 )
 from ir_passes import FixpointResult, optimize_ir_fixpoint
@@ -137,6 +139,8 @@ class VIPCFGLiftResult:
     unguarded_jcc_vas: List[int] = field(default_factory=list)
     rolling_key_bits: int = 64
     stopped_at_stop_vas: List[int] = field(default_factory=list)
+    vip_regs: List[str] = field(default_factory=list)
+    rolling_key_regs_by_vip: Dict[str, Tuple[Optional[str], int]] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +156,7 @@ def _trace_with_dispatch_snaps(
     address_mocks: Optional[Dict[int, Tuple[str, MockFn]]] = None,
     max_steps: int = 250_000,
     auto_outline_vm_exits: bool = False,
-    fixed_rdtsc: Optional[int] = None,
+    fixed_rdtsc: RDTSCSpec = None,
     stop_vas: Optional[Iterable[int]] = None,
 ) -> _DispatchTrace:
     uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
@@ -286,7 +290,14 @@ def _trace_with_dispatch_snaps(
     ro_reads_by_step: Dict[int, List[int]] = defaultdict(list)
     written_pages: Set[int] = set()
     insn_cache: Dict[int, Optional[capstone.CsInsn]] = {}
-    state: Dict[str, Any] = {"insns": 0, "calls": [], "pending_dispatch": False, "pending_cpuid": None, "pending_rdtsc": None}
+    state: Dict[str, Any] = {
+        "insns": 0,
+        "calls": [],
+        "pending_dispatch": False,
+        "pending_cpuid": None,
+        "pending_rdtsc": None,
+        "rdtsc_call_idx": 0,
+    }
 
     def get_ins(addr: int, raw: bytes) -> Optional[capstone.CsInsn]:
         ins = insn_cache.get(addr)
@@ -324,9 +335,11 @@ def _trace_with_dispatch_snaps(
 
         if state["pending_rdtsc"] is not None:
             rt = state["pending_rdtsc"]
-            if fixed_rdtsc is not None:
-                lo_v = fixed_rdtsc & 0xFFFFFFFF
-                hi_v = (fixed_rdtsc >> 32) & 0xFFFFFFFF
+            rv = next_rdtsc_value(fixed_rdtsc, state["rdtsc_call_idx"])
+            state["rdtsc_call_idx"] += 1
+            if rv is not None:
+                lo_v = rv & 0xFFFFFFFF
+                hi_v = (rv >> 32) & 0xFFFFFFFF
                 u.reg_write(uc_x86.UC_X86_REG_RAX, lo_v)
                 u.reg_write(uc_x86.UC_X86_REG_RDX, hi_v)
                 rt.rdtsc_out = (lo_v, hi_v)
@@ -569,6 +582,186 @@ def detect_vip_register(
     return best_reg
 
 
+def detect_vip_registers(
+    image: CodeImage,
+    traces: Sequence[_DispatchTrace],
+    max_vips: int = 3,
+) -> List[str]:
+    """
+    Detect either a single VIP register OR a complementary Multi-VIP / Dual-VM set
+    (e.g. VMP 3.6+ functions swapping VIP between `rsi` and `rdi` across VM context
+    switches).
+
+    Returns `[single_reg]` whenever `detect_vip_register` succeeds, or `[reg1, reg2, ...]`
+    when 2..`max_vips` registers jointly cover `>= 75%` of all dispatch boundaries with
+    strong RO bytecode read correlation (`near_read_hits`). Returns `[]` if no reliable
+    VIP set is found.
+    """
+    single = detect_vip_register(image, traces)
+    if single is not None:
+        return [single]
+
+    ro_all = list(image.ro_ranges) + list(image.rwx_exec_ranges)
+    total_dispatches = sum(len(tr.dispatch_indices) for tr in traces)
+    if total_dispatches == 0:
+        return []
+
+    # Per-register coverage bitset (dispatch slot indices) + local RO-read correlation
+    reg_covered: Dict[str, Set[Tuple[int, int]]] = {}
+    reg_near_reads: Dict[str, int] = {}
+    reg_uniq_ro: Dict[str, Set[int]] = {}
+    for rn in _CAND_VIP_GPRS:
+        cov: Set[Tuple[int, int]] = set()
+        near = 0
+        uniqs: Set[int] = set()
+        for ti, tr in enumerate(traces):
+            d_list = tr.dispatch_indices
+            n_st = len(tr.steps)
+            for k, d_idx in enumerate(d_list):
+                v = tr.gpr_snaps[d_idx].get(rn, 0)
+                if not _in_any_range(v, ro_all):
+                    continue
+                cov.add((ti, k))
+                uniqs.add(v)
+                e_idx = d_list[k + 1] if (k + 1) < len(d_list) else n_st
+                hit_r = False
+                for si in range(d_idx, min(e_idx, d_idx + 40)):
+                    for ra in tr.ro_reads_by_step.get(si, ()):
+                        if abs(ra - v) <= 16:
+                            hit_r = True
+                            break
+                    if hit_r:
+                        break
+                if hit_r:
+                    near += 1
+        # Require actual bytecode-read evidence + meaningful coverage to reject data pointers
+        if near >= max(2, int(0.05 * total_dispatches)) and len(uniqs) >= 2:
+            reg_covered[rn] = cov
+            reg_near_reads[rn] = near
+            reg_uniq_ro[rn] = uniqs
+
+    if not reg_covered:
+        return []
+
+    selected: List[str] = []
+    covered_union: Set[Tuple[int, int]] = set()
+    for _ in range(max(1, max_vips)):
+        best_rn: Optional[str] = None
+        best_gain = -1.0
+        for rn, cov in reg_covered.items():
+            if rn in selected:
+                continue
+            new_cov = len(cov - covered_union)
+            if new_cov < max(2, int(0.08 * total_dispatches)):
+                continue
+            gain = new_cov * 2.0 + reg_near_reads[rn] * 1.5 + min(len(reg_uniq_ro[rn]), 100)
+            if gain > best_gain:
+                best_gain = gain
+                best_rn = rn
+        if best_rn is None:
+            break
+        selected.append(best_rn)
+        covered_union |= reg_covered[best_rn]
+        if len(covered_union) >= 0.92 * total_dispatches:
+            break
+
+    if len(covered_union) < 0.75 * total_dispatches:
+        return []
+    return selected
+
+
+def _select_dispatch_vips(
+    tr: _DispatchTrace,
+    vip_regs: Sequence[str],
+    ro_ranges_all: Sequence[Tuple[int, int]],
+) -> List[Tuple[int, Any]]:
+    """
+    Resolve each dispatch boundary in `tr` to either:
+      - `(d_idx, vip_va: int)` in single-VIP mode (`len(vip_regs) == 1`), OR
+      - `(d_idx, (active_vip_reg: str, vip_va: int))` in multi-VIP mode (`len(vip_regs) >= 2`).
+
+    In multi-VIP mode, resolves overlapping RO-valued registers at a dispatch via
+    (1) RO-read proximity within the first 40 steps of that dispatch slice,
+    (2) small bytecode stride to the next dispatch, and (3) VM continuity tie-breaker.
+    """
+    d_list = tr.dispatch_indices
+    n_st = len(tr.steps)
+    if len(vip_regs) == 1:
+        vr = vip_regs[0]
+        vd: List[Tuple[int, Any]] = []
+        prev_v: Optional[int] = None
+        prev_rip: Optional[int] = None
+        for d_idx in d_list:
+            v = tr.gpr_snaps[d_idx].get(vr, 0)
+            rip = tr.steps[d_idx].va if d_idx < n_st else -1
+            if _in_any_range(v, ro_ranges_all) and (v != prev_v or rip == prev_rip):
+                vd.append((d_idx, v))
+                prev_v = v
+                prev_rip = rip
+        return vd
+
+    vd_m: List[Tuple[int, Any]] = []
+    prev_key: Optional[Tuple[str, int]] = None
+    prev_reg: Optional[str] = None
+    prev_rip = -1
+    for k, d_idx in enumerate(d_list):
+        sn = tr.gpr_snaps[d_idx]
+        cands = [(rn, sn.get(rn, 0)) for rn in vip_regs if _in_any_range(sn.get(rn, 0), ro_ranges_all)]
+        if not cands:
+            continue
+        if len(cands) == 1:
+            chosen_reg, chosen_v = cands[0]
+        else:
+            e_idx = d_list[k + 1] if (k + 1) < len(d_list) else n_st
+            nxt_sn = tr.gpr_snaps[d_list[k + 1]] if (k + 1) < len(d_list) else None
+            best_sc = -1
+            chosen_reg, chosen_v = cands[0]
+            for rn, v in cands:
+                sc = 0
+                for si in range(d_idx, min(e_idx, d_idx + 40)):
+                    for ra in tr.ro_reads_by_step.get(si, ()):
+                        if abs(ra - v) <= 16:
+                            sc += 100
+                            break
+                if nxt_sn is not None:
+                    nv = nxt_sn.get(rn, 0)
+                    if 1 <= abs(nv - v) <= 64:
+                        sc += 20
+                if rn == prev_reg:
+                    sc += 5
+                if sc > best_sc:
+                    best_sc = sc
+                    chosen_reg, chosen_v = rn, v
+        key = (chosen_reg, chosen_v)
+        rip = tr.steps[d_idx].va if d_idx < n_st else -1
+        if key != prev_key or rip == prev_rip:
+            vd_m.append((d_idx, key))
+            prev_key = key
+            prev_reg = chosen_reg
+            prev_rip = rip
+    return vd_m
+
+
+def _vip_node_reg(node_key: Any, default_reg: str) -> str:
+    return node_key[0] if isinstance(node_key, tuple) else default_reg
+
+
+def _vip_node_va(node_key: Any) -> int:
+    return int(node_key[1]) if isinstance(node_key, tuple) else int(node_key)
+
+
+def _vip_node_label(node_key: Any) -> str:
+    if isinstance(node_key, tuple):
+        return f"vip_{node_key[0]}_{node_key[1]:x}"
+    return f"vip_{int(node_key):x}"
+
+
+def _vip_node_prefix(node_key: Any) -> str:
+    if isinstance(node_key, tuple):
+        return f"v_{node_key[0]}_{node_key[1]:x}"
+    return f"v_{int(node_key):x}"
+
+
 _CAND_ROLLING_KEY_GPRS = (
     "rbx", "rbp", "r12", "r13", "r14", "r15",
     "rsi", "rdi", "r8", "r9", "r10", "r11", "rax", "rcx", "rdx",
@@ -579,6 +772,8 @@ def detect_rolling_key_register_with_width(
     traces: Sequence[_DispatchTrace],
     vip_reg: str,
     ro_ranges_all: Sequence[Tuple[int, int]],
+    *,
+    vip_regs_context: Optional[Sequence[str]] = None,
 ) -> Tuple[Optional[str], int]:
     """
     Auto-detect a VMP 3.x / custom-VM **rolling bytecode decryption key register**
@@ -590,18 +785,24 @@ def detect_rolling_key_register_with_width(
         where upper 56 bits retain unrelated caller pointer/scratch values across
         handler dispatches!).
 
-    Selection criteria strictly reject stack pointers, secondary RO pointers, and
-    data/counter registers whose value varies across repeated visits to the same VIP.
+    When `vip_regs_context` has `>= 2` VIP registers (Dual-VM / Multi-VIP mode),
+    filters dispatches to ONLY those owned by `vip_reg` so each VM's rolling key
+    is detected independently without cross-VM contamination.
     """
     valid_by_trace: List[List[Tuple[int, int]]] = []
+    excluded_vips = set(vip_regs_context) if vip_regs_context else {vip_reg}
     for tr in traces:
-        vd: List[Tuple[int, int]] = []
-        prev_vip: Optional[int] = None
-        for d_idx in tr.dispatch_indices:
-            v = tr.gpr_snaps[d_idx].get(vip_reg, 0)
-            if _in_any_range(v, ro_ranges_all) and v != prev_vip:
-                vd.append((d_idx, v))
-                prev_vip = v
+        if vip_regs_context and len(vip_regs_context) >= 2:
+            raw_vd = _select_dispatch_vips(tr, vip_regs_context, ro_ranges_all)
+            vd = [(d_idx, _vip_node_va(k)) for d_idx, k in raw_vd if _vip_node_reg(k, vip_reg) == vip_reg]
+        else:
+            vd = []
+            prev_vip: Optional[int] = None
+            for d_idx in tr.dispatch_indices:
+                v = tr.gpr_snaps[d_idx].get(vip_reg, 0)
+                if _in_any_range(v, ro_ranges_all) and v != prev_vip:
+                    vd.append((d_idx, v))
+                    prev_vip = v
         if vd:
             valid_by_trace.append(vd)
     if not valid_by_trace:
@@ -611,7 +812,7 @@ def detect_rolling_key_register_with_width(
     best_width = 64
     best_score = -1.0
     for rank, rn in enumerate(_CAND_ROLLING_KEY_GPRS):
-        if rn == vip_reg:
+        if rn in excluded_vips:
             continue
         vals64_by_vip: Dict[int, Set[int]] = defaultdict(set)
         vals8_by_vip: Dict[int, Set[int]] = defaultdict(set)
@@ -706,28 +907,30 @@ def detect_rolling_key_register(
 
 @dataclass
 class _VIPExecSlice:
-    vip: int
+    vip: Any
     steps: List[TraceStep]
-    next_vip: Optional[int]  # None -> architectural return to DEFAULT_RET_SENTINEL
+    next_vip: Optional[Any]  # None -> architectural return to DEFAULT_RET_SENTINEL
 
 
 @dataclass
 class _VIPSuperBlock:
-    header_vip: int
-    vip_chain: List[int]
+    header_vip: Any
+    vip_chain: List[Any]
     # Multiple observed step traces for this super-block (enables intra-block native Jcc trees!)
     step_traces: List[List[TraceStep]] = field(default_factory=list)
-    succ_vips: List[int] = field(default_factory=list)
+    succ_vips: List[Any] = field(default_factory=list)
     returns: bool = False
     truncated: bool = False
     header_key: Optional[int] = None
     header_key_bits: int = 64
+    header_vip_reg: str = ""
+    header_key_reg: Optional[str] = None
 
 
 def _compute_cfg_natural_loops(
-    entry_vips: Sequence[int],
-    super_blocks: Dict[int, _VIPSuperBlock],
-) -> Tuple[List[Tuple[int, int]], List[Dict[str, Any]]]:
+    entry_vips: Sequence[Any],
+    super_blocks: Dict[Any, _VIPSuperBlock],
+) -> Tuple[List[Tuple[Any, Any]], List[Dict[str, Any]]]:
     """
     K08: Compute exact dominance-based CFG back-edges and natural loops on the
     final VIP super-block CFG, cleanly separated from raw trace revisit edges.
@@ -737,11 +940,11 @@ def _compute_cfg_natural_loops(
     if not valid_entries:
         return [], []
 
-    # 1. Reachable subgraph from `valid_entries` (using synthetic root -1)
-    SYN_ROOT = -1
-    succs: Dict[int, List[int]] = {SYN_ROOT: list(dict.fromkeys(valid_entries))}
-    reachable: List[int] = []
-    seen: Set[int] = set()
+    # 1. Reachable subgraph from `valid_entries` (using synthetic root "__SYN_ROOT__")
+    SYN_ROOT: Any = "__SYN_ROOT__"
+    succs: Dict[Any, List[Any]] = {SYN_ROOT: list(dict.fromkeys(valid_entries))}
+    reachable: List[Any] = []
+    seen: Set[Any] = set()
     q = list(valid_entries)
     while q:
         cur = q.pop(0)
@@ -755,7 +958,7 @@ def _compute_cfg_natural_loops(
             if sv not in seen:
                 q.append(sv)
 
-    preds: Dict[int, Set[int]] = {v: set() for v in reachable}
+    preds: Dict[Any, Set[Any]] = {v: set() for v in reachable}
     preds[SYN_ROOT] = set()
     for u in [SYN_ROOT] + reachable:
         for v in succs.get(u, ()):
@@ -763,7 +966,7 @@ def _compute_cfg_natural_loops(
 
     # 2. Iterative dominators until fixpoint
     all_nodes = {SYN_ROOT} | set(reachable)
-    dom: Dict[int, Set[int]] = {SYN_ROOT: {SYN_ROOT}}
+    dom: Dict[Any, Set[Any]] = {SYN_ROOT: {SYN_ROOT}}
     for v in reachable:
         dom[v] = set(all_nodes)
 
@@ -785,8 +988,8 @@ def _compute_cfg_natural_loops(
                 changed = True
 
     # 3. True dominator back-edges & natural loop bodies (reverse BFS from src stopping at header)
-    dom_back_edges: List[Tuple[int, int]] = []
-    srcs_by_header: Dict[int, List[int]] = defaultdict(list)
+    dom_back_edges: List[Tuple[Any, Any]] = []
+    srcs_by_header: Dict[Any, List[Any]] = defaultdict(list)
     for u in reachable:
         for h in succs.get(u, ()):
             if h in dom[u]:
@@ -796,7 +999,7 @@ def _compute_cfg_natural_loops(
 
     natural_loops: List[Dict[str, Any]] = []
     for h, b_srcs in srcs_by_header.items():
-        body: Set[int] = {h}
+        body: Set[Any] = {h}
         stk = list(b_srcs)
         while stk:
             cur = stk.pop()
@@ -807,64 +1010,59 @@ def _compute_cfg_natural_loops(
                 if p != SYN_ROOT and p not in body:
                     stk.append(p)
         natural_loops.append({
-            "header_vip": h,
-            "body_vips": sorted(body),
-            "back_edge_srcs": sorted(b_srcs),
+            "header_vip": _vip_node_va(h),
+            "body_vips": sorted(_vip_node_va(x) for x in body),
+            "back_edge_srcs": sorted(_vip_node_va(x) for x in b_srcs),
         })
     return dom_back_edges, natural_loops
 
 
 def _partition_traces_into_vip_cfg(
     traces: Sequence[_DispatchTrace],
-    vip_reg: str,
+    vip_reg: Union[str, Sequence[str]],
     ro_ranges_all: Sequence[Tuple[int, int]],
     rolling_key_reg: Optional[str] = None,
     fuse_straight_line: bool = False,
     rolling_key_bits: int = 64,
+    rolling_keys_by_vip: Optional[Dict[str, Tuple[Optional[str], int]]] = None,
 ) -> Tuple[
     List[List[TraceStep]],
-    List[int],
-    Dict[int, _VIPSuperBlock],
-    List[Tuple[int, int]],
+    List[Any],
+    Dict[Any, _VIPSuperBlock],
+    List[Tuple[Any, Any]],
     List[Dict[str, Any]],
-    List[Tuple[int, int]],
-    List[int],
+    List[Tuple[Any, Any]],
+    List[Any],
 ]:
     """
-    Partition dispatch traces into:
-      - `prologue_traces`: step lists from `entry_va` to first VIP dispatch (ALL traces, K05!)
-      - `entry_vips`: ordered unique initial VIPs entered from prologues (K05!)
-      - `super_blocks`: fused VIP Basic Blocks (`header_vip -> _VIPSuperBlock`)
-      - `dom_back_edges`: dominance-verified CFG back-edges `(src_bb_vip, dst_header_vip)` (K08)
-      - `natural_loops`: dominance-verified natural loop descriptors (K08)
-      - `trace_revisit_edges`: raw trace-level revisit edges (K08, distinct from CFG back-edges)
-      - `truncated_vips`: VIPs where a trace was truncated by budget or fault (K01)
+    Partition dispatch traces into VIP Basic Blocks / super-blocks, supporting BOTH:
+      - Single-VIP (`vip_reg="rsi"`): integer node keys `vip_va` (100% backward compatible),
+      - Multi-VIP / Dual-VM (`vip_reg=["rsi", "rdi"]`): `(active_reg, vip_va)` node keys
+        with independent per-VM rolling keys (`rolling_keys_by_vip`).
     """
-    prologue_traces: List[List[TraceStep]] = []
-    entry_vips: List[int] = []
-    vip_slices_by_vip: Dict[int, List[_VIPExecSlice]] = defaultdict(list)
-    vip_edges: Dict[int, List[int]] = defaultdict(list)
-    vip_preds: Dict[int, Set[int]] = defaultdict(set)
-    vip_returns: Set[int] = set()
-    vip_truncated: Set[int] = set()
-    raw_trace_revisits: List[Tuple[int, int]] = []
-    back_edges_dfs: List[Tuple[int, int]] = []
+    vip_regs_list = [vip_reg] if isinstance(vip_reg, str) else list(vip_reg)
+    if not vip_regs_list:
+        raise ValueError("vip_reg must name at least one VIP register")
+    default_vr = vip_regs_list[0]
+    key_map: Dict[str, Tuple[Optional[str], int]] = {}
+    if rolling_keys_by_vip:
+        key_map.update(rolling_keys_by_vip)
+    elif rolling_key_reg is not None:
+        for vr in vip_regs_list:
+            key_map[vr] = (rolling_key_reg, rolling_key_bits)
 
-    def _dedup_valid_dispatches(tr: _DispatchTrace) -> List[Tuple[int, int]]:
-        vd: List[Tuple[int, int]] = []
-        prev_v: Optional[int] = None
-        prev_rip: Optional[int] = None
-        for d_idx in tr.dispatch_indices:
-            v = tr.gpr_snaps[d_idx].get(vip_reg, 0)
-            rip = tr.steps[d_idx].va if d_idx < len(tr.steps) else -1
-            # Keep every VIP transition (`v != prev_v`) AND genuine 1-VIP self-loops
-            # (`v == prev_v and rip == prev_rip`), while still deduping VMP mid-handler
-            # junk `jmp reg` transfers that land at a different native RIP with unchanged VIP.
-            if _in_any_range(v, ro_ranges_all) and (v != prev_v or rip == prev_rip):
-                vd.append((d_idx, v))
-                prev_v = v
-                prev_rip = rip
-        return vd
+    prologue_traces: List[List[TraceStep]] = []
+    entry_vips: List[Any] = []
+    vip_slices_by_vip: Dict[Any, List[_VIPExecSlice]] = defaultdict(list)
+    vip_edges: Dict[Any, List[Any]] = defaultdict(list)
+    vip_preds: Dict[Any, Set[Any]] = defaultdict(set)
+    vip_returns: Set[Any] = set()
+    vip_truncated: Set[Any] = set()
+    raw_trace_revisits: List[Tuple[Any, Any]] = []
+    back_edges_dfs: List[Tuple[Any, Any]] = []
+
+    def _dedup_valid_dispatches(tr: _DispatchTrace) -> List[Tuple[int, Any]]:
+        return _select_dispatch_vips(tr, vip_regs_list, ro_ranges_all)
 
     for tr in traces:
         # Filter dispatch points to actual VIP transitions (deduping VMP 3.6+ mid-handler junk `jmp reg`)
@@ -877,7 +1075,7 @@ def _partition_traces_into_vip_cfg(
         if v0 not in entry_vips:
             entry_vips.append(v0)
 
-        seen_in_trace: Set[int] = set()
+        seen_in_trace: Set[Any] = set()
         for k, (s_idx, cur_vip) in enumerate(valid_dispatches):
             seen_in_trace.add(cur_vip)
             e_idx = valid_dispatches[k + 1][0] if k + 1 < len(valid_dispatches) else len(tr.steps)
@@ -900,14 +1098,14 @@ def _partition_traces_into_vip_cfg(
                 vip_slices_by_vip.setdefault(cur_vip, [])
 
     if not entry_vips:
-        raise RuntimeError(f"No valid VIP dispatches observed in register {vip_reg!r}")
+        raise RuntimeError(f"No valid VIP dispatches observed in register(s) {vip_regs_list!r}")
 
     # Iterative DFS from all `entry_vips` to identify candidate loop headers before super-block fusion
-    dfs_color: Dict[int, int] = {}
+    dfs_color: Dict[Any, int] = {}
     for ev in entry_vips:
         if dfs_color.get(ev, 0) != 0:
             continue
-        dfs_stack: List[Tuple[int, int]] = [(ev, 0)]
+        dfs_stack: List[Tuple[Any, int]] = [(ev, 0)]
         dfs_color[ev] = 1
         while dfs_stack:
             u_vip, s_pos = dfs_stack[-1]
@@ -930,7 +1128,7 @@ def _partition_traces_into_vip_cfg(
     all_vips = list(vip_slices_by_vip.keys())
     back_targets = {dst for _src, dst in back_edges_dfs}
     if not fuse_straight_line:
-        headers: Set[int] = set(all_vips) | set(entry_vips) | back_targets
+        headers: Set[Any] = set(all_vips) | set(entry_vips) | back_targets
     else:
         headers = set(entry_vips) | back_targets
         for v in all_vips:
@@ -941,47 +1139,57 @@ def _partition_traces_into_vip_cfg(
                 headers.update(succs_v)
             if v in vip_truncated:
                 headers.add(v)
+            # Always start a new super-block at VM context switches (`rsi` <-> `rdi`)!
+            v_reg = _vip_node_reg(v, default_vr)
+            for sv in succs_v:
+                if _vip_node_reg(sv, default_vr) != v_reg:
+                    headers.add(sv)
 
     # Fuse straight-line VIP chains starting at each header
-    super_blocks: Dict[int, _VIPSuperBlock] = {}
-    vip_to_header: Dict[int, int] = {}
+    super_blocks: Dict[Any, _VIPSuperBlock] = {}
+    vip_to_header: Dict[Any, Any] = {}
     for h in sorted(headers, key=lambda x: all_vips.index(x) if x in all_vips else 0):
         chain = [h]
         vip_to_header[h] = h
         cur = h
+        h_reg = _vip_node_reg(h, default_vr)
         while True:
             succs_c = vip_edges.get(cur, [])
             if len(succs_c) == 1 and cur not in vip_returns and cur not in vip_truncated:
                 nxt = succs_c[0]
-                if nxt not in headers and nxt not in chain:
+                if nxt not in headers and nxt not in chain and _vip_node_reg(nxt, default_vr) == h_reg:
                     chain.append(nxt)
                     vip_to_header[nxt] = h
                     cur = nxt
                     continue
             break
+        k_reg, k_bits = key_map.get(h_reg, (None, 64))
         sb = _VIPSuperBlock(
             header_vip=h,
             vip_chain=chain,
             succ_vips=list(vip_edges.get(chain[-1], [])),
             returns=(chain[-1] in vip_returns),
             truncated=(chain[-1] in vip_truncated),
+            header_vip_reg=h_reg,
+            header_key_reg=k_reg,
+            header_key_bits=k_bits,
         )
         super_blocks[h] = sb
 
     # Collect fused trace segments (and exact header rolling-key values) for each super-block
-    header_keys: Dict[int, Set[int]] = defaultdict(set)
-    header_keys_lo8: Dict[int, Set[int]] = defaultdict(set)
+    header_keys: Dict[Any, Set[int]] = defaultdict(set)
+    header_keys_lo8: Dict[Any, Set[int]] = defaultdict(set)
     for tr in traces:
         valid_dispatches = _dedup_valid_dispatches(tr)
         k = 0
         while k < len(valid_dispatches):
             s_idx, v = valid_dispatches[k]
             if v in super_blocks:
-                if rolling_key_reg is not None:
-                    kv = tr.gpr_snaps[s_idx].get(rolling_key_reg, 0)
+                sb = super_blocks[v]
+                if sb.header_key_reg is not None:
+                    kv = tr.gpr_snaps[s_idx].get(sb.header_key_reg, 0)
                     header_keys[v].add(kv)
                     header_keys_lo8[v].add(kv & 0xFF)
-                sb = super_blocks[v]
                 ch_len = len(sb.vip_chain)
                 if (
                     k + ch_len <= len(valid_dispatches)
@@ -997,17 +1205,20 @@ def _partition_traces_into_vip_cfg(
                     continue
             k += 1
 
-    if rolling_key_reg is not None:
-        # Determine whether the rolling key is uniformly 8-bit across headers
-        use_lo8 = (rolling_key_bits == 8)
+    # Assign deterministic rolling-key constants per VM register group independently
+    for vr in vip_regs_list:
+        vr_sbs = [sb for sb in super_blocks.values() if sb.header_vip_reg == vr and sb.header_key_reg is not None]
+        if not vr_sbs:
+            continue
+        k_reg, k_bits = key_map.get(vr, (None, 64))
+        use_lo8 = (k_bits == 8)
         if not use_lo8:
-            any_multi64 = any(len(header_keys.get(hv, ())) > 1 for hv in super_blocks)
-            all_det8 = all(
-                len(header_keys_lo8.get(hv, ())) <= 1 for hv in super_blocks
-            )
-            if any_multi64 and all_det8 and any(header_keys_lo8.values()):
+            any_multi64 = any(len(header_keys.get(sb.header_vip, ())) > 1 for sb in vr_sbs)
+            all_det8 = all(len(header_keys_lo8.get(sb.header_vip, ())) <= 1 for sb in vr_sbs)
+            if any_multi64 and all_det8 and any(header_keys_lo8.get(sb.header_vip) for sb in vr_sbs):
                 use_lo8 = True
-        for hv, sb in super_blocks.items():
+        for sb in vr_sbs:
+            hv = sb.header_vip
             if use_lo8:
                 ks8 = header_keys_lo8.get(hv)
                 if ks8 and len(ks8) == 1:
@@ -1025,6 +1236,7 @@ def _partition_traces_into_vip_cfg(
     trace_revisit_edges = list(
         dict.fromkeys((vip_to_header.get(src, src), vip_to_header.get(dst, dst)) for src, dst in raw_trace_revisits)
     )
+    trunc_sorted = sorted(vip_truncated, key=lambda x: (_vip_node_reg(x, default_vr), _vip_node_va(x)))
     return (
         prologue_traces,
         entry_vips,
@@ -1032,7 +1244,7 @@ def _partition_traces_into_vip_cfg(
         dom_back_edges,
         natural_loops,
         trace_revisit_edges,
-        sorted(vip_truncated),
+        trunc_sorted,
     )
 
 
@@ -1121,9 +1333,10 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         else:
             self.rolling_key_bits = 64
 
-    def _emit_key_match(self, cur_k_i64: str, expected_key: int) -> str:
+    def _emit_key_match(self, cur_k_i64: str, expected_key: int, key_bits: Optional[int] = None) -> str:
+        eff_bits = key_bits if key_bits is not None else self.rolling_key_bits
         kc = self.t()
-        if self.rolling_key_bits == 8:
+        if eff_bits == 8:
             lo = self.t()
             self.emit_line(f"  {lo} = trunc i64 {cur_k_i64} to i8")
             self.emit_line(f"  {kc} = icmp eq i8 {lo}, {expected_key & 0xFF}")
@@ -1131,42 +1344,48 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
             self.emit_line(f"  {kc} = icmp eq i64 {cur_k_i64}, {expected_key}")
         return kc
 
-    def _seed_header_key(self, expected_key: int) -> None:
-        if not self.rolling_key_reg:
+    def _seed_header_key(self, expected_key: int, key_reg: Optional[str] = None, key_bits: Optional[int] = None) -> None:
+        eff_reg = key_reg if key_reg is not None else self.rolling_key_reg
+        if not eff_reg:
             return
-        if self.rolling_key_bits == 8:
+        eff_bits = key_bits if key_bits is not None else self.rolling_key_bits
+        if eff_bits == 8:
             # Preserve bits [63:8] while seeding verified low byte [7:0]!
-            cur_k, _ = self._read_reg(self.rolling_key_reg)
+            cur_k, _ = self._read_reg(eff_reg)
             hi = self.t()
             comb = self.t()
             self.emit_line(f"  {hi} = and i64 {cur_k}, -256")
             self.emit_line(f"  {comb} = or i64 {hi}, {expected_key & 0xFF}")
-            self._write_reg(self.rolling_key_reg, comb, 64)
+            self._write_reg(eff_reg, comb, 64)
         else:
-            self._write_reg(self.rolling_key_reg, str(expected_key), 64)
+            self._write_reg(eff_reg, str(expected_key), 64)
 
-    def _emit_guarded_jump(self, target_vip: int, check_vip: bool = False) -> None:
-        """Jump to `%vip_<target_vip:x>`, soundly guarding `vip_reg` (K02) and `rolling_key_reg`."""
+    def _emit_guarded_jump(self, target_vip: Any, check_vip: bool = False) -> None:
+        """Jump to target VIP block, soundly guarding its active `vip_reg` (K02) and rolling key."""
         tsb = self.super_blocks.get(target_vip)
+        dst_reg = tsb.header_vip_reg if (tsb is not None and tsb.header_vip_reg) else _vip_node_reg(target_vip, self.vip_reg)
+        dst_va = _vip_node_va(target_vip)
+        dst_lbl = _vip_node_label(target_vip)
+        dst_kreg = tsb.header_key_reg if tsb is not None else self.rolling_key_reg
         conds: List[str] = []
         if check_vip:
-            nxt_v, _ = self._read_reg(self.vip_reg)
+            nxt_v, _ = self._read_reg(dst_reg)
             vc = self.t()
-            self.emit_line(f"  {vc} = icmp eq i64 {nxt_v}, {target_vip}")
+            self.emit_line(f"  {vc} = icmp eq i64 {nxt_v}, {dst_va}")
             conds.append(vc)
-        if self.rolling_key_reg and tsb is not None and tsb.header_key is not None:
-            cur_k, _ = self._read_reg(self.rolling_key_reg)
-            conds.append(self._emit_key_match(cur_k, tsb.header_key))
+        if dst_kreg and tsb is not None and tsb.header_key is not None:
+            cur_k, _ = self._read_reg(dst_kreg)
+            conds.append(self._emit_key_match(cur_k, tsb.header_key, key_bits=tsb.header_key_bits))
         if not conds:
-            self.emit_line(f"  br label %vip_{target_vip:x}")
+            self.emit_line(f"  br label %{dst_lbl}")
         elif len(conds) == 1:
-            self.emit_line(f"  br i1 {conds[0]}, label %vip_{target_vip:x}, label %vip_bail")
+            self.emit_line(f"  br i1 {conds[0]}, label %{dst_lbl}, label %vip_bail")
         else:
             comb = self.t()
             self.emit_line(f"  {comb} = and i1 {conds[0]}, {conds[1]}")
-            self.emit_line(f"  br i1 {comb}, label %vip_{target_vip:x}, label %vip_bail")
+            self.emit_line(f"  br i1 {comb}, label %{dst_lbl}, label %vip_bail")
 
-    def _emit_targets_dispatch(self, targets: Sequence[int]) -> None:
+    def _emit_targets_dispatch(self, targets: Sequence[Any]) -> None:
         """Emit an exact guarded VIP (+ rolling-key) dispatch to `targets`, bailing on unseen values."""
         succs = list(dict.fromkeys(targets))
         if not succs:
@@ -1175,35 +1394,53 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         if len(succs) == 1:
             self._emit_guarded_jump(succs[0], check_vip=self.strict_dispatch_guards)
             return
-        nxt_vip, _ = self._read_reg(self.vip_reg)
-        cur_key: Optional[str] = None
-        if self.rolling_key_reg and any(
-            self.super_blocks.get(sv) is not None and self.super_blocks[sv].header_key is not None
+
+        dst_regs = [
+            (
+                self.super_blocks[sv].header_vip_reg
+                if (sv in self.super_blocks and self.super_blocks[sv].header_vip_reg)
+                else _vip_node_reg(sv, self.vip_reg)
+            )
             for sv in succs
-        ):
-            cur_key, _ = self._read_reg(self.rolling_key_reg)
-        if cur_key is None:
+        ]
+        same_reg = len(set(dst_regs)) == 1
+        any_key = any(
+            (sv in self.super_blocks and self.super_blocks[sv].header_key_reg and self.super_blocks[sv].header_key is not None)
+            for sv in succs
+        )
+        if same_reg and not any_key:
+            nxt_vip, _ = self._read_reg(dst_regs[0])
             self.emit_line(f"  switch i64 {nxt_vip}, label %vip_bail [")
             for sv in succs:
-                self.emit_line(f"    i64 {sv}, label %vip_{sv:x}")
+                self.emit_line(f"    i64 {_vip_node_va(sv)}, label %{_vip_node_label(sv)}")
             self.emit_line("  ]")
         else:
+            # Read each needed register once at dispatch boundary before conditional branches
+            reg_vals: Dict[str, str] = {}
+            for r_need in dict.fromkeys(dst_regs):
+                reg_vals[r_need], _ = self._read_reg(r_need)
+            kreg_vals: Dict[str, str] = {}
+            for sv in succs:
+                tsb = self.super_blocks.get(sv)
+                if tsb is not None and tsb.header_key_reg and tsb.header_key is not None:
+                    if tsb.header_key_reg not in kreg_vals:
+                        kreg_vals[tsb.header_key_reg], _ = self._read_reg(tsb.header_key_reg)
             self._guard_seq += 1
             gid = self._guard_seq
             for idx_s, sv in enumerate(succs):
                 if idx_s > 0:
                     self.emit_line(f"vip_chk_{gid}_{idx_s}:")
                 vc = self.t()
-                self.emit_line(f"  {vc} = icmp eq i64 {nxt_vip}, {sv}")
-                ks = self.super_blocks[sv].header_key if sv in self.super_blocks else None
-                if ks is not None:
-                    kc = self._emit_key_match(cur_key, ks)
+                self.emit_line(f"  {vc} = icmp eq i64 {reg_vals[dst_regs[idx_s]]}, {_vip_node_va(sv)}")
+                tsb = self.super_blocks.get(sv)
+                if tsb is not None and tsb.header_key_reg and tsb.header_key is not None:
+                    kc = self._emit_key_match(kreg_vals[tsb.header_key_reg], tsb.header_key, key_bits=tsb.header_key_bits)
                     mc = self.t()
                     self.emit_line(f"  {mc} = and i1 {vc}, {kc}")
                 else:
                     mc = vc
                 else_lbl = f"vip_chk_{gid}_{idx_s + 1}" if (idx_s + 1) < len(succs) else "vip_bail"
-                self.emit_line(f"  br i1 {mc}, label %vip_{sv:x}, label %{else_lbl}")
+                self.emit_line(f"  br i1 {mc}, label %{_vip_node_label(sv)}, label %{else_lbl}")
 
     def _emit_vip_dispatch_terminator(self, sb: _VIPSuperBlock) -> None:
         succs = sb.succ_vips
@@ -1516,23 +1753,28 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         # Emit each VIP super-block using the exact same unified step-tree emitter (K10)!
         for hvip, sb in self.super_blocks.items():
             self._block_const_regs.clear()
-            self.emit_line(f"vip_{hvip:x}:")
+            lbl_name = _vip_node_label(hvip)
+            pfx_name = _vip_node_prefix(hvip)
+            h_reg = sb.header_vip_reg or _vip_node_reg(hvip, self.vip_reg)
+            h_va = _vip_node_va(hvip)
+            self.emit_line(f"{lbl_name}:")
             if not sb.step_traces:
                 # K01: Truncated/unobserved block body -> route explicitly to %vip_bail (never silent ret!)
                 self.emit_line("  br label %vip_bail")
                 self.emit_line("")
                 continue
-            self._write_reg(self.vip_reg, str(hvip), 64)
-            if self.rolling_key_reg and sb.header_key is not None:
-                self._seed_header_key(sb.header_key)
+            self._write_reg(h_reg, str(h_va), 64)
+            k_reg = sb.header_key_reg if sb.header_key_reg is not None else self.rolling_key_reg
+            if k_reg and sb.header_key is not None:
+                self._seed_header_key(sb.header_key, key_reg=k_reg, key_bits=sb.header_key_bits)
 
             self._emit_step_tree_region(
                 sb.step_traces,
-                label_prefix=f"v_{hvip:x}",
+                label_prefix=pfx_name,
                 arg_regs=arg_regs,
                 finish_fn=lambda _sb=sb: self._emit_vip_dispatch_terminator(_sb),
                 can_return_at_leaf=(sb.returns and not sb.truncated and not sb.succ_vips),
-                context=f"vip_{hvip:x}",
+                context=lbl_name,
             )
             self.emit_line("")
 
@@ -1566,7 +1808,7 @@ class VIPCFGLifter:
         vm_scratch_ranges: Optional[Sequence[Tuple[int, int]]] = None,
         auto_outline_vm_exits: bool = False,
         callee_summaries: Optional[Dict[str, Any]] = None,
-        fixed_rdtsc: Optional[int] = None,
+        fixed_rdtsc: RDTSCSpec = None,
     ):
         self.image = image
         self.abi = abi
@@ -1583,9 +1825,10 @@ class VIPCFGLifter:
         entry_va: int,
         seeds: Sequence[TestVector],
         func_name: Optional[str] = None,
-        vip_reg: Optional[str] = None,
+        vip_reg: Optional[Union[str, Sequence[str]]] = None,
         rolling_key_reg: Optional[str] = None,
         auto_detect_rolling_key: bool = True,
+        allow_multi_vip: bool = True,
         optimize: bool = True,
         run_mba_pass: bool = True,
         compile_obj: bool = False,
@@ -1626,9 +1869,18 @@ class VIPCFGLifter:
                 errors.append(f"{tv.name}: {tr.error}")
             all_written.update(tr.written_pages)
 
-        eff_vip_reg = vip_reg or detect_vip_register(self.image, traces)
-        if not eff_vip_reg:
-            raise RuntimeError("Could not auto-detect `vip_reg`; pass `vip_reg='rsi'` (etc.) explicitly")
+        eff_vip_regs: List[str]
+        if vip_reg is not None:
+            eff_vip_regs = [vip_reg] if isinstance(vip_reg, str) else list(vip_reg)
+        elif allow_multi_vip:
+            eff_vip_regs = detect_vip_registers(self.image, traces)
+        else:
+            s_vr = detect_vip_register(self.image, traces)
+            eff_vip_regs = [s_vr] if s_vr else []
+        if not eff_vip_regs:
+            raise RuntimeError("Could not auto-detect `vip_reg`; pass `vip_reg='rsi'` (or `['rsi', 'rdi']`) explicitly")
+        is_multi_vip = len(eff_vip_regs) >= 2
+        eff_vip_reg_label = ",".join(eff_vip_regs) if is_multi_vip else eff_vip_regs[0]
 
         if auto_rwx_split:
             scratch_ranges, extra_ro_ranges = _split_rwx_ranges(
@@ -1639,10 +1891,25 @@ class VIPCFGLifter:
             extra_ro_ranges = []
 
         ro_all = list(self.image.ro_ranges) + list(extra_ro_ranges) + list(self.image.rwx_exec_ranges)
+        rolling_keys_by_vip: Dict[str, Tuple[Optional[str], int]] = {}
         eff_key_reg = rolling_key_reg
         eff_key_bits = 64
-        if eff_key_reg is None and auto_detect_rolling_key:
-            eff_key_reg, eff_key_bits = detect_rolling_key_register_with_width(traces, eff_vip_reg, ro_all)
+        if is_multi_vip:
+            if eff_key_reg is not None:
+                for vr in eff_vip_regs:
+                    rolling_keys_by_vip[vr] = (eff_key_reg, 64)
+            elif auto_detect_rolling_key:
+                for vr in eff_vip_regs:
+                    kr, kw = detect_rolling_key_register_with_width(
+                        traces, vr, ro_all, vip_regs_context=eff_vip_regs
+                    )
+                    rolling_keys_by_vip[vr] = (kr, kw)
+                first_k = next(((kr, kw) for kr, kw in rolling_keys_by_vip.values() if kr is not None), (None, 64))
+                eff_key_reg, eff_key_bits = first_k
+        else:
+            if eff_key_reg is None and auto_detect_rolling_key:
+                eff_key_reg, eff_key_bits = detect_rolling_key_register_with_width(traces, eff_vip_regs[0], ro_all)
+            rolling_keys_by_vip[eff_vip_regs[0]] = (eff_key_reg, eff_key_bits)
 
         (
             prologue_traces,
@@ -1654,11 +1921,12 @@ class VIPCFGLifter:
             truncated_vips,
         ) = _partition_traces_into_vip_cfg(
             traces,
-            eff_vip_reg,
+            eff_vip_regs if is_multi_vip else eff_vip_regs[0],
             ro_all,
-            rolling_key_reg=eff_key_reg,
+            rolling_key_reg=(None if is_multi_vip else eff_key_reg),
             fuse_straight_line=(not strict_dispatch_guards),
             rolling_key_bits=eff_key_bits,
+            rolling_keys_by_vip=(rolling_keys_by_vip if is_multi_vip else None),
         )
 
         extra_mem_blobs = (
@@ -1676,14 +1944,14 @@ class VIPCFGLifter:
             base_lifter,
             func_name=func_name,
             entry_va=entry_va,
-            vip_reg=eff_vip_reg,
+            vip_reg=eff_vip_regs[0],
             prologue_traces=prologue_traces,
             entry_vips=entry_vips,
             super_blocks=super_blocks,
             entry_sp=entry_sp,
             min_sp=min_sp,
             vm_scratch_ranges=scratch_ranges,
-            rolling_key_reg=eff_key_reg,
+            rolling_key_reg=(None if is_multi_vip else eff_key_reg),
             rolling_key_bits=eff_key_bits,
             strict_dispatch_guards=strict_dispatch_guards,
             bail_marker_call=bail_marker_call,
@@ -1716,15 +1984,19 @@ class VIPCFGLifter:
             open_bail_calls = max(open_bail_calls, 1)
 
         obj_bytes = compile_ll_to_coff_obj(opt_ll) if compile_obj else None
-        branch_vips = [(hv, sb.succ_vips) for hv, sb in super_blocks.items() if len(sb.succ_vips) > 1]
+        branch_vips = [
+            (_vip_node_va(hv), [_vip_node_va(sv) for sv in sb.succ_vips])
+            for hv, sb in super_blocks.items()
+            if len(sb.succ_vips) > 1
+        ]
         uniq_vips = sum(len(sb.vip_chain) for sb in super_blocks.values())
         return VIPCFGLiftResult(
             func_name=func_name,
             entry_va=entry_va,
-            vip_reg=eff_vip_reg,
+            vip_reg=eff_vip_reg_label,
             vip_blocks_count=len(super_blocks),
             unique_vips=uniq_vips,
-            back_edges=back_edges,
+            back_edges=[(_vip_node_va(u), _vip_node_va(v)) for u, v in back_edges],
             branch_vips=branch_vips,
             steps_traced=sum(len(tr.steps) for tr in traces),
             unsupported_insns=em.unsupported,
@@ -1736,13 +2008,13 @@ class VIPCFGLifter:
             trace_complete=(len(errors) == 0 and len(truncated_vips) == 0),
             trace_error="; ".join(errors),
             rolling_key_reg=eff_key_reg,
-            truncated_vips=truncated_vips,
+            truncated_vips=[_vip_node_va(v) for v in truncated_vips],
             has_open_dispatch_bail=has_open_bail,
             open_bail_count=open_bail_calls,
             seeds_used=list(seeds),
-            entry_vips=entry_vips,
+            entry_vips=[_vip_node_va(v) for v in entry_vips],
             natural_loops=natural_loops,
-            trace_revisit_edges=trace_revisit_edges,
+            trace_revisit_edges=[(_vip_node_va(u), _vip_node_va(v)) for u, v in trace_revisit_edges],
             traces_fully_merged=em.traces_fully_merged,
             traces_partially_merged=em.traces_partially_merged,
             traces_dropped_va_mismatch=em.traces_dropped_va_mismatch,
@@ -1752,4 +2024,6 @@ class VIPCFGLifter:
             unguarded_jcc_vas=list(em.unguarded_jcc_vas),
             rolling_key_bits=em.rolling_key_bits,
             stopped_at_stop_vas=sorted({tr.stopped_va for tr in traces if tr.stopped_va is not None}),
+            vip_regs=list(eff_vip_regs),
+            rolling_key_regs_by_vip=dict(rolling_keys_by_vip),
         )

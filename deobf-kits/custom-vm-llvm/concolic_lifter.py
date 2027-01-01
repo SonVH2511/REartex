@@ -22,13 +22,16 @@ Zero host execution of target binaries.
 
 from __future__ import annotations
 
+import hashlib
+import pickle
 import re
 import struct
+import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import capstone
 from capstone import x86_const as cs_x86
@@ -54,11 +57,13 @@ from diff_oracle import (
     DEFAULT_STACK_SIZE,
     DEFAULT_STUB_BASE,
     MockFn,
+    RDTSCSpec,
     TestVector,
     _page_align_down,
     _page_align_up,
     build_synthetic_teb_peb_blobs,
     install_spoof_cpuid_hook,
+    next_rdtsc_value,
     setup_windows_teb_peb,
 )
 from ir_passes import (
@@ -818,7 +823,7 @@ def _trace_execution_steps(
     text_ranges: Optional[Sequence[Tuple[int, int]]] = None,
     discovered_callees: Optional[Dict[int, str]] = None,
     auto_callee_summaries: Optional[Dict[str, CalleeSummary]] = None,
-    fixed_rdtsc: Optional[int] = None,
+    fixed_rdtsc: RDTSCSpec = None,
     call_outcomes_out: Optional[List[Tuple[Any, ...]]] = None,
     stopped_at_stop_vas_out: Optional[Set[int]] = None,
 ) -> Tuple[List[TraceStep], Dict[int, Set[int]], Set[int], int, str]:
@@ -1030,6 +1035,7 @@ def _trace_execution_steps(
         "pending_ind": None,
         "pending_cpuid": None,
         "pending_rdtsc": None,
+        "rdtsc_call_idx": 0,
         "skip_until_ret_sp": None,
         "pending_outline_call": None,
     }
@@ -1065,9 +1071,11 @@ def _trace_execution_steps(
 
         if state["pending_rdtsc"] is not None:
             rt_step = state["pending_rdtsc"]
-            if fixed_rdtsc is not None:
-                lo_v = fixed_rdtsc & 0xFFFFFFFF
-                hi_v = (fixed_rdtsc >> 32) & 0xFFFFFFFF
+            rv = next_rdtsc_value(fixed_rdtsc, state["rdtsc_call_idx"])
+            state["rdtsc_call_idx"] += 1
+            if rv is not None:
+                lo_v = rv & 0xFFFFFFFF
+                hi_v = (rv >> 32) & 0xFFFFFFFF
                 u.reg_write(uc_x86.UC_X86_REG_RAX, lo_v)
                 u.reg_write(uc_x86.UC_X86_REG_RDX, hi_v)
                 rt_step.rdtsc_out = (lo_v, hi_v)
@@ -2249,13 +2257,79 @@ def _extract_optimized_chunk_parts(
     return declares, globals_map, "\n".join(fn_lines)
 
 
+_CHUNK_OPT_CACHE_LOCK = threading.Lock()
+_CHUNK_OPT_CACHE: Dict[str, str] = {}
+_CHUNK_OPT_INFLIGHT: Dict[str, threading.Event] = {}
+_CHUNK_OPT_CACHE_STATS: Dict[str, int] = {"hits": 0, "misses": 0}
+_CHUNK_OPT_CACHE_MAX = 4096
+
+
+def clear_chunk_opt_cache() -> None:
+    with _CHUNK_OPT_CACHE_LOCK:
+        _CHUNK_OPT_CACHE.clear()
+        _CHUNK_OPT_CACHE_STATS["hits"] = 0
+        _CHUNK_OPT_CACHE_STATS["misses"] = 0
+
+
+def chunk_opt_cache_stats() -> Dict[str, int]:
+    with _CHUNK_OPT_CACHE_LOCK:
+        return {
+            "entries": len(_CHUNK_OPT_CACHE),
+            "hits": _CHUNK_OPT_CACHE_STATS["hits"],
+            "misses": _CHUNK_OPT_CACHE_STATS["misses"],
+        }
+
+
+def _image_content_fingerprint(image: CodeImage) -> str:
+    h = hashlib.sha256()
+    for seg_va, seg_b in image.segments:
+        h.update(struct.pack("<QQ", seg_va, len(seg_b)))
+        h.update(hashlib.sha256(seg_b).digest())
+    for rlo, rhi in image.ro_ranges:
+        h.update(struct.pack("<QQ", rlo, rhi))
+    return h.hexdigest()
+
+
 def _optimize_one_chunk(
     raw_chunk_ll: str,
     image: CodeImage,
     extra_ro_ranges: Sequence[Tuple[int, int]],
     extra_mem_blobs: Sequence[Tuple[int, bytes]],
     scratch_va_ranges: Sequence[Tuple[int, int, str]],
+    *,
+    image_fp: Optional[str] = None,
 ) -> str:
+    # Sound content-addressed cache keyed on full chunk IR + image RO/segment bytes +
+    # extra_ro_ranges + extra_mem_blobs + scratch_va_ranges. Shared prefix/suffix chunks
+    # across multi-seed lifts hit immediately without redundant Clang -O2 subprocesses.
+    if image_fp is None:
+        image_fp = _image_content_fingerprint(image)
+    kh = hashlib.sha256()
+    kh.update(image_fp.encode("ascii"))
+    kh.update(repr(tuple(extra_ro_ranges)).encode("ascii"))
+    kh.update(repr(tuple(scratch_va_ranges)).encode("ascii"))
+    for bva, bb in extra_mem_blobs:
+        kh.update(struct.pack("<QQ", bva, len(bb)))
+        kh.update(hashlib.sha1(bb).digest())
+    kh.update(raw_chunk_ll.encode("utf-8"))
+    cache_key = kh.hexdigest()
+    # Single-flight cache lookup: if another thread is already optimizing this exact
+    # chunk key (e.g. shared CRC32 prologue across parallel seeds), wait for it once
+    # rather than spawning duplicate Clang -O2 subprocesses simultaneously!
+    my_event: Optional[threading.Event] = None
+    while True:
+        with _CHUNK_OPT_CACHE_LOCK:
+            cached = _CHUNK_OPT_CACHE.get(cache_key)
+            if cached is not None:
+                _CHUNK_OPT_CACHE_STATS["hits"] += 1
+                return cached
+            inflight_ev = _CHUNK_OPT_INFLIGHT.get(cache_key)
+            if inflight_ev is None:
+                my_event = threading.Event()
+                _CHUNK_OPT_INFLIGHT[cache_key] = my_event
+                break
+        inflight_ev.wait()
+
     _triv_ij_re = re.compile(r"^\s*(?:tail\s+)?call\s+void\s+@__artex_ind_jmp\(\s*i64\s+(-?\d+),\s*i64\s+(-?\d+)\s*\)")
 
     def _drop_trivial_ind_jmps(ll: str) -> str:
@@ -2269,14 +2343,547 @@ def _optimize_one_chunk(
             out.append(ln)
         return "\n".join(out) + "\n"
 
-    cur = _drop_trivial_ind_jmps(run_llvm_opt(raw_chunk_ll, "-O2", timeout_s=60))
-    for _ in range(4):
-        cur, n_stk = promote_stack_ptrtoint(cur, scratch_va_ranges=scratch_va_ranges)
-        cur, n_fld = fold_concrete_ir_loads(cur, image, extra_ro_ranges, extra_mem_blobs)
-        if n_stk == 0 and n_fld == 0:
+    try:
+        cur = _drop_trivial_ind_jmps(run_llvm_opt(raw_chunk_ll, "-O2", timeout_s=60))
+        for _ in range(4):
+            cur, n_stk = promote_stack_ptrtoint(cur, scratch_va_ranges=scratch_va_ranges)
+            cur, n_fld = fold_concrete_ir_loads(cur, image, extra_ro_ranges, extra_mem_blobs)
+            if n_stk == 0 and n_fld == 0:
+                break
+            cur = _drop_trivial_ind_jmps(run_llvm_opt(cur, "-O2", timeout_s=60))
+        with _CHUNK_OPT_CACHE_LOCK:
+            if len(_CHUNK_OPT_CACHE) >= _CHUNK_OPT_CACHE_MAX:
+                _CHUNK_OPT_CACHE.clear()
+            _CHUNK_OPT_CACHE[cache_key] = cur
+            _CHUNK_OPT_CACHE_STATS["misses"] += 1
+        return cur
+    finally:
+        with _CHUNK_OPT_CACHE_LOCK:
+            if _CHUNK_OPT_INFLIGHT.get(cache_key) is my_event:
+                _CHUNK_OPT_INFLIGHT.pop(cache_key, None)
+        if my_event is not None:
+            my_event.set()
+
+
+class _VMPStringDecryptMock:
+    """
+    Picklable mock callable for outlining VMP/custom string decryptors
+    (`VMProtectDecryptStringA/W`, custom XOR string-table lookups) so multi-process
+    concolic lifting and VIP-CFG lifting skip hundreds of thousands of redundant
+    string-decryption VM steps while returning exact decrypted plaintext buffers.
+    """
+
+    def __init__(
+        self,
+        decrypt_map: Dict[int, bytes],
+        base_va: int = 0x62000000,
+        arg_index: int = 0,
+        fallback_bytes: Optional[bytes] = None,
+    ):
+        self.decrypt_map: Dict[int, bytes] = {int(k): bytes(v) for k, v in decrypt_map.items()}
+        self.base_va = _page_align_down(int(base_va))
+        self.arg_index = int(arg_index)
+        self.fallback_bytes = bytes(fallback_bytes) if fallback_bytes is not None else b"\x00\x00"
+        # Precompute immutable deterministic VA layout per key so concurrent threads,
+        # worker processes, and separate Unicorn instances (trace vs oracle) map the
+        # exact same addresses with zero mutable state races.
+        self._layout: Dict[int, Tuple[int, int]] = {}
+        cur = self.base_va
+        for k in sorted(self.decrypt_map.keys()):
+            payload = self.decrypt_map[k]
+            sz = max(_page_align_up(len(payload) + 16), 0x1000)
+            self._layout[k] = (cur, sz)
+            cur += sz
+        self._fallback_va = cur
+        self._fallback_sz = max(_page_align_up(len(self.fallback_bytes) + 16), 0x1000)
+
+    def _ensure_blob(self, u: unicorn.Uc, key: int, payload: bytes) -> int:
+        slot = self._layout.get(key)
+        if slot is not None:
+            va, sz = slot
+        else:
+            va, sz = self._fallback_va, self._fallback_sz
+        try:
+            u.mem_map(va, sz)
+        except Exception:
+            pass
+        u.mem_write(va, payload)
+        return va
+
+    def __call__(self, u: unicorn.Uc, args: Tuple[int, ...], _state: Dict[str, Any]) -> int:
+        key = int(args[self.arg_index]) if self.arg_index < len(args) else 0
+        payload = self.decrypt_map.get(key, self.fallback_bytes)
+        return self._ensure_blob(u, key, payload)
+
+
+def build_vmp_string_decrypt_mock(
+    decrypt_map: Dict[int, bytes],
+    *,
+    base_va: int = 0x62000000,
+    arg_index: int = 0,
+    fallback_bytes: Optional[bytes] = None,
+) -> MockFn:
+    """
+    Create a picklable `MockFn` mapping an encrypted string pointer / ID (passed in
+    `args[arg_index]`) to a deterministic mapped plaintext string buffer in Unicorn.
+    """
+    return _VMPStringDecryptMock(
+        decrypt_map=decrypt_map,
+        base_va=base_va,
+        arg_index=arg_index,
+        fallback_bytes=fallback_bytes,
+    )
+
+
+def _fast_probe_rdtsc_spans(
+    image: CodeImage,
+    entry_va: int,
+    tv: TestVector,
+    fixed_rdtsc: RDTSCSpec,
+    known_rdtsc_vas: Set[int],
+    known_callees: Dict[int, str],
+    *,
+    abi: str = "win64",
+    mock_handlers: Optional[Dict[str, MockFn]] = None,
+    address_mocks: Optional[Dict[int, Tuple[str, MockFn]]] = None,
+    auto_outline_vm_exits: bool = True,
+    max_steps: int = 500_000,
+) -> Tuple[int, List[int], str]:
+    """
+    Lightweight `UC_HOOK_BLOCK` + targeted 1-byte `rdtsc` hook probe for
+    `find_optimal_rdtsc_schedule` (~10-20x faster than full `_trace_execution_steps`
+    because it skips `TraceStep` allocation, per-insn hooks, and memory hooks).
+    Returns `(total_insns, rdtsc_step_positions, err_str)`.
+    """
+    uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    mapped: List[Tuple[int, int]] = []
+
+    def ensure_mapped(addr: int, size: int) -> None:
+        start = _page_align_down(addr)
+        end = _page_align_up(addr + max(size, 1))
+        cur = start
+        while cur < end:
+            covered = False
+            for ms, me in mapped:
+                if ms <= cur < me:
+                    cur = me
+                    covered = True
+                    break
+            if not covered:
+                next_end = end
+                for ms, _ in mapped:
+                    if cur < ms < next_end:
+                        next_end = ms
+                uc.mem_map(cur, next_end - cur)
+                mapped.append((cur, next_end))
+                cur = next_end
+
+    for seg_va, seg_bytes in image.segments:
+        ensure_mapped(seg_va, len(seg_bytes))
+        uc.mem_write(seg_va, seg_bytes)
+
+    ensure_mapped(DEFAULT_STACK_BASE, DEFAULT_STACK_SIZE)
+    ensure_mapped(DEFAULT_RET_SENTINEL, 0x1000)
+    uc.mem_write(DEFAULT_RET_SENTINEL, b"\x90\x90\x90\x90")
+    ensure_mapped(DEFAULT_STUB_BASE, 0x40000)
+    setup_windows_teb_peb(uc, True, DEFAULT_STACK_BASE, DEFAULT_STACK_SIZE, image.image_base, ensure_mapped)
+    if image.spoof_cpuid:
+        install_spoof_cpuid_hook(uc)
+
+    def _chkstk(u: unicorn.Uc, _a: Tuple[int, ...], _s: Dict[str, Any]) -> int:
+        return u.reg_read(uc_x86.UC_X86_REG_RAX)
+
+    mocks = dict(mock_handlers or {})
+    mocks.setdefault("__chkstk", _chkstk)
+    mocks.setdefault("_chkstk", _chkstk)
+    mstate: Dict[str, Any] = {}
+    stub_dispatch: Dict[int, Tuple[str, MockFn]] = {}
+    next_stub = DEFAULT_STUB_BASE
+
+    def _install_stub(va: int, short_name: str, fn: MockFn, *, write_ret: bool = True) -> None:
+        ensure_mapped(va, 0x10)
+        if write_ret:
+            uc.mem_write(va, b"\xc3")
+        if va not in stub_dispatch:
+            stub_dispatch[va] = (short_name, fn, write_ret)
+            uc.hook_add(unicorn.UC_HOOK_CODE, on_stub, begin=va, end=va)
+
+    arg_regs = (
+        [uc_x86.UC_X86_REG_RCX, uc_x86.UC_X86_REG_RDX, uc_x86.UC_X86_REG_R8, uc_x86.UC_X86_REG_R9]
+        if abi == "win64"
+        else [
+            uc_x86.UC_X86_REG_RDI, uc_x86.UC_X86_REG_RSI, uc_x86.UC_X86_REG_RDX,
+            uc_x86.UC_X86_REG_RCX, uc_x86.UC_X86_REG_R8, uc_x86.UC_X86_REG_R9,
+        ]
+    )
+
+    restart_at: List[Optional[int]] = [None]
+
+    def on_stub(u: unicorn.Uc, addr: int, _sz: int, _ud: Any) -> None:
+        ent = stub_dispatch.get(addr)
+        if ent is None:
+            return
+        _nm, fn, wrote_ret = ent
+        rsp_now = u.reg_read(uc_x86.UC_X86_REG_RSP)
+        args = [u.reg_read(r) for r in arg_regs]
+        try:
+            extra_off = 0x28 if abi == "win64" else 0x08
+            for k in range(4):
+                args.append(struct.unpack("<Q", bytes(u.mem_read(rsp_now + extra_off + k * 8, 8)))[0])
+        except Exception:
+            pass
+        ret = fn(u, tuple(args), mstate)
+        u.reg_write(uc_x86.UC_X86_REG_RAX, int(ret) & 0xFFFFFFFFFFFFFFFF)
+        # If the stub has a real `0xC3` byte, let Unicorn execute `ret` natively with zero RIP override;
+        # if preserving PE bytes (`wrote_ret=False`), pop [rsp] and stop cleanly so the outer loop resumes!
+        if not wrote_ret:
+            try:
+                ret_va = struct.unpack("<Q", bytes(u.mem_read(rsp_now, 8)))[0]
+                u.reg_write(uc_x86.UC_X86_REG_RSP, rsp_now + 8)
+                restart_at[0] = ret_va
+                u.emu_stop()
+            except Exception:
+                pass
+
+    for iat_va, sym_name in image.iat_stubs.items():
+        short_name = sym_name.split("!")[-1]
+        fn = mocks.get(sym_name) or mocks.get(short_name) or (lambda _u, _a, _s: 0)
+        if DEFAULT_STUB_BASE <= iat_va < DEFAULT_STUB_BASE + 0x40000:
+            _install_stub(iat_va, short_name, fn, write_ret=True)
+        else:
+            stub_addr = next_stub
+            next_stub += 0x10
+            ensure_mapped(iat_va, 8)
+            uc.mem_write(iat_va, struct.pack("<Q", stub_addr))
+            _install_stub(stub_addr, short_name, fn, write_ret=True)
+
+    for target_va, (sym_name, fn) in (address_mocks or {}).items():
+        in_pe = any(sv <= target_va < sv + len(sb) for sv, sb in image.segments)
+        _install_stub(target_va, sym_name, fn, write_ret=(not in_pe))
+
+    if auto_outline_vm_exits:
+        for cva, cname in known_callees.items():
+            if cva in stub_dispatch or cva == entry_va:
+                continue
+            in_pe = any(sv <= cva < sv + len(sb) for sv, sb in image.segments)
+            if in_pe:
+                # Never overwrite PE `.text` bytes up front (preserves VMP CRC32 integrity);
+                # `.text` callees are intercepted cleanly at runtime only if explicitly mocked.
+                if cname in mocks:
+                    _install_stub(cva, cname, mocks[cname], write_ret=False)
+                continue
+            fn = mocks.get(cname) or (lambda _u, _a, _s: 0)
+            _install_stub(cva, cname, fn, write_ret=True)
+
+    for g_va, g_bytes in tv.globals_init.items():
+        ensure_mapped(g_va, len(g_bytes))
+        uc.mem_write(g_va, g_bytes)
+
+    buf_cursor = DEFAULT_BUF_BASE
+    named_locs: Dict[str, Tuple[int, int]] = {}
+    for bname, bspec in tv.buffers.items():
+        sz = bspec.size if bspec.size is not None else len(bspec.initial)
+        alloc_sz = max(_page_align_up(sz), 0x1000)
+        addr = bspec.addr if bspec.addr is not None else buf_cursor
+        if bspec.addr is None:
+            buf_cursor += alloc_sz
+        ensure_mapped(addr, alloc_sz)
+        uc.mem_write(addr, b"\x00" * sz)
+        if bspec.initial:
+            uc.mem_write(addr, bspec.initial)
+        named_locs[bname] = (addr, sz)
+
+    arg_vals: List[int] = []
+    for a in tv.args:
+        if isinstance(a, BufferSpec):
+            sz = a.size if a.size is not None else len(a.initial)
+            alloc_sz = max(_page_align_up(sz), 0x1000)
+            addr = a.addr if a.addr is not None else buf_cursor
+            if a.addr is None:
+                buf_cursor += alloc_sz
+            ensure_mapped(addr, alloc_sz)
+            uc.mem_write(addr, b"\x00" * sz)
+            if a.initial:
+                uc.mem_write(addr, a.initial)
+            arg_vals.append(addr)
+        elif isinstance(a, str) and a in named_locs:
+            arg_vals.append(named_locs[a][0])
+        else:
+            arg_vals.append(int(a) & 0xFFFFFFFFFFFFFFFF)
+
+    rsp_init = DEFAULT_STACK_BASE + DEFAULT_STACK_SIZE - 0x4000
+    for i, val in enumerate(arg_vals):
+        if i < len(arg_regs):
+            uc.reg_write(arg_regs[i], val)
+        else:
+            slot = i - len(arg_regs)
+            off = (0x28 if abi == "win64" else 0x08) + slot * 8
+            uc.mem_write(rsp_init + off, struct.pack("<Q", val))
+    uc.mem_write(rsp_init, struct.pack("<Q", DEFAULT_RET_SENTINEL))
+    uc.reg_write(uc_x86.UC_X86_REG_RSP, rsp_init)
+
+    eff_vm_ranges = [(lo, hi) for nm, lo, hi in image.exec_sections if nm.lower() != ".text"] or list(image.rwx_exec_ranges)
+    eff_text_ranges = [(lo, hi) for nm, lo, hi in image.exec_sections if nm.lower() == ".text"]
+
+    step_cnt = [0]
+    rdtsc_idx = [0]
+    rdtsc_pos: List[int] = []
+    pending_rdtsc = [False]
+    bb_cache: Dict[Tuple[int, int], int] = {}
+    hooked_rdtsc: Set[int] = set()
+    hooked_post_rdtsc: Set[int] = set()
+    vm_stub_cache: Dict[int, bool] = {}
+
+    def _is_vm_reentry_stub(u: unicorn.Uc, tgt_va: int) -> bool:
+        if tgt_va in vm_stub_cache:
+            return vm_stub_cache[tgt_va]
+        if not eff_vm_ranges:
+            vm_stub_cache[tgt_va] = False
+            return False
+        try:
+            probe_b = bytes(u.mem_read(tgt_va, 48))
+        except Exception:
+            vm_stub_cache[tgt_va] = False
+            return False
+        is_stub = False
+        for i_idx, d_ins in enumerate(md.disasm(probe_b, tgt_va)):
+            if i_idx >= 5:
+                break
+            mn = d_ins.mnemonic.lower()
+            if mn in ("call", "jmp") and d_ins.operands and d_ins.operands[0].type == cs_x86.X86_OP_IMM:
+                dtgt = d_ins.operands[0].imm & 0xFFFFFFFFFFFFFFFF
+                if _in_any_range(dtgt, eff_vm_ranges):
+                    is_stub = True
+                    break
+            if mn in ("ret", "retn"):
+                break
+        vm_stub_cache[tgt_va] = is_stub
+        return is_stub
+
+    def on_post_rdtsc(u: unicorn.Uc, _addr: int, _sz: int, _ud: Any) -> None:
+        if not pending_rdtsc[0]:
+            return
+        pending_rdtsc[0] = False
+        rv = next_rdtsc_value(fixed_rdtsc, rdtsc_idx[0])
+        rdtsc_idx[0] += 1
+        if rv is not None:
+            u.reg_write(uc_x86.UC_X86_REG_RAX, rv & 0xFFFFFFFF)
+            u.reg_write(uc_x86.UC_X86_REG_RDX, (rv >> 32) & 0xFFFFFFFF)
+
+    def _hook_rdtsc_pair(rva: int, ins_sz: int = 2) -> None:
+        if rva not in hooked_rdtsc:
+            hooked_rdtsc.add(rva)
+            uc.hook_add(unicorn.UC_HOOK_CODE, on_pre_rdtsc, begin=rva, end=rva)
+        post_va = rva + max(ins_sz, 2)
+        if post_va not in hooked_post_rdtsc:
+            hooked_post_rdtsc.add(post_va)
+            uc.hook_add(unicorn.UC_HOOK_CODE, on_post_rdtsc, begin=post_va, end=post_va)
+
+    def on_pre_rdtsc(u: unicorn.Uc, addr: int, sz: int, _ud: Any) -> None:
+        # Execute `rdtsc` natively and overwrite RAX/RDX at `addr + sz` (zero mid-TB RIP writes!)
+        rdtsc_pos.append(step_cnt[0])
+        pending_rdtsc[0] = True
+        post_va = addr + max(sz, 2)
+        if post_va not in hooked_post_rdtsc:
+            hooked_post_rdtsc.add(post_va)
+            u.hook_add(unicorn.UC_HOOK_CODE, on_post_rdtsc, begin=post_va, end=post_va)
+
+    for rva in known_rdtsc_vas:
+        # Check whether `rva` is 3-byte `rdtscp` (`0F 01 F9`) or 2-byte `rdtsc` (`0F 31`)
+        isz = 2
+        try:
+            if bytes(uc.mem_read(rva, 3)) == b"\x0f\x01\xf9":
+                isz = 3
+        except Exception:
+            pass
+        _hook_rdtsc_pair(rva, isz)
+
+    def on_block(u: unicorn.Uc, addr: int, size: int, _ud: Any) -> None:
+        if addr == DEFAULT_RET_SENTINEL:
+            u.emu_stop()
+            return
+
+        key = (addr, size)
+        n_ins = bb_cache.get(key)
+        if n_ins is None:
+            raw_bb = bytes(u.mem_read(addr, min(max(size, 1), 4096)))
+            if b"\x0f\x31" in raw_bb:
+                new_hooks = False
+                insns = list(md.disasm(raw_bb, addr))
+                n_ins = max(len(insns), 1)
+                for ins in insns:
+                    if ins.mnemonic.lower() in ("rdtsc", "rdtscp") and ins.address not in hooked_rdtsc:
+                        known_rdtsc_vas.add(ins.address)
+                        _hook_rdtsc_pair(ins.address, ins.size)
+                        new_hooks = True
+                bb_cache[key] = n_ins
+                if new_hooks:
+                    try:
+                        u.ctl_remove_cache(addr, addr + max(size, 1))
+                    except Exception:
+                        pass
+                    restart_at[0] = addr
+                    u.emu_stop()
+                    return
+            else:
+                n_ins = max(sum(1 for _ in md.disasm_lite(raw_bb, addr)), 1)
+                bb_cache[key] = n_ins
+        step_cnt[0] += n_ins
+        if step_cnt[0] > max_steps:
+            u.emu_stop()
+
+    uc.hook_add(unicorn.UC_HOOK_BLOCK, on_block)
+
+    cur_rip = entry_va
+    err = ""
+    for _ in range(128):
+        restart_at[0] = None
+        try:
+            uc.emu_start(cur_rip, DEFAULT_RET_SENTINEL)
+        except unicorn.UcError as exc:
+            rip_now = uc.reg_read(uc_x86.UC_X86_REG_RIP)
+            if auto_outline_vm_exits and rip_now in image.sys_exports:
+                full_api = image.sys_exports[rip_now]
+                snm = full_api.split("!")[-1]
+                fn = mocks.get(full_api) or mocks.get(snm) or (lambda _u, _a, _s: 0)
+                known_callees.setdefault(rip_now, snm)
+                _install_stub(rip_now, snm, fn)
+                cur_rip = rip_now
+                continue
+            err = f"UcError: {exc} at RIP=0x{rip_now:x}"
             break
-        cur = _drop_trivial_ind_jmps(run_llvm_opt(cur, "-O2", timeout_s=60))
-    return cur
+        if restart_at[0] is not None:
+            cur_rip = restart_at[0]
+            continue
+        if step_cnt[0] > max_steps:
+            err = f"Step limit exceeded ({max_steps})"
+        break
+    return step_cnt[0], rdtsc_pos, err
+
+
+def find_optimal_rdtsc_schedule(
+    image: CodeImage,
+    entry_va: int,
+    seed: TestVector,
+    abi: str = "win64",
+    mock_handlers: Optional[Dict[str, MockFn]] = None,
+    address_mocks: Optional[Dict[int, Tuple[str, MockFn]]] = None,
+    auto_outline_vm_exits: bool = True,
+    candidates: Sequence[int] = (0, 1, 2, 7, 17, 23, 31, 42, 63, 127, 255, 509, 1021, 2039, 4093),
+    probe_max_steps: int = 500_000,
+    fast_enough_steps: int = 0,
+) -> Tuple[RDTSCSpec, int]:
+    """
+    General per-call RDTSC schedule optimizer for VMP 3.6+ / RDTSC-salted CRC32 loops.
+
+    Uses full `_trace_execution_steps` on `candidates[0]` to discover exact `rdtsc`
+    instruction VAs and outlined callees, then probes `candidates[1:]` via lightweight
+    `UC_HOOK_BLOCK` + targeted 1-byte `rdtsc` hooks (~10-20x faster!). Records per-site
+    step spans `[s_k, s_{k+1})`, synthesizes `sched = [argmin_r span_k(r)]`, and verifies
+    the final choice end-to-end with `_trace_execution_steps` (fail-closed: adopts `sched`
+    ONLY when it completes cleanly with strictly fewer total steps than the best uniform scalar!).
+    """
+    best_uniform_rv: Optional[int] = None
+    best_uniform_steps = 10**12
+    # site_best[k] = (min_span_steps, best_rv_for_site_k)
+    site_best: Dict[int, Tuple[int, int]] = {}
+    observed_k_counts: Dict[int, int] = defaultdict(int)
+    known_rdtsc_vas: Set[int] = set()
+    known_callees: Dict[int, str] = {}
+
+    for idx, rv in enumerate(candidates):
+        if idx == 0:
+            steps, _, _, _, err = _trace_execution_steps(
+                image,
+                entry_va,
+                seed,
+                abi=abi,
+                mock_handlers=mock_handlers,
+                address_mocks=address_mocks,
+                auto_outline_vm_exits=auto_outline_vm_exits,
+                discovered_callees=known_callees,
+                max_steps=probe_max_steps,
+                fixed_rdtsc=rv,
+            )
+            rdtsc_pos = [si for si, st in enumerate(steps) if st.rdtsc_out is not None]
+            for st in steps:
+                if st.rdtsc_out is not None:
+                    known_rdtsc_vas.add(st.va)
+            n_st = len(steps)
+            if not rdtsc_pos:
+                return None, n_st
+        else:
+            n_st, rdtsc_pos, err = _fast_probe_rdtsc_spans(
+                image,
+                entry_va,
+                seed,
+                rv,
+                known_rdtsc_vas,
+                known_callees,
+                abi=abi,
+                mock_handlers=mock_handlers,
+                address_mocks=address_mocks,
+                auto_outline_vm_exits=auto_outline_vm_exits,
+                max_steps=probe_max_steps,
+            )
+        if err == "":
+            if n_st < best_uniform_steps:
+                best_uniform_steps = n_st
+                best_uniform_rv = rv
+            k_cnt = len(rdtsc_pos)
+            observed_k_counts[k_cnt] += 1
+            for k in range(k_cnt):
+                s_lo = rdtsc_pos[k]
+                s_hi = rdtsc_pos[k + 1] if (k + 1) < k_cnt else n_st
+                span = s_hi - s_lo
+                prev = site_best.get(k)
+                if prev is None or span < prev[0]:
+                    site_best[k] = (span, rv)
+            if fast_enough_steps > 0 and n_st <= fast_enough_steps and k_cnt <= 1:
+                break
+        elif rdtsc_pos:
+            # Even on a budget-capped probe, earlier completed sites k < len(rdtsc_pos) - 1
+            # have exact step spans we can still harvest!
+            for k in range(len(rdtsc_pos) - 1):
+                span = rdtsc_pos[k + 1] - rdtsc_pos[k]
+                prev = site_best.get(k)
+                if prev is None or span < prev[0]:
+                    site_best[k] = (span, rv)
+
+    if not site_best:
+        return best_uniform_rv, (best_uniform_steps if best_uniform_rv is not None else 0)
+
+    # Determine dominant site count K
+    max_k = max(observed_k_counts.keys()) if observed_k_counts else (max(site_best.keys()) + 1)
+    if max_k <= 1:
+        if best_uniform_rv is not None:
+            return best_uniform_rv, best_uniform_steps
+        return site_best[0][1], site_best[0][0]
+
+    default_rv = best_uniform_rv if best_uniform_rv is not None else candidates[0]
+    sched = [site_best[k][1] if k in site_best else default_rv for k in range(max_k)]
+    if len(set(sched)) <= 1 and best_uniform_rv is not None:
+        return best_uniform_rv, best_uniform_steps
+
+    # Verify composite schedule end-to-end (fail-closed: adopt ONLY if clean & strictly faster!)
+    v_steps, _, _, _, v_err = _trace_execution_steps(
+        image,
+        entry_va,
+        seed,
+        abi=abi,
+        mock_handlers=mock_handlers,
+        address_mocks=address_mocks,
+        auto_outline_vm_exits=auto_outline_vm_exits,
+        max_steps=probe_max_steps,
+        fixed_rdtsc=sched,
+    )
+    if v_err == "" and len(v_steps) < best_uniform_steps:
+        return sched, len(v_steps)
+    if best_uniform_rv is not None:
+        return best_uniform_rv, best_uniform_steps
+    return (sched, len(v_steps)) if v_err == "" else (None, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -2345,7 +2952,7 @@ class ConcolicLifter:
         vm_ranges: Optional[Sequence[Tuple[int, int]]] = None,
         text_ranges: Optional[Sequence[Tuple[int, int]]] = None,
         callee_summaries: Optional[Dict[str, CalleeSummary]] = None,
-        fixed_rdtsc: Optional[int] = None,
+        fixed_rdtsc: RDTSCSpec = None,
     ):
         self.image = image
         self.abi = abi
@@ -2359,7 +2966,8 @@ class ConcolicLifter:
         self.vm_ranges = list(vm_ranges) if vm_ranges is not None else None
         self.text_ranges = list(text_ranges) if text_ranges is not None else None
         self.callee_summaries: Dict[str, CalleeSummary] = dict(callee_summaries or {})
-        self.fixed_rdtsc: Optional[int] = fixed_rdtsc
+        self.fixed_rdtsc: RDTSCSpec = fixed_rdtsc
+        self._image_fp: Optional[str] = None
 
     def lift_auto_cfg(
         self,
@@ -2506,10 +3114,16 @@ class ConcolicLifter:
             total_jcc_guards += em.jcc_guards_emitted
             all_jcc_guard_branches.extend(em.jcc_guard_branches)
 
-        # Stage 1: Optimize every chunk independently (optionally parallel)
+        # Stage 1: Optimize every chunk independently (optionally parallel + cached)
+        if self._image_fp is None:
+            self._image_fp = _image_content_fingerprint(self.image)
+        img_fp = self._image_fp
+
         def _opt_pair(pair: Tuple[str, str]) -> Tuple[str, str]:
             cname, cll = pair
-            return cname, _optimize_one_chunk(cll, self.image, extra_ro_ranges, extra_mem_blobs, scratch_va_ranges)
+            return cname, _optimize_one_chunk(
+                cll, self.image, extra_ro_ranges, extra_mem_blobs, scratch_va_ranges, image_fp=img_fp
+            )
 
         if parallel_chunks and num_chunks > 1:
             with ThreadPoolExecutor(max_workers=min(max(1, chunk_workers_cap), num_chunks)) as ex:
@@ -3184,6 +3798,7 @@ class ConcolicLifter:
         allow_api_return_flipping: bool = True,
         callee_summaries: Optional[Dict[str, CalleeSummary]] = None,
         lower_uncovered_bails: bool = False,
+        parallel_seeds: str = "auto",
     ) -> ConcolicLiftResult:
         """
         Mode 3 (`concolic_multi_branch` — Level-3 Multi-Branch VM_JCC / Jcc CFG Stitching):
@@ -3248,25 +3863,83 @@ class ConcolicLifter:
             )
 
         # Phase 1: Lift all user-supplied seeds up to `max_branches`.
-        # When lifting >=2 seeds concurrently, defer ALL Z3 calls (GAMBA, single-var
-        # icmp, UNSAT bail pruning) to the main thread right after the pool finishes
-        # so Python `z3-solver`'s global context & GC never race across threads!
+        # Prefer `ProcessPoolExecutor` when mocks/config are picklable (eliminates
+        # Python GIL contention and lets each worker run isolated Z3 passes in parallel!),
+        # and transparently fall back to `ThreadPoolExecutor` (backed by `_CHUNK_OPT_CACHE`,
+        # deferring Z3 to the main thread) when unpicklable lambda mocks are supplied.
         phase1_seeds = list(seeds[: max(1, max_branches)])
-        if parallel_chunks and len(phase1_seeds) >= 2:
+        if parallel_chunks and len(phase1_seeds) >= 2 and parallel_seeds != "off":
             n_seed_workers = min(4, len(phase1_seeds))
             per_seed_chunk_cap = max(2, 8 // n_seed_workers)
-            with ThreadPoolExecutor(max_workers=n_seed_workers) as ex_seeds:
-                phase1_results = list(
-                    ex_seeds.map(
-                        lambda tv_s: _lift_single_guarded(
-                            tv_s,
-                            chunk_workers_cap=per_seed_chunk_cap,
-                            defer_z3_passes=True,
-                        ),
-                        phase1_seeds,
+            mp_used = False
+            if parallel_seeds in ("auto", "process"):
+                mp_cfg = {
+                    "image": self.image,
+                    "abi": self.abi,
+                    "mock_handlers": self.mock_handlers,
+                    "address_mocks": self.address_mocks,
+                    "external_calls": self.external_calls,
+                    "outline_vas": list(self.outline_vas),
+                    "vm_scratch_ranges": list(self.vm_scratch_ranges),
+                    "auto_outline_vm_exits": self.auto_outline_vm_exits,
+                    "auto_outline_ret_mode": self.auto_outline_ret_mode,
+                    "vm_ranges": self.vm_ranges,
+                    "text_ranges": self.text_ranges,
+                    "callee_summaries": self.callee_summaries,
+                    "fixed_rdtsc": self.fixed_rdtsc,
+                    "lift_kwargs": {
+                        "entry_va": entry_va,
+                        "entry_arg_count": entry_arg_count,
+                        "func_name": func_name,
+                        "stop_vas": list(stop_vas) if stop_vas is not None else None,
+                        "strict_jcc_guards": strict_jcc_guards,
+                        "guard_bail_ret": vm_jcc_bail_ret,
+                        "optimize": optimize,
+                        "run_mba_pass": run_mba_pass,
+                        "compile_obj": False,
+                        "max_steps": max_steps,
+                        "chunk_steps": chunk_steps,
+                        "parallel_chunks": parallel_chunks,
+                        "auto_rwx_split": auto_rwx_split,
+                        "fold_teb_peb": fold_teb_peb,
+                        "guard_vm_jcc": guard_vm_jcc,
+                        "vm_jcc_bail_ret": vm_jcc_bail_ret,
+                        "bail_marker_call": True,
+                        "stitch_vm_branches": False,
+                        "auto_outline_vm_exits": auto_outline_vm_exits,
+                        "callee_summaries": callee_summaries,
+                        "skip_lift_on_incomplete": False,
+                        "chunk_workers_cap": per_seed_chunk_cap,
+                        "defer_z3_passes": False,
+                    },
+                }
+                try:
+                    pickle.dumps((mp_cfg, phase1_seeds))
+                    can_mp = True
+                except Exception:
+                    can_mp = False
+                if can_mp:
+                    try:
+                        with ProcessPoolExecutor(max_workers=n_seed_workers) as ex_mp:
+                            phase1_results = list(
+                                ex_mp.map(_mp_lift_single_seed_worker, [(mp_cfg, tv_s) for tv_s in phase1_seeds])
+                            )
+                        mp_used = True
+                    except Exception:
+                        mp_used = False
+            if not mp_used:
+                with ThreadPoolExecutor(max_workers=n_seed_workers) as ex_seeds:
+                    phase1_results = list(
+                        ex_seeds.map(
+                            lambda tv_s: _lift_single_guarded(
+                                tv_s,
+                                chunk_workers_cap=per_seed_chunk_cap,
+                                defer_z3_passes=True,
+                            ),
+                            phase1_seeds,
+                        )
                     )
-                )
-            if optimize:
+            if optimize and not mp_used:
                 for rk in phase1_results:
                     if not rk.opt_ll:
                         continue
@@ -3710,3 +4383,25 @@ class ConcolicLifter:
             seeds_used=all_seeds_used,
             stopped_at_stop_vas=sorted(all_stopped_stop_vas),
         )
+
+
+def _mp_lift_single_seed_worker(item: Tuple[Dict[str, Any], TestVector]) -> ConcolicLiftResult:
+    """Top-level picklable worker for `ProcessPoolExecutor` multi-seed lifting."""
+    cfg, tv = item
+    cl = ConcolicLifter(
+        cfg["image"],
+        abi=cfg["abi"],
+        mock_handlers=cfg["mock_handlers"],
+        address_mocks=cfg["address_mocks"],
+        external_calls=cfg["external_calls"],
+        outline_vas=cfg["outline_vas"],
+        vm_scratch_ranges=cfg["vm_scratch_ranges"],
+        auto_outline_vm_exits=cfg["auto_outline_vm_exits"],
+        auto_outline_ret_mode=cfg["auto_outline_ret_mode"],
+        vm_ranges=cfg["vm_ranges"],
+        text_ranges=cfg["text_ranges"],
+        callee_summaries=cfg["callee_summaries"],
+        fixed_rdtsc=cfg["fixed_rdtsc"],
+    )
+    kw = dict(cfg["lift_kwargs"])
+    return cl.lift_concolic_unroll(seeds=[tv], **kw)

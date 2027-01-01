@@ -17,7 +17,7 @@ import hashlib
 import os
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import pefile
 import unicorn
@@ -35,6 +35,28 @@ DEFAULT_TEB_VA = 0x7FF00000
 DEFAULT_PEB_VA = 0x7FF02000
 DEFAULT_LDR_VA = 0x7FF04000
 DEFAULT_KUSER_VA = 0x7FFE0000
+
+
+RDTSCSpec = Union[int, Sequence[int], None]
+
+
+def next_rdtsc_value(spec: RDTSCSpec, call_index: int) -> Optional[int]:
+    """
+    Resolve the deterministic 64-bit RDTSC return value for the `call_index`-th
+    `rdtsc` instruction executed in a trace:
+      - `None`: leave Unicorn's native RDTSC behavior untouched.
+      - `int`: return the same constant on every `rdtsc` call.
+      - `Sequence[int]`: per-call schedule `[r_0, r_1, ...]` (clamping to the
+        last value if more `rdtsc` calls occur than entries in the schedule).
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, (list, tuple)):
+        if not spec:
+            return None
+        v = spec[call_index] if call_index < len(spec) else spec[-1]
+        return int(v) & 0xFFFFFFFFFFFFFFFF
+    return int(spec) & 0xFFFFFFFFFFFFFFFF
 
 
 def build_synthetic_teb_peb_blobs(
@@ -579,6 +601,8 @@ class CodeImage:
         map_system_dlls: bool = True,
         spoof_cpuid: bool = False,
         preload_dlls: Sequence[str] = (),
+        ignore_text_code_caves: bool = True,
+        wait_for_crt_init: bool = False,
     ) -> "CodeImage":
         """
         Safely emulate a packed / EP-initialized x64 PE's EntryPoint inside Unicorn
@@ -779,7 +803,7 @@ class CodeImage:
         sec_handles: Dict[int, Tuple[str, int, int]] = {}
         next_h = [0x3000]
         thread_hidden = [False]
-        stop_api_set = set(stop_apis)
+        stop_api_set = set() if wait_for_crt_init else set(stop_apis)
         oep_hit: List[Optional[int]] = [None]
 
         def handle_api_or_syscall(u: unicorn.Uc, nm: str, a1: int, a2: int, a3: int, a4: int, rsp: int) -> int:
@@ -1110,8 +1134,23 @@ class CodeImage:
             if text_sec is not None:
                 t_lo = ib + text_sec.VirtualAddress
                 t_hi = t_lo + max(text_sec.Misc_VirtualSize, text_sec.SizeOfRawData)
+                pdata_entries: Set[int] = set()
+                if ignore_text_code_caves and len(pe.OPTIONAL_HEADER.DATA_DIRECTORY) > 3:
+                    _ed = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]
+                    if _ed.VirtualAddress and _ed.Size >= 12:
+                        _p_off = _ed.VirtualAddress
+                        _p_end = min(_p_off + _ed.Size, img_sz)
+                        _img_b = base_img.segments[0][1]
+                        for _po in range(_p_off, _p_end - 11, 12):
+                            _b_r, _e_r, _ = struct.unpack_from("<III", _img_b, _po)
+                            if _b_r and _e_r > _b_r:
+                                _va = ib + _b_r
+                                if t_lo <= _va < t_hi:
+                                    pdata_entries.add(_va)
                 if not (t_lo <= ep_va < t_hi):
                     def on_text_oep(u: unicorn.Uc, addr: int, _sz: int, _ud: Any) -> None:
+                        if pdata_entries and addr not in pdata_entries:
+                            return
                         oep_hit[0] = addr
                         u.emu_stop()
                     uc.hook_add(unicorn.UC_HOOK_CODE, on_text_oep, begin=t_lo, end=t_hi - 1)
@@ -1728,7 +1767,7 @@ class DifferentialOracle:
         address_mocks: Optional[Dict[int, Tuple[str, MockFn]]] = None,
         api_arities: Optional[Dict[str, int]] = None,
         smart_api_args: bool = False,
-        fixed_rdtsc: Optional[int] = None,
+        fixed_rdtsc: RDTSCSpec = None,
         stop_vas: Optional[Iterable[int]] = None,
     ):
         if abi not in ("win64", "sysv64", "cdecl", "stdcall", "fastcall"):
@@ -1959,8 +1998,7 @@ class DifferentialOracle:
         state: Dict[str, Any] = {"insns": 0, "calls": [], "bailed": None}
         max_insns = tv.max_insns
         fixed_rdtsc = self.fixed_rdtsc
-        rdtsc_lo = (fixed_rdtsc & 0xFFFFFFFF) if fixed_rdtsc is not None else 0
-        rdtsc_hi = ((fixed_rdtsc >> 32) & 0xFFFFFFFF) if fixed_rdtsc is not None else 0
+        rdtsc_idx = [0]
 
         # Shadow byte arrays for exact READ-BEFORE-WRITE observation on materialized input memory
         # and stack arguments: 0 = untouched, 1 = read before write (observed input), 2 = written before read (clobbered)
@@ -2051,10 +2089,13 @@ class DifferentialOracle:
             if fixed_rdtsc is not None and size == 2:
                 try:
                     if bytes(u.mem_read(addr, 2)) == b"\x0f\x31":
-                        u.reg_write(x86_const.UC_X86_REG_RAX if self.is64 else x86_const.UC_X86_REG_EAX, rdtsc_lo)
-                        u.reg_write(x86_const.UC_X86_REG_RDX if self.is64 else x86_const.UC_X86_REG_EDX, rdtsc_hi)
-                        u.reg_write(ip_reg, addr + 2)
-                        return
+                        rv = next_rdtsc_value(fixed_rdtsc, rdtsc_idx[0])
+                        rdtsc_idx[0] += 1
+                        if rv is not None:
+                            u.reg_write(x86_const.UC_X86_REG_RAX if self.is64 else x86_const.UC_X86_REG_EAX, rv & 0xFFFFFFFF)
+                            u.reg_write(x86_const.UC_X86_REG_RDX if self.is64 else x86_const.UC_X86_REG_EDX, (rv >> 32) & 0xFFFFFFFF)
+                            u.reg_write(ip_reg, addr + 2)
+                            return
                 except Exception:
                     pass
             if self.stop_vas and addr in self.stop_vas:

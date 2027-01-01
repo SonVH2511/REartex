@@ -726,6 +726,7 @@ def _relocate_coff_obj_into_buffer(
     iat_by_name: Dict[str, int],
     sys_exports_by_name: Dict[str, int],
     trampoline_cache: Dict[Tuple[str, int], int],
+    sys_export_vas_by_name: Optional[Dict[str, Set[int]]] = None,
 ) -> Tuple[int, int, int]:
     """
     Append one AMD64 COFF `.obj` (code + const data + any needed IAT/far trampolines)
@@ -938,9 +939,15 @@ def _relocate_coff_obj_into_buffer(
         #   3. `sub_<hex>` auto-parse
         #   4. Resolved system export VA in `sys_exports_by_name` -> far trampoline if > +/-2GB
         direct_va: Optional[int] = None
-        if sname in iat_by_name and (
-            sname not in callee_vas or callee_vas[sname] == sys_exports_by_name.get(sname)
-        ):
+        is_sys_export_alias = (
+            sname not in callee_vas
+            or callee_vas[sname] == sys_exports_by_name.get(sname)
+            or (
+                sys_export_vas_by_name is not None
+                and callee_vas[sname] in sys_export_vas_by_name.get(sname, ())
+            )
+        )
+        if sname in iat_by_name and is_sys_export_alias:
             return _emit_iat_thunk(iat_by_name[sname])
         if sname in callee_vas:
             direct_va = callee_vas[sname]
@@ -1051,11 +1058,14 @@ def patch_pe_with_devirt_section(
         iat_by_name.setdefault(full, va)
 
     sys_exports_by_name: Dict[str, int] = {}
+    sys_export_vas_by_name: Dict[str, Set[int]] = defaultdict(set)
     sys_full_by_va: Dict[int, str] = {}
     for va, full in (sys_exports or {}).items():
         short = full.split("!")[-1]
         sys_exports_by_name.setdefault(short, va)
         sys_exports_by_name.setdefault(full, va)
+        sys_export_vas_by_name[short].add(va)
+        sys_export_vas_by_name[full].add(va)
         sys_full_by_va[va] = full
 
     # Compute placement RVA & raw offset for the new `.devirt` section
@@ -1150,6 +1160,7 @@ def patch_pe_with_devirt_section(
                 iat_by_name,
                 sys_exports_by_name,
                 trampoline_cache,
+                sys_export_vas_by_name=sys_export_vas_by_name,
             )
         except Exception as exc:
             del devirt_buf[snap_len:]

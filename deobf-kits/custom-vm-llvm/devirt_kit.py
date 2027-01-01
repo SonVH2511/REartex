@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -48,7 +49,7 @@ from caller_key_slice import (
     build_msvc_wstring_sso_buf,
     build_win32_concolic_mocks,
 )
-from cfg_lifter import CFGLifter, LiftResult, compile_ll_to_coff_obj
+from cfg_lifter import CFGLifter, ExternalCallSpec, LiftResult, compile_ll_to_coff_obj
 from concolic_lifter import (
     ConcolicLifter,
     ConcolicLiftResult,
@@ -57,7 +58,9 @@ from concolic_lifter import (
     _probe_static_crt_memop,
     _probe_text_vmp_import_thunk,
     _trace_execution_steps,
+    build_vmp_string_decrypt_mock,
     find_min_rdtsc_seed,
+    find_optimal_rdtsc_schedule,
 )
 from vip_cfg_lifter import (
     VIPCFGLifter,
@@ -65,6 +68,7 @@ from vip_cfg_lifter import (
     _partition_traces_into_vip_cfg,
     _trace_with_dispatch_snaps,
     detect_vip_register,
+    detect_vip_registers,
 )
 from ir_passes import (
     CalleeSummary,
@@ -80,6 +84,7 @@ from diff_oracle import (
     DifferentialOracle,
     DiffReport,
     MockFn,
+    RDTSCSpec,
     TestVector,
 )
 from eval_harness import (
@@ -901,12 +906,17 @@ class DevirtSession:
         smart_api_args: bool = True,
         save_ir_path: Optional[str] = None,
         max_compile_ir_insns: int = 25_000,
-        fixed_rdtsc: Optional[Any] = None,  # None | int | "auto"
-        vip_reg: Optional[str] = None,
+        fixed_rdtsc: Optional[Any] = None,  # None | int | Sequence[int] | "auto"
+        vip_reg: Optional[Any] = None,  # None | str | Sequence[str]
         rolling_key_reg: Optional[str] = None,
         auto_detect_rolling_key: bool = True,
+        allow_multi_vip: bool = True,
         auto_vip_cfg: bool = True,
         auto_static_cfg_fallback: bool = True,
+        external_calls: Optional[Dict[int, ExternalCallSpec]] = None,
+        address_mocks: Optional[Dict[int, Tuple[str, MockFn]]] = None,
+        string_decrypt_overrides: Optional[Dict[int, Tuple[str, Dict[int, bytes]]]] = None,
+        parallel_seeds: str = "auto",
         effective_seed_audit_limit: int = 256,
         reg_track_unique_pc_limit: int = 65_536,
     ) -> DevirtFunctionReport:
@@ -937,25 +947,125 @@ class DevirtSession:
         if not eff_vm_r:
             eff_vm_r = list(self.image.rwx_exec_ranges)
 
-        eff_rdtsc: Optional[int] = None
+        eff_str_addr_mocks: Dict[int, Tuple[str, MockFn]] = {}
+        if address_mocks:
+            for d_va, (d_name, d_fn) in address_mocks.items():
+                eff_str_addr_mocks[int(d_va)] = (str(d_name), d_fn)
+        if string_decrypt_overrides:
+            for d_va, (d_name, d_map) in string_decrypt_overrides.items():
+                eff_str_addr_mocks[int(d_va)] = (
+                    str(d_name),
+                    build_vmp_string_decrypt_mock(d_map),
+                )
+
+        eff_rdtsc: RDTSCSpec = None
         if fixed_rdtsc == "auto":
-            eff_rdtsc, _ = find_min_rdtsc_seed(
+            eff_rdtsc, _ = find_optimal_rdtsc_schedule(
                 img_fn,
                 va,
                 eff_seeds[0],
                 abi=self.abi,
                 mock_handlers=eff_mocks,
+                address_mocks=eff_str_addr_mocks or None,
                 auto_outline_vm_exits=True,
                 probe_max_steps=max_steps,
             )
+        elif isinstance(fixed_rdtsc, (list, tuple)):
+            eff_rdtsc = [int(x) for x in fixed_rdtsc]
         elif fixed_rdtsc is not None:
             eff_rdtsc = int(fixed_rdtsc)
+
+        static_known_arities: Dict[str, int] = {}
+
+        def _auto_build_static_external_calls() -> Dict[int, ExternalCallSpec]:
+            ext: Dict[int, ExternalCallSpec] = {}
+            _void_preserve_rax_names = {
+                "__security_check_cookie",
+                "_security_check_cookie",
+                "__chkstk",
+                "_chkstk",
+                "__GSHandlerCheck",
+            }
+            for iva, full in (img_fn.iat_stubs or {}).items():
+                snm = full.split("!")[-1]
+                ext[iva] = ExternalCallSpec(
+                    name=snm,
+                    num_args=self.api_arities.get(snm, 4),
+                    returns_value=(snm not in _void_preserve_rax_names),
+                )
+            for sva, full in (img_fn.sys_exports or {}).items():
+                snm = full.split("!")[-1]
+                ext.setdefault(
+                    sva,
+                    ExternalCallSpec(
+                        name=snm,
+                        num_args=self.api_arities.get(snm, 4),
+                        returns_value=(snm not in _void_preserve_rax_names),
+                    ),
+                )
+            for d_va, (d_name, _) in eff_str_addr_mocks.items():
+                ext[d_va] = ExternalCallSpec(name=d_name, num_args=1, returns_value=True)
+            # Auto-register direct `.text` callees & detect MSVC __security_check_cookie / __chkstk
+            # byte signatures so `mode="static_cfg"` never clobbers RAX or fails on unmapped calls!
+            text_bounds = [(lo, hi) for nm, lo, hi in img_fn.exec_sections if nm.lower() == ".text"]
+            if text_bounds and img_fn.segments:
+                t_lo, t_hi = text_bounds[0]
+                for seg_va, seg_b in img_fn.segments:
+                    if seg_va <= t_lo and seg_va + len(seg_b) >= t_hi:
+                        # Scan `.pdata` entries if available in the PE headers
+                        try:
+                            _pe_hdr = pefile.PE(data=seg_b, fast_load=True)
+                            if len(_pe_hdr.OPTIONAL_HEADER.DATA_DIRECTORY) > 3:
+                                _ed = _pe_hdr.OPTIONAL_HEADER.DATA_DIRECTORY[3]
+                                if _ed.VirtualAddress and _ed.Size >= 12:
+                                    _po0 = _ed.VirtualAddress
+                                    _po1 = min(_po0 + _ed.Size, len(seg_b))
+                                    for _po in range(_po0, _po1 - 11, 12):
+                                        _br, _er, _ = struct.unpack_from("<III", seg_b, _po)
+                                        if not (_br and _er > _br):
+                                            continue
+                                        _fva = seg_va + _br
+                                        if _fva == va or not (t_lo <= _fva < t_hi) or _fva in ext:
+                                            continue
+                                        _body = seg_b[_br : min(_br + 32, len(seg_b))]
+                                        # MSVC __security_check_cookie: `cmp rcx, [rip+...]; jne ...; rol rcx, 16`
+                                        is_cookie = (
+                                            _body.startswith(b"\x48\x3b\x0d")
+                                            and b"\x48\xc1\xc1\x10" in _body[:24]
+                                        )
+                                        # MSVC __chkstk: reads `gs:[0x10]`
+                                        is_chkstk = (
+                                            b"\x65\x48\x8b\x14\x25\x10\x00\x00\x00" in _body
+                                            or b"\x65\x4c\x8b\x14\x25\x10\x00\x00\x00" in _body
+                                        )
+                                        if is_cookie:
+                                            _cname = f"sub_{_fva:x}"
+                                            ext[_fva] = ExternalCallSpec(
+                                                name=_cname, num_args=1, returns_value=False
+                                            )
+                                            static_known_arities[_cname] = 1
+                                        elif is_chkstk:
+                                            ext[_fva] = ExternalCallSpec(
+                                                name="__chkstk", num_args=0, returns_value=False
+                                            )
+                                            static_known_arities["__chkstk"] = 0
+                                        else:
+                                            ext[_fva] = ExternalCallSpec(
+                                                name=f"sub_{_fva:x}", num_args=4, returns_value=True
+                                            )
+                        except Exception:
+                            pass
+                        break
+            if external_calls:
+                ext.update(external_calls)
+            return ext
 
         def _run_vip_cfg(seed_list: Sequence[TestVector]) -> VIPCFGLiftResult:
             vl = VIPCFGLifter(
                 img_fn,
                 abi=self.abi,
                 mock_handlers=eff_mocks,
+                address_mocks=eff_str_addr_mocks or None,
                 auto_outline_vm_exits=True,
                 callee_summaries=eff_sums,
                 fixed_rdtsc=eff_rdtsc,
@@ -967,6 +1077,7 @@ class DevirtSession:
                 vip_reg=vip_reg,
                 rolling_key_reg=rolling_key_reg,
                 auto_detect_rolling_key=auto_detect_rolling_key,
+                allow_multi_vip=allow_multi_vip,
                 optimize=True,
                 run_mba_pass=True,
                 compile_obj=False,
@@ -976,8 +1087,63 @@ class DevirtSession:
                 stop_vas=stop_set,
             )
 
+        static_ext_calls_used: List[Dict[int, ExternalCallSpec]] = [{}]
+        static_vmp_thunk_map: Dict[int, Tuple[int, str]] = {}
+
         def _run_static_cfg() -> LiftResult:
-            cfg_l = CFGLifter(img_fn, abi=self.abi, entry_arg_count=max(len(tv.args) for tv in eff_seeds))
+            eff_ext = _auto_build_static_external_calls()
+            # Auto-resolve direct calls into VMP import thunks and Win64 leaf `.text` callees
+            # (which have no `.pdata` entry) via static CFG discovery!
+            try:
+                from capstone import x86_const as _cs_x86
+                cfg_probe = CFGLifter(
+                    img_fn,
+                    abi=self.abi,
+                    external_calls=eff_ext,
+                    entry_arg_count=max(len(tv.args) for tv in eff_seeds),
+                )
+                blocks = cfg_probe.discover_cfg(va)
+                seen_call_tgts: Set[int] = set()
+                for bb in blocks.values():
+                    for ins in bb.insns:
+                        if (
+                            ins.mnemonic.lower() == "call"
+                            and ins.operands
+                            and ins.operands[0].type == _cs_x86.X86_OP_IMM
+                        ):
+                            tgt = int(ins.operands[0].imm) & 0xFFFFFFFFFFFFFFFF
+                            if tgt not in eff_ext and tgt not in seen_call_tgts:
+                                seen_call_tgts.add(tgt)
+                                resolved = (
+                                    _probe_text_vmp_import_thunk(img_fn, tgt, eff_vm_r)
+                                    if eff_vm_r
+                                    else None
+                                )
+                                if resolved is not None:
+                                    api_va, full_api = resolved
+                                    snm = full_api.split("!")[-1]
+                                    eff_ext[tgt] = ExternalCallSpec(
+                                        name=snm,
+                                        num_args=self.api_arities.get(snm, 4),
+                                        returns_value=True,
+                                    )
+                                    static_vmp_thunk_map[tgt] = (api_va, snm)
+                                elif any(lo <= tgt < hi for nm, lo, hi in img_fn.exec_sections if nm.lower() == ".text"):
+                                    # Win64 leaf `.text` callees have no `.pdata` entry; still register them!
+                                    eff_ext[tgt] = ExternalCallSpec(
+                                        name=f"sub_{tgt:x}",
+                                        num_args=4,
+                                        returns_value=True,
+                                    )
+            except Exception:
+                pass
+            static_ext_calls_used[0] = eff_ext
+            cfg_l = CFGLifter(
+                img_fn,
+                abi=self.abi,
+                external_calls=eff_ext,
+                entry_arg_count=max(len(tv.args) for tv in eff_seeds),
+            )
             return cfg_l.lift_function(
                 va,
                 func_name=fname,
@@ -1015,11 +1181,18 @@ class DevirtSession:
                     ]
                     valid_q = [qt for qt in q_traces if qt.steps and qt.termination_kind == "return"]
                     if auto_vip_cfg and valid_q:
-                        cand_vip_reg = detect_vip_register(img_fn, valid_q)
-                        if cand_vip_reg:
+                        cand_vip_regs = (
+                            detect_vip_registers(img_fn, valid_q)
+                            if allow_multi_vip
+                            else ([vr] if (vr := detect_vip_register(img_fn, valid_q)) else [])
+                        )
+                        if cand_vip_regs:
                             ro_all_q = list(img_fn.ro_ranges) + list(img_fn.rwx_exec_ranges)
                             _, _, _, _, q_nat_loops, _, q_trunc = _partition_traces_into_vip_cfg(
-                                valid_q, cand_vip_reg, ro_all_q, fuse_straight_line=False
+                                valid_q,
+                                (cand_vip_regs if len(cand_vip_regs) >= 2 else cand_vip_regs[0]),
+                                ro_all_q,
+                                fuse_straight_line=False,
                             )
                             if q_nat_loops and not q_trunc:
                                 tried_vip = True
@@ -1048,6 +1221,7 @@ class DevirtSession:
                     img_fn,
                     abi=self.abi,
                     mock_handlers=eff_mocks,
+                    address_mocks=eff_str_addr_mocks or None,
                     auto_outline_vm_exits=True,
                     callee_summaries=eff_sums,
                     fixed_rdtsc=eff_rdtsc,
@@ -1068,6 +1242,7 @@ class DevirtSession:
                         chunk_steps=chunk_steps,
                         allow_api_return_flipping=allow_api_return_flipping,
                         callee_summaries=eff_sums,
+                        parallel_seeds=parallel_seeds,
                     )
                 else:
                     lres = cl.lift_concolic_unroll(
@@ -1155,6 +1330,16 @@ class DevirtSession:
                 compile_skip_reason = f"compile_failed({exc})"
 
         lres_callees = dict(getattr(lres, "discovered_callees", None) or {})
+        if is_cfg and static_ext_calls_used[0] and lres.opt_ll:
+            for cva, cspec in static_ext_calls_used[0].items():
+                if cspec.name.lower() in {"__chkstk", "_chkstk", "___chkstk_ms"}:
+                    continue
+                if f"@{cspec.name}(" in lres.opt_ll:
+                    if cva in static_vmp_thunk_map:
+                        api_va, snm = static_vmp_thunk_map[cva]
+                        lres_callees.setdefault(api_va, snm)
+                    else:
+                        lres_callees.setdefault(cva, cspec.name)
         lres_sums = dict(getattr(lres, "callee_summaries", None) or {})
         merged_sums = {**eff_sums, **lres_sums}
 
@@ -1281,9 +1466,26 @@ class DevirtSession:
                 spoof_cpuid=self.image.spoof_cpuid,
             )
             cand_mocks, addr_mocks = self._build_callee_mocks(lres_callees, merged_sums, mock_overrides)
+            if is_cfg and static_ext_calls_used[0]:
+                from unicorn import x86_const as _uc_x86
+                _void_preserve_mock = lambda u, _a, _s: u.reg_read(_uc_x86.UC_X86_REG_RAX)
+                for cva, cspec in static_ext_calls_used[0].items():
+                    if (
+                        not cspec.returns_value
+                        and cva in lres_callees
+                        and (not mock_overrides or cspec.name not in mock_overrides)
+                    ):
+                        cand_mocks[cspec.name] = _void_preserve_mock
+                        addr_mocks[cva] = (cspec.name, _void_preserve_mock)
+            if eff_str_addr_mocks:
+                addr_mocks = {**addr_mocks, **eff_str_addr_mocks}
+                for d_name, d_fn in eff_str_addr_mocks.values():
+                    cand_mocks.setdefault(d_name, d_fn)
             verify_env["mock_names"] = sorted(cand_mocks.keys())
             verify_env["address_mock_count"] = len(addr_mocks)
             eff_api_arities = dict(self.api_arities)
+            for k_sa, v_sa in static_known_arities.items():
+                eff_api_arities.setdefault(k_sa, v_sa)
             for k_cs, v_cs in merged_sums.items():
                 if k_cs not in eff_api_arities and v_cs.arity >= 0:
                     eff_api_arities[k_cs] = int(v_cs.arity)
@@ -1840,6 +2042,84 @@ class DevirtSession:
                 json.dump(summary, f, indent=2)
         return summary
 
+    def probe_vm(
+        self,
+        va: int,
+        max_insns: int = 50_000,
+        address_mocks: Optional[Dict[int, Tuple[str, MockFn]]] = None,
+    ) -> Dict[str, Any]:
+        """Run `vm_probe` handler-table discovery + Unicorn VM trace summary through `DevirtSession`."""
+        from vm_probe import format_probe_summary, scan_handler_tables, trace_vm
+
+        img_fn = _clone_image(self.image, va)
+        tables = scan_handler_tables(self.pe_path) if self.pe_path and os.path.exists(self.pe_path) else []
+        rep = trace_vm(
+            img_fn,
+            va,
+            max_insns=max_insns,
+            address_mocks=address_mocks,
+            known_tables=tables,
+        )
+        return {
+            "va": hex(va),
+            "handler_tables_found": len(tables),
+            "summary": format_probe_summary(rep),
+        }
+
+    @staticmethod
+    def peel_ir(
+        ll_text: str,
+        params: Sequence[str] = (),
+        run_unmask: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Run `semantic_peel` structured DAG if-conversion, Boolean A2B/B2A gadget scan,
+        fail-closed paired-mask collapsing, and optional sound SSA unmasking on LLVM IR.
+        """
+        from semantic_peel import (
+            collapse_fp_linear_pairs,
+            find_a2b_b2a_gadgets,
+            if_convert_dag_to_1bb,
+            sound_unmask_ir,
+        )
+
+        flat_ll = ll_text
+        if_converted = False
+        _bb_labels = re.findall(r"^[A-Za-z0-9_.$]+:\s*(?:;.*)?$", ll_text, flags=re.M)
+        if len(_bb_labels) > 1:
+            try:
+                flat_ll, _ifc_rep = if_convert_dag_to_1bb(ll_text)
+                if_converted = True
+            except Exception:
+                flat_ll = ll_text
+
+        a2b_gadgets = find_a2b_b2a_gadgets(flat_ll)
+        cur_ll = flat_ll
+        peel_rep = None
+        unmask_rep = None
+        if params:
+            cur_ll, peel_rep = collapse_fp_linear_pairs(cur_ll, params=list(params))
+            if run_unmask:
+                cur_ll, unmask_rep = sound_unmask_ir(cur_ll, params=list(params))
+        return {
+            "if_converted": if_converted,
+            "a2b_b2a_gadgets": a2b_gadgets,
+            "paired_mask_report": peel_rep,
+            "unmask_report": unmask_rep,
+            "opt_ll": cur_ll,
+        }
+
+    @staticmethod
+    def compile_oracle(
+        ll_modules: Dict[str, str],
+        opt_level: str = "-O2",
+        timeout_s: int = 90,
+    ) -> Any:
+        """Compile LLVM IR modules into a fast native `.dll`/`.so` oracle via `threaded_vm_cfg`."""
+        from threaded_vm_cfg import compile_ll_to_shared_oracle
+
+        return compile_ll_to_shared_oracle(ll_modules, opt_level=opt_level, timeout_s=timeout_s)
+
 
 def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
@@ -1889,7 +2169,42 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     p_pt.add_argument("--no-vmp-imports", action="store_true")
     p_pt.add_argument("--no-verify-on-disk", action="store_true")
 
+    # vm-probe
+    p_vp = sub.add_parser("vm-probe", help="Scan VM handler tables and summarize VM dispatch topology via vm_probe")
+    p_vp.add_argument("pe_path")
+    p_vp.add_argument("--va", required=True, help="Target VM entry VA in hex")
+    p_vp.add_argument("--unpack-ep", action="store_true")
+    p_vp.add_argument("--max-insns", type=int, default=50_000)
+
+    # peel
+    p_pl = sub.add_parser("peel", help="Run semantic_peel DAG if-conversion, A2B/B2A scan, and sound unmasking on an .ll file")
+    p_pl.add_argument("ll_path", help="Input LLVM IR (.ll) file")
+    p_pl.add_argument("--params", default="", help="Comma-separated SSA input params (e.g. %k,%seed)")
+    p_pl.add_argument("--no-unmask", action="store_true")
+    p_pl.add_argument("--out", default=None, help="Optional output path for peeled .ll")
+
     args = ap.parse_args(argv)
+
+    if args.cmd == "vm-probe":
+        sess = DevirtSession.from_pe(args.pe_path, unpack_ep=args.unpack_ep)
+        out = sess.probe_vm(int(args.va, 0), max_insns=args.max_insns)
+        print(out["summary"])
+        return 0
+
+    if args.cmd == "peel":
+        raw_ll = open(args.ll_path, "r", encoding="utf-8").read()
+        plist = [p.strip() for p in args.params.split(",") if p.strip()]
+        res = DevirtSession.peel_ir(raw_ll, params=plist, run_unmask=(not args.no_unmask))
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as f:
+                f.write(res["opt_ll"])
+        print(json.dumps({
+            "if_converted": res["if_converted"],
+            "a2b_b2a_gadgets_count": len(res["a2b_b2a_gadgets"]) if isinstance(res["a2b_b2a_gadgets"], (list, dict)) else 0,
+            "out_lines": len(res["opt_ll"].splitlines()),
+            "saved": args.out,
+        }, indent=2))
+        return 0
 
     if args.cmd == "probe":
         sess = DevirtSession.from_pe(args.pe_path, unpack_ep=args.unpack_ep)
