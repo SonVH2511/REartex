@@ -17,6 +17,7 @@ Combines:
 from __future__ import annotations
 
 import ast
+import math
 import os
 from pathlib import Path
 import re
@@ -548,7 +549,6 @@ def _simplify_llvm_ir_mba_gamba_unlocked(
 
     return "\n".join(out_lines) + "\n", rewrites
 
-
 # ---------------------------------------------------------------------------
 # 3b. Z3-Proved Single-Variable Bitvector `icmp` Simplifier
 # ---------------------------------------------------------------------------
@@ -864,6 +864,433 @@ def _simplify_single_var_icmp_z3_unlocked(
                         out_lines.extend(rewritten.splitlines())
                         rewrites += 1
                         continue
+
+        out_lines.append(ln)
+
+    return "\n".join(out_lines) + "\n", rewrites
+
+
+def simplify_flag_and_bool_icmp_z3(
+    ll_text: str,
+    timeout_ms: int = 500,
+    max_ir_insns: int = 3000,
+) -> Tuple[str, int]:
+    """
+    100%-sound Z3-proved compiler pass for two-variable x86/VM flag-encoding MBA
+    and redundant same-block boolean complements:
+      1. Whenever an `icmp` depends on a pure bitvector sub-DAG rooted at 2 operands
+         `(x, y)` of width W in {8, 16, 32, 64} (e.g. VMP/Themida synthesized `SF^OF`
+         for `icmp slt/sge`, `ZF|(SF^OF)` for `sle/sgt`, or `CF|ZF` for `ule/ugt`),
+         fast concrete-sample filtering + strict Z3 UNSAT equivalence proof rewrites
+         it directly to `icmp <pred> iW %x, %y`.
+      2. Whenever two `icmp`s `(c1, c2)` in the same basic block share a pure bitvector
+         sub-DAG (<= 4 roots) and Z3 proves `c2 == c1` or `c2 == !c1` for ALL inputs,
+         rewrites `c2` directly to `c1` or `xor i1 c1, true` so LLVM `-O3` collapses
+         correlated dual-select VIP dispatches and eliminates impossible bail blocks!
+    """
+    if count_ir_instructions(ll_text) > max_ir_insns:
+        return ll_text, 0
+    with _Z3_LOCK:
+        return _simplify_flag_and_bool_icmp_z3_unlocked(ll_text, timeout_ms=timeout_ms)
+
+
+def _simplify_flag_and_bool_icmp_z3_unlocked(
+    ll_text: str,
+    timeout_ms: int = 500,
+) -> Tuple[str, int]:
+    try:
+        import z3
+    except ImportError:
+        return ll_text, 0
+
+    def _p_int(tok: str) -> Optional[int]:
+        try:
+            return int(tok.strip(), 0)
+        except ValueError:
+            return None
+
+    def _z3_cmp(pred: str, a: Any, b: Any) -> Any:
+        return {
+            "eq": a == b, "ne": a != b,
+            "ult": z3.ULT(a, b), "ule": z3.ULE(a, b),
+            "ugt": z3.UGT(a, b), "uge": z3.UGE(a, b),
+            "slt": a < b, "sle": a <= b,
+            "sgt": a > b, "sge": a >= b,
+        }[pred]
+
+    def _eval_cmp_py(pred: str, av: int, bv: int, bits: int) -> bool:
+        m = (1 << bits) - 1
+        ua, ub = av & m, bv & m
+        if pred == "eq":
+            return ua == ub
+        if pred == "ne":
+            return ua != ub
+        if pred == "ult":
+            return ua < ub
+        if pred == "ule":
+            return ua <= ub
+        if pred == "ugt":
+            return ua > ub
+        if pred == "uge":
+            return ua >= ub
+        sa = ua - (1 << bits) if ua >= (1 << (bits - 1)) else ua
+        sb = ub - (1 << bits) if ub >= (1 << (bits - 1)) else ub
+        if pred == "slt":
+            return sa < sb
+        if pred == "sle":
+            return sa <= sb
+        if pred == "sgt":
+            return sa > sb
+        return sa >= sb
+
+    # Fixed deterministic probe pairs covering edge cases (0, -1, INT_MIN, INT_MAX, random)
+    _PROBES_64 = (
+        (0, 0), (0, 1), (1, 0), (-1, 0), (0, -1), (-1, -1),
+        (1 << 63, 0), (0, 1 << 63), ((1 << 63) - 1, 1 << 63), (1 << 63, (1 << 63) - 1),
+        (0x123456789ABCDEF0, 0x123456789ABCDEF1), (0xFEDCBA9876543210, 0x76543210FEDCBA98),
+        (42, -42), (-42, 42), (0x7FFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFE), (0x8000000000000001, 0x7FFFFFFFFFFFFFFF),
+    )
+    _PREDS = ("eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge")
+
+    lines = ll_text.splitlines()
+    out_lines: List[str] = []
+    rewrites = 0
+    in_fn = False
+    # Per-function pure IR AST: ssa -> ("binop", op, bits, a_tok, b_tok) | ("cast", cop, b1, src, b2)
+    ast_defs: Dict[str, Tuple[Any, ...]] = {}
+    # Same-block previously seen `icmp`s for boolean equivalence/negation:
+    # list of (dst_ssa, depth, pred, bits, a_tok, b_tok)
+    blk_icmps: List[Tuple[str, str, int, str, str]] = []
+
+    def _build_z3_expr(
+        tok: str,
+        bits: int,
+        stop_set: Set[str],
+        bv_cache: Dict[Tuple[str, int], Any],
+        memo: Dict[Tuple[str, int], Tuple[Any, int, Set[Tuple[str, int]]]],
+        max_depth: int = 18,
+    ) -> Optional[Tuple[Any, int, Set[Tuple[str, int]]]]:
+        t = tok.strip()
+        iv = _p_int(t)
+        if iv is not None:
+            return z3.BitVecVal(iv & ((1 << bits) - 1), bits), 0, set()
+        if not t.startswith("%"):
+            return None
+        ck = (t, bits)
+        if ck in memo:
+            return memo[ck]
+        d = ast_defs.get(t)
+        if d is None or t in stop_set or max_depth <= 0:
+            if ck not in bv_cache:
+                bv_cache[ck] = z3.BitVec(f"v_{len(bv_cache)}_{bits}", bits)
+            res = (bv_cache[ck], 0, {ck})
+            memo[ck] = res
+            return res
+        if d[0] == "cast":
+            _, cop, b1, src_t, b2 = d
+            if b2 != bits:
+                if ck not in bv_cache:
+                    bv_cache[ck] = z3.BitVec(f"v_{len(bv_cache)}_{bits}", bits)
+                res = (bv_cache[ck], 0, {ck})
+                memo[ck] = res
+                return res
+            sub_r = _build_z3_expr(src_t, b1, stop_set, bv_cache, memo, max_depth - 1)
+            if sub_r is None:
+                return None
+            zs, ds, rts = sub_r
+            if cop == "zext" and b2 > b1:
+                ze = z3.ZeroExt(b2 - b1, zs)
+            elif cop == "sext" and b2 > b1:
+                ze = z3.SignExt(b2 - b1, zs)
+            elif cop == "trunc" and b2 < b1:
+                ze = z3.Extract(b2 - 1, 0, zs)
+            else:
+                return None
+            res = (ze, ds + 1, rts)
+            memo[ck] = res
+            return res
+        if d[0] == "binop":
+            _, op, b_d, a_t, b_t = d
+            if b_d != bits:
+                if ck not in bv_cache:
+                    bv_cache[ck] = z3.BitVec(f"v_{len(bv_cache)}_{bits}", bits)
+                res = (bv_cache[ck], 0, {ck})
+                memo[ck] = res
+                return res
+            if op in ("shl", "lshr", "ashr"):
+                sh_i = _p_int(b_t)
+                if sh_i is None or not (0 <= sh_i < bits):
+                    if ck not in bv_cache:
+                        bv_cache[ck] = z3.BitVec(f"v_{len(bv_cache)}_{bits}", bits)
+                    res = (bv_cache[ck], 0, {ck})
+                    memo[ck] = res
+                    return res
+                ra = _build_z3_expr(a_t, bits, stop_set, bv_cache, memo, max_depth - 1)
+                if ra is None:
+                    return None
+                za, da, rta = ra
+                z_sh = z3.BitVecVal(sh_i, bits)
+                ze = (za << z_sh) if op == "shl" else (z3.LShR(za, z_sh) if op == "lshr" else (za >> z_sh))
+                res = (ze, da + 1, rta)
+                memo[ck] = res
+                return res
+            ra = _build_z3_expr(a_t, bits, stop_set, bv_cache, memo, max_depth - 1)
+            rb = _build_z3_expr(b_t, bits, stop_set, bv_cache, memo, max_depth - 1)
+            if ra is None or rb is None:
+                return None
+            za, da, rta = ra
+            zb, db, rtb = rb
+            ze = {
+                "add": za + zb, "sub": za - zb, "mul": za * zb,
+                "xor": za ^ zb, "and": za & zb, "or": za | zb,
+            }[op]
+            res = (ze, max(da, db) + 1, rta | rtb)
+            memo[ck] = res
+            return res
+        return None
+
+    def _eval_py(tok: str, bits: int, env: Dict[str, int], stop_set: Set[str], depth: int = 18) -> Optional[int]:
+        t = tok.strip()
+        m = (1 << bits) - 1
+        iv = _p_int(t)
+        if iv is not None:
+            return iv & m
+        if t in env:
+            return env[t] & m
+        d = ast_defs.get(t)
+        if d is None or t in stop_set or depth <= 0:
+            return None
+        if d[0] == "cast":
+            _, cop, b1, src_t, b2 = d
+            if b2 != bits:
+                return None
+            sv = _eval_py(src_t, b1, env, stop_set, depth - 1)
+            if sv is None:
+                return None
+            if cop == "zext" and b2 > b1:
+                return sv & ((1 << b1) - 1)
+            if cop == "sext" and b2 > b1:
+                sv &= (1 << b1) - 1
+                if sv >= (1 << (b1 - 1)):
+                    sv -= (1 << b1)
+                return sv & m
+            if cop == "trunc" and b2 < b1:
+                return sv & m
+            return None
+        if d[0] == "binop":
+            _, op, b_d, a_t, b_t = d
+            if b_d != bits:
+                return None
+            av = _eval_py(a_t, bits, env, stop_set, depth - 1)
+            bv = _eval_py(b_t, bits, env, stop_set, depth - 1)
+            if av is None or bv is None:
+                return None
+            if op == "add":
+                return (av + bv) & m
+            if op == "sub":
+                return (av - bv) & m
+            if op == "mul":
+                return (av * bv) & m
+            if op == "xor":
+                return (av ^ bv) & m
+            if op == "and":
+                return (av & bv) & m
+            if op == "or":
+                return (av | bv) & m
+            if op == "shl" and 0 <= bv < bits:
+                return (av << bv) & m
+            if op == "lshr" and 0 <= bv < bits:
+                return (av >> bv) & m
+            if op == "ashr" and 0 <= bv < bits:
+                sa = av - (1 << bits) if av >= (1 << (bits - 1)) else av
+                return (sa >> bv) & m
+        return None
+
+    def _collect_cand_2var_frontiers(a_t: str, b_t: str, max_nodes: int = 24) -> List[Tuple[str, str, int]]:
+        """Collect promising 2-variable `(x, y, width)` operand pairs appearing in `sub`/`xor` inside the DAG."""
+        seen: Set[str] = set()
+        q = [t.strip() for t in (a_t, b_t) if t.strip().startswith("%")]
+        pairs: List[Tuple[str, str, int]] = []
+        pair_seen: Set[Tuple[str, str, int]] = set()
+        while q and len(seen) < max_nodes:
+            cur = q.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            d = ast_defs.get(cur)
+            if d is None:
+                continue
+            if d[0] == "binop":
+                _, op, bd, xa, xb = d
+                xa_c, xb_c = xa.strip(), xb.strip()
+                if op in ("sub", "xor", "add") and xa_c.startswith("%") and xb_c.startswith("%") and xa_c != xb_c:
+                    pk = (xa_c, xb_c, bd)
+                    if pk not in pair_seen:
+                        pair_seen.add(pk)
+                        pairs.append(pk)
+                if xa_c.startswith("%"):
+                    q.append(xa_c)
+                if xb_c.startswith("%"):
+                    q.append(xb_c)
+            elif d[0] == "cast":
+                if d[3].strip().startswith("%"):
+                    q.append(d[3].strip())
+        return pairs
+
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("define "):
+            in_fn = True
+            ast_defs.clear()
+            blk_icmps.clear()
+            out_lines.append(ln)
+            continue
+        if in_fn and s == "}":
+            in_fn = False
+            ast_defs.clear()
+            blk_icmps.clear()
+            out_lines.append(ln)
+            continue
+        if not in_fn:
+            out_lines.append(ln)
+            continue
+        if not s.startswith(";") and re.match(r"^[A-Za-z0-9_.\-]+:\s*(?:;.*)?$", s):
+            blk_icmps.clear()
+            out_lines.append(ln)
+            continue
+
+        mc = _SV_CAST_RE.match(ln)
+        if mc:
+            dst, cop, b1_s, src_t, b2_s = mc.groups()
+            ast_defs[dst] = ("cast", cop, int(b1_s), src_t.strip(), int(b2_s))
+            out_lines.append(ln)
+            continue
+
+        mb = _SV_BINOP_RE.match(ln)
+        if mb:
+            dst, op, b_s, a_t, b_t = mb.groups()
+            ast_defs[dst] = ("binop", op, int(b_s), a_t.strip(), b_t.strip())
+            out_lines.append(ln)
+            continue
+
+        mi = _SV_ICMP_RE.match(ln)
+        if mi:
+            indent, dst, pred, b_s, a_t, b_t, tail = mi.groups()
+            bits = int(b_s)
+            a_c, b_c = a_t.strip(), b_t.strip()
+            rewritten: Optional[str] = None
+
+            # 1. Two-variable x86/VM flag-encoding simplification (e.g. `SF^OF -> icmp slt/sge`)
+            #    Only try when `a_c` or `b_c` has non-trivial depth (>= 2 ops) so simple `icmp`s cost 0ms!
+            if (a_c in ast_defs) or (b_c in ast_defs):
+                frontiers = _collect_cand_2var_frontiers(a_c, b_c)
+                # Also add full-root pair if the entire sub-DAG has exactly 2 same-width roots
+                bv_c0: Dict[Tuple[str, int], Any] = {}
+                mm0: Dict[Tuple[str, int], Tuple[Any, int, Set[Tuple[str, int]]]] = {}
+                ra0 = _build_z3_expr(a_c, bits, set(), bv_c0, mm0, max_depth=14)
+                rb0 = _build_z3_expr(b_c, bits, set(), bv_c0, mm0, max_depth=14)
+                if ra0 is not None and rb0 is not None and max(ra0[1], rb0[1]) >= 2:
+                    all_r0 = sorted(ra0[2] | rb0[2])
+                    if len(all_r0) == 2 and all_r0[0][1] == all_r0[1][1]:
+                        fp = (all_r0[0][0], all_r0[1][0], all_r0[0][1])
+                        if fp not in frontiers:
+                            frontiers.insert(0, fp)
+
+                for fx, fy, fw in frontiers[:6]:
+                    stop_s = {fx, fy}
+                    # Fast concrete filter across 16 probe pairs (rejects 99.9% in microseconds!)
+                    probe_ok = True
+                    orig_bits_vec: List[bool] = []
+                    for px, py in _PROBES_64:
+                        env = {fx: px, fy: py}
+                        ea = _eval_py(a_c, bits, env, stop_s, depth=14)
+                        eb = _eval_py(b_c, bits, env, stop_s, depth=14)
+                        if ea is None or eb is None:
+                            probe_ok = False
+                            break
+                        orig_bits_vec.append(_eval_cmp_py(pred, ea, eb, bits))
+                    if not probe_ok:
+                        continue
+                    matching_preds = [
+                        cp for cp in _PREDS
+                        if all(_eval_cmp_py(cp, px, py, fw) == ov for (px, py), ov in zip(_PROBES_64, orig_bits_vec))
+                    ]
+                    if not matching_preds:
+                        continue
+                    # Z3 UNSAT proof on `(fx, fy)` stop frontier
+                    bv_f: Dict[Tuple[str, int], Any] = {}
+                    mm_f: Dict[Tuple[str, int], Tuple[Any, int, Set[Tuple[str, int]]]] = {}
+                    raf = _build_z3_expr(a_c, bits, stop_s, bv_f, mm_f, max_depth=14)
+                    rbf = _build_z3_expr(b_c, bits, stop_s, bv_f, mm_f, max_depth=14)
+                    if raf is None or rbf is None or max(raf[1], rbf[1]) < 2:
+                        continue
+                    rts_f = raf[2] | rbf[2]
+                    if rts_f != {(fx, fw), (fy, fw)}:
+                        continue
+                    zx = bv_f[(fx, fw)]
+                    zy = bv_f[(fy, fw)]
+                    orig_z3 = _z3_cmp(pred, raf[0], rbf[0])
+                    slv = z3.Solver()
+                    slv.set("timeout", timeout_ms)
+                    for cp in matching_preds:
+                        slv.push()
+                        slv.add(orig_z3 != _z3_cmp(cp, zx, zy))
+                        is_ok = slv.check() == z3.unsat
+                        slv.pop()
+                        if is_ok:
+                            rewritten = f"{indent}{dst} = icmp {cp} i{fw} {fx}, {fy}{tail} ; z3 2-var flag icmp"
+                            break
+                    if rewritten is not None:
+                        break
+
+            # 2. Same-block boolean equivalence / negation (`c2 == c1` or `c2 == !c1`) over shared sub-DAG
+            if rewritten is None and blk_icmps and ((a_c in ast_defs) or (b_c in ast_defs)):
+                for prev_dst, prev_pred, prev_bits, prev_a, prev_b in reversed(blk_icmps[-12:]):
+                    # Shallow shared-frontier check (depth 4) first, then deeper (depth 12)
+                    for lim_d in (4, 12):
+                        bv_p: Dict[Tuple[str, int], Any] = {}
+                        mm_p: Dict[Tuple[str, int], Tuple[Any, int, Set[Tuple[str, int]]]] = {}
+                        r1a = _build_z3_expr(prev_a, prev_bits, set(), bv_p, mm_p, max_depth=lim_d)
+                        r1b = _build_z3_expr(prev_b, prev_bits, set(), bv_p, mm_p, max_depth=lim_d)
+                        r2a = _build_z3_expr(a_c, bits, set(), bv_p, mm_p, max_depth=lim_d)
+                        r2b = _build_z3_expr(b_c, bits, set(), bv_p, mm_p, max_depth=lim_d)
+                        if not (r1a and r1b and r2a and r2b):
+                            continue
+                        rts1 = r1a[2] | r1b[2]
+                        rts2 = r2a[2] | r2b[2]
+                        if not rts1 or rts1 != rts2 or len(rts1) > 4:
+                            continue
+                        b1 = _z3_cmp(prev_pred, r1a[0], r1b[0])
+                        b2 = _z3_cmp(pred, r2a[0], r2b[0])
+                        slv = z3.Solver()
+                        slv.set("timeout", min(timeout_ms, 250))
+                        slv.push()
+                        slv.add(b1 != b2)
+                        same_ok = slv.check() == z3.unsat
+                        slv.pop()
+                        if same_ok:
+                            rewritten = f"{indent}{dst} = and i1 {prev_dst}, true{tail} ; z3 equiv bool"
+                            break
+                        slv.push()
+                        slv.add(b1 == b2)
+                        neg_ok = slv.check() == z3.unsat
+                        slv.pop()
+                        if neg_ok:
+                            rewritten = f"{indent}{dst} = xor i1 {prev_dst}, true{tail} ; z3 negated bool"
+                            break
+                    if rewritten is not None:
+                        break
+
+            if rewritten is not None:
+                out_lines.append(rewritten)
+                rewrites += 1
+                # Record simplified icmp so later icmps in the same block can reuse it
+                m_new = _SV_ICMP_RE.match(rewritten)
+                if m_new:
+                    blk_icmps.append((m_new.group(2), m_new.group(3), int(m_new.group(4)), m_new.group(5).strip(), m_new.group(6).strip()))
+                continue
+
+            blk_icmps.append((dst, pred, bits, a_c, b_c))
 
         out_lines.append(ln)
 
@@ -1808,17 +2235,12 @@ def promote_stack_ptrtoint(
                 mi = _parse_int(mask_tok)
                 if mi is not None and not dyns:
                     u_mask = mi & 0xFFFFFFFFFFFFFFFF
-                    # Only commute alignment masks <= proven alignment of `root`!
-                    req_align = (-mi) if mi < 0 else (0x10000000000000000 - u_mask)
-                    if u_mask in (
-                        0xFFFFFFFFFFFFFFFE,
-                        0xFFFFFFFFFFFFFFFC,
-                        0xFFFFFFFFFFFFFFF8,
-                        0xFFFFFFFFFFFFFFF0,
-                        0xFFFFFFFFFFFFFFE0,
-                        0xFFFFFFFFFFFFFFC0,
-                    ) and req_align <= alloca_align.get(root, 64 if root.startswith("%stack") else 16):
-                        aligned_c0 = c0 & mi
+                    cleared = (~u_mask) & 0xFFFFFFFFFFFFFFFF
+                    # Exact for ANY mask whose cleared bits lie strictly below proven power-of-2 alignment
+                    # (e.g. `-16`, `-64`, AND non-contiguous masks like `-48` on align-64 allocas!)
+                    avail_al = alloca_align.get(root, 64 if root.startswith("%stack") else 16)
+                    if cleared < avail_al and (avail_al & (avail_al - 1)) == 0:
+                        aligned_c0 = c0 & _signed(u_mask, 64)
                         int_origin[dst] = (root, aligned_c0, ())
                         out_lines.append(ln)
                         continue
@@ -2517,8 +2939,66 @@ def forward_const_alloca_loads(
 
 
 _SELECT_RE = re.compile(
-    r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*select\s+i1\s+([^,]+),\s*i(8|16|32|64)\s+([^,]+),\s*i\3\s+([^\s;]+)"
+    r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*select\s+i1\s+([^,]+),\s*i(8|16|32|64)\s+([^,]+),\s*i\3\s+([^\s,;]+)"
 )
+_SELECT_PTR_SSA_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*select\s+i1\s+([^,]+),\s*ptr\s+(%[A-Za-z0-9_.\-]+),\s*ptr\s+(%[A-Za-z0-9_.\-]+)(?:\s*,.*|\s*;.*)?$"
+)
+_SELECT_PTR_I2P_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*select\s+i1\s+([^,]+),\s*ptr\s+inttoptr\s*\(\s*i64\s+(-?\d+)\s+to\s+ptr\s*\),\s*ptr\s+inttoptr\s*\(\s*i64\s+(-?\d+)\s+to\s+ptr\s*\)(?:\s*,.*|\s*;.*)?$"
+)
+_PHI_ANY_RE = re.compile(r"^\s*%[A-Za-z0-9_.\-]+\s*=\s*phi\b")
+_PHI_PTR_I64_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*phi\s+(ptr|i64)\s+(.+)$"
+)
+_PHI_PAIR_RE = re.compile(r"\[\s*([^,\]]+?)\s*,\s*%([A-Za-z0-9_.\-]+)\s*\]")
+
+
+def _pow2_delta_align(root_align: int, deltas: Sequence[int]) -> int:
+    """Largest power-of-two alignment preserved by `root + d` across all `d` in `deltas`."""
+    g = max(1, root_align)
+    for d in deltas:
+        if d != 0:
+            g = math.gcd(g, abs(d))
+    return (g & -g) if g > 0 else 1
+
+
+def _ssa_reaching_inttoptr(fn_blocks: Sequence[Tuple[str, Optional[str], List[str]]]) -> Set[str]:
+    """Return SSA names in `fn_blocks` that transitively flow into an `inttoptr i64 %x to ptr`."""
+    seeds: List[str] = []
+    def_deps: Dict[str, List[str]] = {}
+    ssa_re = re.compile(r"%[A-Za-z0-9_.\-]+")
+    for _blbl, _bhdr, bls in fn_blocks:
+        for ln in bls:
+            s = ln.strip()
+            if not s or s.startswith(";"):
+                continue
+            m_i2p = _INTTOPTR_SSA_RE.match(ln)
+            if m_i2p:
+                seeds.append(m_i2p.group(2))
+                continue
+            if " = " in s:
+                lhs, rhs = s.split(" = ", 1)
+                lhs = lhs.strip()
+                if lhs.startswith("%") and "%" in rhs:
+                    if rhs.startswith((
+                        "add ", "sub ", "or ", "and ", "xor ", "phi ", "select ",
+                        "extractvalue ", "call ", "tail call ", "load ",
+                    )):
+                        def_deps[lhs] = ssa_re.findall(rhs)
+    if not seeds:
+        return set()
+    seen: Set[str] = set(seeds)
+    q = list(seeds)
+    head = 0
+    while head < len(q):
+        cur = q[head]
+        head += 1
+        for dep in def_deps.get(cur, ()):
+            if dep not in seen:
+                seen.add(dep)
+                q.append(dep)
+    return seen
 _ICMP_RE = re.compile(
     r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*icmp\s+(?:samesign\s+)?(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+i(8|16|32|64)\s+([^,]+),\s*([^\s;]+)"
 )
@@ -2595,18 +3075,20 @@ def unified_vm_propagate_pass(
     final_out_lines: List[str] = []
     out_lines: List[str] = final_out_lines
     changes = 0
-    existing_s = [int(m) for m in re.findall(r"%__stk_(\d+)", ll_text)]
+    existing_s = [
+        int(m)
+        for m in re.findall(r"%__(?:stk|sphi_d|sphi_base|ssel_d|ssel_base)_(\d+)", ll_text)
+    ]
     tmp_id = max(existing_s, default=0)
     _ssa_tok_re = re.compile(r"%[A-Za-z0-9_.\-]+")
     _any_store_re = re.compile(
         r"^\s*store\s+(?:volatile\s+)?(i\d+|ptr|<[^>]+>)\s+([^,]+),\s*ptr\s+(%[A-Za-z0-9_.\-]+)\b"
     )
-    _phi_i64_re = re.compile(r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*phi\s+i64\s+(.+)$")
 
-    def next_tmp() -> str:
+    def next_tmp(prefix: str = "%__stk_") -> str:
         nonlocal tmp_id
         tmp_id += 1
-        return f"%__stk_{tmp_id}"
+        return f"{prefix}{tmp_id}"
 
     def match_scratch(va_u64: int) -> Optional[Tuple[str, int]]:
         for lo, hi, sname in s_ranges:
@@ -2646,8 +3128,20 @@ def unified_vm_propagate_pass(
     # Capture-sound local alloca taint tracking (allows preserving `%stack` across
     # provably disjoint external stores to caller `%arg_*` / heap buffers!)
     local_allocas_fn: Set[str] = set()
+    entry_roots_fn: Set[str] = set()
+    # Factored stack-PHI / stack-select derived base pointers:
+    # child_base -> (parent_entry_root, eff_shifts_tuple, base_c_shift, delta_align)
+    # Semantics: runtime address of `child_base` is `parent_entry_root + s` for some `s` in `eff_shifts_tuple`,
+    # where `s = base_c_shift + d` and every `d` preserves `delta_align`.
+    derived_base_info: Dict[str, Tuple[str, Tuple[int, ...], int, int]] = {}
+    root_children: Dict[str, List[str]] = {}
     alloca_sizes: Dict[str, int] = {}
     alloca_align_u: Dict[str, int] = {}
+    cur_fn_blocks_ref: Sequence[Tuple[str, Optional[str], List[str]]] = ()
+    cur_fn_i2p_deps: Optional[Set[str]] = None
+    cur_is_entry_blk = False
+    blk_sel_emitted: Dict[Tuple[str, str, int], str] = {}
+    blk_sel_pending: Dict[Tuple[str, str, int], Tuple[int, str, int]] = {}
     tainted_by_alloca: Dict[str, Set[str]] = {}
     tainted_slots: Dict[str, Dict[Optional[int], Set[str]]] = {}
     globally_escaped: Set[str] = set()
@@ -2808,12 +3302,21 @@ def unified_vm_propagate_pass(
                     rem_consumers[p_lbl] += 1
 
         # Patch the FN_START tuple just appended with per-function liveness metadata
-        work_stream[-1] = ("FN_START", raw_ln, blk_needs_mem, rem_consumers)
+        work_stream[-1] = ("FN_START", raw_ln, blk_needs_mem, rem_consumers, fn_blocks)
 
         for blbl in visit_order:
             _, bhdr, bls = blk_info[blbl]
-            work_stream.append(("BLK_START", blbl, bhdr, blk_preds[blbl], blbl == entry_blk_lbl))
-            for bln in bls:
+            phi_lines: List[str] = []
+            body_start = 0
+            for i_ln, bln in enumerate(bls):
+                bs = bln.strip()
+                if not bs or bs.startswith(";") or _PHI_ANY_RE.match(bln):
+                    phi_lines.append(bln)
+                    body_start = i_ln + 1
+                else:
+                    break
+            work_stream.append(("BLK_START", blbl, bhdr, blk_preds[blbl], blbl == entry_blk_lbl, phi_lines))
+            for bln in bls[body_start:]:
                 work_stream.append(("INSN", bln))
             work_stream.append(("BLK_END", blbl))
         work_stream.append(("FN_END", [b[0] for b in fn_blocks], lines[fn_end]))
@@ -2874,7 +3377,18 @@ def unified_vm_propagate_pass(
             uval |= bm[off + i] << (8 * i)
         return uval
 
-    def _invalidate_range(root: str, off: int, nbytes: int) -> None:
+    def _get_fn_i2p_deps() -> Set[str]:
+        nonlocal cur_fn_i2p_deps
+        if cur_fn_i2p_deps is None:
+            cur_fn_i2p_deps = _ssa_reaching_inttoptr(cur_fn_blocks_ref)
+        return cur_fn_i2p_deps
+
+    def _clear_single_root(root: str) -> None:
+        byte_mem.pop(root, None)
+        ptr_slot_mem.pop(root, None)
+        ssa_slot_mem.pop(root, None)
+
+    def _invalidate_range_one(root: str, off: int, nbytes: int) -> None:
         bm = byte_mem.get(root)
         if bm:
             for i in range(nbytes):
@@ -2887,6 +3401,31 @@ def unified_vm_propagate_pass(
         if sm:
             for soff in [k for k in sm if k < off + nbytes and off < k + 8]:
                 del sm[soff]
+
+    def _propagate_alias_invalidation(root: str, off: int, nbytes: int) -> None:
+        if root in root_children:
+            for ch in root_children[root]:
+                _, ch_shifts, _, _ = derived_base_info[ch]
+                for s_off in ch_shifts:
+                    _invalidate_range_one(ch, off - s_off, nbytes)
+        if root in derived_base_info:
+            parent, my_shifts, _, _ = derived_base_info[root]
+            for s_off in my_shifts:
+                _invalidate_range_one(parent, off + s_off, nbytes)
+            for sib in root_children.get(parent, ()):
+                if sib == root:
+                    continue
+                _, sib_shifts, _, _ = derived_base_info[sib]
+                if len(my_shifts) * len(sib_shifts) <= 16:
+                    for s1 in my_shifts:
+                        for s2 in sib_shifts:
+                            _invalidate_range_one(sib, off + s1 - s2, nbytes)
+                else:
+                    _clear_single_root(sib)
+
+    def _invalidate_range(root: str, off: int, nbytes: int) -> None:
+        _invalidate_range_one(root, off, nbytes)
+        _propagate_alias_invalidation(root, off, nbytes)
 
     def _write_alloca_const(root: str, off: int, bits: int, uval: Optional[int]) -> None:
         bm = byte_mem.setdefault(root, {})
@@ -2905,6 +3444,7 @@ def unified_vm_propagate_pass(
         if sm:
             for soff in [k for k in sm if k < off + nbytes and off < k + 8]:
                 del sm[soff]
+        _propagate_alias_invalidation(root, off, nbytes)
 
     def _clear_mem_state() -> None:
         byte_mem.clear()
@@ -2912,14 +3452,21 @@ def unified_vm_propagate_pass(
         ssa_slot_mem.clear()
 
     def _clear_roots(roots: Iterable[str]) -> None:
+        expanded: Set[str] = set()
         for r in roots:
-            byte_mem.pop(r, None)
-            ptr_slot_mem.pop(r, None)
-            ssa_slot_mem.pop(r, None)
+            expanded.add(r)
+            if r in derived_base_info:
+                p = derived_base_info[r][0]
+                expanded.add(p)
+                expanded.update(root_children.get(p, ()))
+            if r in root_children:
+                expanded.update(root_children[r])
+        for r in expanded:
+            _clear_single_root(r)
 
-    def _invalidate_from(root: str, min_off: int, max_end: Optional[int] = None) -> None:
+    def _invalidate_from_one(root: str, min_off: int, max_end: Optional[int] = None) -> None:
         if max_end is not None and max_end >= min_off and (max_end - min_off) <= 65536:
-            _invalidate_range(root, min_off, max_end - min_off)
+            _invalidate_range_one(root, min_off, max_end - min_off)
             return
         bm = byte_mem.get(root)
         if bm:
@@ -2933,6 +3480,36 @@ def unified_vm_propagate_pass(
         if sm:
             for k in [k for k in sm if k + 8 > min_off]:
                 del sm[k]
+
+    def _invalidate_from(root: str, min_off: int, max_end: Optional[int] = None) -> None:
+        _invalidate_from_one(root, min_off, max_end)
+        if root in root_children:
+            for ch in root_children[root]:
+                _, ds, _, _ = derived_base_info[ch]
+                min_d, max_d = min(ds), max(ds)
+                _invalidate_from_one(
+                    ch,
+                    min_off - max_d,
+                    (max_end - min_d) if max_end is not None else None,
+                )
+        if root in derived_base_info:
+            parent, ds, _, _ = derived_base_info[root]
+            min_d, max_d = min(ds), max(ds)
+            _invalidate_from_one(
+                parent,
+                min_off + min_d,
+                (max_end + max_d) if max_end is not None else None,
+            )
+            for sib in root_children.get(parent, ()):
+                if sib == root:
+                    continue
+                _, sds, _, _ = derived_base_info[sib]
+                smin, smax = min(sds), max(sds)
+                _invalidate_from_one(
+                    sib,
+                    min_off + min_d - smax,
+                    (max_end + max_d - smin) if max_end is not None else None,
+                )
 
     def _dyn_terms_upper_bound(dyns: Tuple[str, ...]) -> Optional[int]:
         tot = 0
@@ -3117,6 +3694,23 @@ def unified_vm_propagate_pass(
                 src_p = m_ld_t.group(3)
                 if src_p in ptr_origin:
                     r_ld, o_ld, d_ld = ptr_origin[src_p]
+                    if r_ld in derived_base_info:
+                        p_ld, ds_ld, _, _ = derived_base_info[r_ld]
+                        ts = tainted_slots.get(p_ld)
+                        if ts:
+                            t_out = set(ts.get(None, ()))
+                            if d_ld:
+                                for sv in ts.values():
+                                    t_out.update(sv)
+                            else:
+                                nb = int(m_ld_t.group(2)) // 8
+                                for d_cur in ds_ld:
+                                    for b in range(nb):
+                                        if (o_ld + d_cur + b) in ts:
+                                            t_out.update(ts[o_ld + d_cur + b])
+                            if t_out:
+                                tainted_by_alloca[lhs] = t_out
+                        return
                     ts = tainted_slots.get(r_ld)
                     if ts:
                         t_out: Set[str] = set(ts.get(None, ()))
@@ -3148,6 +3742,19 @@ def unified_vm_propagate_pass(
                 vtok = vtok.strip()
                 if dst_p in ptr_origin:
                     r_s, o_s, d_s = ptr_origin[dst_p]
+                    if r_s in derived_base_info:
+                        p_s, ds_s, _, _ = derived_base_info[r_s]
+                        if vtok in tainted_by_alloca:
+                            ts = tainted_slots.setdefault(p_s, {})
+                            vt = tainted_by_alloca[vtok]
+                            if d_s:
+                                ts.setdefault(None, set()).update(vt)
+                            else:
+                                nb = int(ty_s[1:]) // 8 if ty_s.startswith("i") else 8
+                                for d_cur in ds_s:
+                                    for b in range(nb):
+                                        ts.setdefault(o_s + d_cur + b, set()).update(vt)
+                        return
                     ts = tainted_slots.setdefault(r_s, {})
                     nb = int(ty_s[1:]) // 8 if ty_s.startswith("i") else 8
                     if vtok in tainted_by_alloca:
@@ -3173,6 +3780,8 @@ def unified_vm_propagate_pass(
                 m_ms_t = _MEMSET_CALL_RE.match(ln_i)
                 if m_ms_t and m_ms_t.group(1) in ptr_origin and not ptr_origin[m_ms_t.group(1)][2]:
                     rm, om, _ = ptr_origin[m_ms_t.group(1)]
+                    if rm in derived_base_info:
+                        return
                     sz = int(m_ms_t.group(3))
                     ts = tainted_slots.get(rm)
                     if ts and 0 <= sz <= 65536:
@@ -3187,9 +3796,11 @@ def unified_vm_propagate_pass(
                     if dp in ptr_origin and sp2 in ptr_origin and 0 <= sz <= 65536:
                         dr, do, dd = ptr_origin[dp]
                         sr, so, sd = ptr_origin[sp2]
-                        s_ts = tainted_slots.get(sr, {})
-                        d_ts = tainted_slots.setdefault(dr, {})
-                        if dd or sd:
+                        dr_p = derived_base_info[dr][0] if dr in derived_base_info else dr
+                        sr_p = derived_base_info[sr][0] if sr in derived_base_info else sr
+                        s_ts = tainted_slots.get(sr_p, {})
+                        d_ts = tainted_slots.setdefault(dr_p, {})
+                        if dd or sd or (dr in derived_base_info) or (sr in derived_base_info):
                             all_t: Set[str] = set()
                             for sv in s_ts.values():
                                 all_t.update(sv)
@@ -3246,6 +3857,9 @@ def unified_vm_propagate_pass(
             ln = item[1]
             cur_blk_needs_mem = item[2]
             cur_rem_consumers = dict(item[3])
+            cur_fn_blocks_ref = item[4]
+            cur_fn_i2p_deps = None
+            cur_is_entry_blk = False
             ptr_origin.clear()
             int_origin.clear()
             ov_ptr_origin.clear()
@@ -3261,6 +3875,9 @@ def unified_vm_propagate_pass(
             ptr_slot_mem = {}
             ssa_slot_mem = {}
             local_allocas_fn.clear()
+            entry_roots_fn.clear()
+            derived_base_info.clear()
+            root_children.clear()
             alloca_sizes.clear()
             alloca_align_u.clear()
             tainted_by_alloca.clear()
@@ -3280,6 +3897,7 @@ def unified_vm_propagate_pass(
                 byte_mem[pname] = {}
                 ptr_slot_mem[pname] = {}
                 local_allocas_fn.add(pname)
+                entry_roots_fn.add(pname)
                 tainted_by_alloca[pname] = {pname}
                 # Parameter pointers (e.g. chunk helper `ptr %stack`) without `noalias`
                 # may already have been escaped in an earlier chunk -> conservatively escaped!
@@ -3290,12 +3908,17 @@ def unified_vm_propagate_pass(
             final_out_lines.append(ln)
             continue
         if tag == "BLK_START":
-            _, blbl, bhdr, bpreds, is_entry_blk = item
+            _, blbl, bhdr, bpreds, is_entry_blk, phi_lines = item
             cur_blk_lbl = blbl
+            cur_is_entry_blk = is_entry_blk
+            blk_sel_emitted = {}
+            blk_sel_pending = {}
             out_lines = []
             blk_bufs[blbl] = out_lines
             if bhdr is not None:
                 out_lines.append(bhdr)
+            # Capture lightweight references to predecessor memory states before join pops them
+            pred_mem_snaps = {p: blk_out_state[p] for p in bpreds if p in blk_out_state}
             _restore_or_join_preds(
                 blbl,
                 bpreds,
@@ -3304,6 +3927,265 @@ def unified_vm_propagate_pass(
                 needs_mem=cur_blk_needs_mem.get(blbl, True),
                 rem_consumers=cur_rem_consumers,
             )
+            if phi_lines:
+                # 0. Block-level Stack-PHI Offset Factorization (arbitrary-depth cascading merges!)
+                #    + constant-PHI convergence:
+                #    Factor groups of `phi ptr` / `phi i64` sharing `(common_entry_root, preds, bases, deltas)`
+                #    (including multi-level cascading merges where one incoming arm is itself a derived
+                #    stack-PHI base from an earlier merge!) onto ONE shared base pointer so store-to-load
+                #    forwarding, GVN, `icmp` bounds folding, and `inttoptr` promotion collapse them!
+                def _insert_before_blk_term(pred_lbl: str, new_insn: str) -> bool:
+                    pbuf = blk_bufs.get(pred_lbl)
+                    if not pbuf:
+                        return False
+                    # Find the block's terminator (walking past trailing comments/blanks and multi-line switch arms)
+                    ins_idx = None
+                    for idx_p in range(len(pbuf) - 1, -1, -1):
+                        ps = pbuf[idx_p].strip()
+                        if not ps or ps.startswith(";"):
+                            continue
+                        if ps.startswith(("br ", "switch ", "indirectbr ", "invoke ")):
+                            ins_idx = idx_p
+                            break
+                        if ps.startswith(("ret ", "unreachable", "resume ")):
+                            ins_idx = idx_p
+                            break
+                    if ins_idx is None:
+                        return False
+                    pbuf.insert(ins_idx, new_insn)
+                    return True
+
+                zero_delta_ptrs: Dict[int, Tuple[str, str, int]] = {}
+                # group_key = (common_root, preds_key, bases_key, deltas) -> list of (line_idx, ty, dst, c0)
+                delta_groups: Dict[
+                    Tuple[str, Tuple[str, ...], Tuple[str, ...], Tuple[int, ...]],
+                    List[Tuple[int, str, str, int]],
+                ] = {}
+                for i_pl, pln in enumerate(phi_lines):
+                    m_p = _PHI_PTR_I64_RE.match(pln)
+                    if not m_p:
+                        continue
+                    dst_p, pty, pairs_s = m_p.groups()
+                    raw_pairs = [(v.strip(), p.strip()) for v, p in _PHI_PAIR_RE.findall(pairs_s)]
+                    if not raw_pairs:
+                        continue
+                    orig_map = ptr_origin if pty == "ptr" else int_origin
+                    if all(v in orig_map for v, _ in raw_pairs):
+                        if len({p for _, p in raw_pairs}) == len(raw_pairs):
+                            norm_pairs = sorted(raw_pairs, key=lambda vp: vp[1])
+                        else:
+                            norm_pairs = raw_pairs
+                        o0 = orig_map[norm_pairs[0][0]]
+                        r0, c0, d0 = o0
+                        if all(orig_map[v] == o0 for v, _ in norm_pairs[1:]):
+                            if pty == "ptr" and r0 in entry_roots_fn and not d0:
+                                zero_delta_ptrs[i_pl] = (dst_p, r0, c0)
+                            elif pty == "ptr":
+                                ptr_origin[dst_p] = o0
+                            else:
+                                int_origin[dst_p] = o0
+                            continue
+                        if len(norm_pairs) >= 2 and all(not orig_map[v][2] for v, _ in norm_pairs):
+                            bases_list = [orig_map[v][0] for v, _ in norm_pairs]
+                            anc_roots = [
+                                (derived_base_info[b][0] if b in derived_base_info else b)
+                                for b in bases_list
+                            ]
+                            common_r = anc_roots[0]
+                            if common_r in entry_roots_fn and all(ar == common_r for ar in anc_roots[1:]):
+                                offs = [orig_map[v][1] for v, _ in norm_pairs]
+                                deltas = tuple(off_k - offs[0] for off_k in offs)
+                                preds_key = tuple(p for _, p in norm_pairs)
+                                bases_key = tuple(bases_list)
+                                gkey = (common_r, preds_key, bases_key, deltas)
+                                delta_groups.setdefault(gkey, []).append((i_pl, pty, dst_p, offs[0]))
+                    elif pty == "i64":
+                        evs = [_eval_int(v, 64) for v, _ in raw_pairs]
+                        if all(e is not None for e in evs) and len(set(evs)) == 1:
+                            int_consts[dst_p] = (int(evs[0]), 64)
+
+                # Decide which non-zero / multi-base delta groups should be factored (monotone, zero dead-PHI churn)
+                factored_phi_ptrs: Dict[int, Tuple[str, str, int, str]] = {}
+                extra_phi_lines: List[str] = []
+                post_phi_insns: List[str] = []
+                arm_gep_cache: Dict[Tuple[str, str, int], str] = {}
+                for gkey, members in delta_groups.items():
+                    root_g, preds_g, bases_g, deltas_g = gkey
+                    ptr_mems = [m for m in members if m[1] == "ptr"]
+                    i64_mems = [m for m in members if m[1] == "i64"]
+                    root_al = alloca_align_u.get(root_g, 64 if root_g.startswith("%stack") else 16)
+
+                    def _compute_eff_shifts_and_align(c_sh: int) -> Tuple[Tuple[int, ...], int]:
+                        arm_sh: List[int] = []
+                        for bk, dk in zip(bases_g, deltas_g):
+                            if bk in derived_base_info:
+                                for s_parent in derived_base_info[bk][1]:
+                                    arm_sh.append(s_parent + c_sh + dk)
+                            else:
+                                arm_sh.append(c_sh + dk)
+                        eff_s = tuple(dict.fromkeys(arm_sh))
+                        rel_s = tuple(s - c_sh for s in eff_s)
+                        return eff_s, _pow2_delta_align(root_al, rel_s)
+
+                    def _preseed_rel_mem(base_ssa_p: str, c_sh: int) -> None:
+                        if not (
+                            cur_blk_needs_mem.get(blbl, True)
+                            and len(bpreds) >= 2
+                            and set(preds_g) == set(bpreds)
+                            and all(p in pred_mem_snaps for p in preds_g)
+                        ):
+                            return
+                        p0, b0 = preds_g[0], bases_g[0]
+                        bm0 = pred_mem_snaps[p0][0].get(b0, {})
+                        if bm0:
+                            seeded_bm: Dict[int, int] = {}
+                            for x_abs, bval in bm0.items():
+                                x_rel = x_abs - c_sh
+                                if all(
+                                    pred_mem_snaps[pk][0].get(bk, {}).get(x_abs + dk) == bval
+                                    for pk, bk, dk in zip(preds_g[1:], bases_g[1:], deltas_g[1:])
+                                ):
+                                    seeded_bm[x_rel] = bval
+                            if seeded_bm:
+                                byte_mem[base_ssa_p] = seeded_bm
+                        sm0 = pred_mem_snaps[p0][2].get(b0, {})
+                        if sm0:
+                            seeded_sm: Dict[int, str] = {}
+                            for x_abs, sv in sm0.items():
+                                x_rel = x_abs - c_sh
+                                if all(
+                                    pred_mem_snaps[pk][2].get(bk, {}).get(x_abs + dk) == sv
+                                    for pk, bk, dk in zip(preds_g[1:], bases_g[1:], deltas_g[1:])
+                                ):
+                                    seeded_sm[x_rel] = sv
+                            if seeded_sm:
+                                ssa_slot_mem[base_ssa_p] = seeded_sm
+                        pm0 = pred_mem_snaps[p0][1].get(b0, {})
+                        if pm0:
+                            seeded_pm: Dict[int, Tuple[str, int, Tuple[str, ...]]] = {}
+                            for x_abs, po0 in pm0.items():
+                                x_rel = x_abs - c_sh
+                                if all(
+                                    pred_mem_snaps[pk][1].get(bk, {}).get(x_abs + dk) == po0
+                                    for pk, bk, dk in zip(preds_g[1:], bases_g[1:], deltas_g[1:])
+                                ):
+                                    seeded_pm[x_rel] = po0
+                                elif (
+                                    po0[0] == b0
+                                    and not po0[2]
+                                    and all(
+                                        pred_mem_snaps[pk][1].get(bk, {}).get(x_abs + dk)
+                                        == (bk, po0[1] + dk, ())
+                                        for pk, bk, dk in zip(preds_g[1:], bases_g[1:], deltas_g[1:])
+                                    )
+                                ):
+                                    seeded_pm[x_rel] = (base_ssa_p, po0[1] - c_sh, ())
+                            if seeded_pm:
+                                ptr_slot_mem[base_ssa_p] = seeded_pm
+
+                    if len(ptr_mems) == 1:
+                        # Adopt the existing single `phi ptr` (e.g. Clang SROA's `.sroa.phi`) in place
+                        # with ZERO IR rewrite so we never oscillate with Clang SROA!
+                        _i0, _ty0, base_ssa, c_shift = ptr_mems[0]
+                        eff_shifts, d_al = _compute_eff_shifts_and_align(c_shift)
+                        derived_base_info[base_ssa] = (root_g, eff_shifts, c_shift, d_al)
+                        root_children.setdefault(root_g, []).append(base_ssa)
+                        alloca_align_u[base_ssa] = d_al
+                        tainted_by_alloca[base_ssa] = {root_g}
+                        ptr_origin[base_ssa] = (base_ssa, 0, ())
+                        for _i_pl, _pty, dst_i, c0_i in i64_mems:
+                            int_origin[dst_i] = (base_ssa, c0_i - c_shift, ())
+                        _preseed_rel_mem(base_ssa, c_shift)
+                        continue
+
+                    should_factor = len(ptr_mems) >= 2
+                    if not should_factor and i64_mems:
+                        i2p_deps = _get_fn_i2p_deps()
+                        if any(m[2] in i2p_deps for m in i64_mems):
+                            should_factor = True
+                    if not should_factor:
+                        continue
+
+                    all_direct_root = all(bk == root_g for bk in bases_g)
+                    eff_shifts, d_al = _compute_eff_shifts_and_align(0)
+                    if all_direct_root:
+                        d_ssa = next_tmp("%__sphi_d_")
+                        base_ssa = next_tmp("%__sphi_base_")
+                        pair_txt = ", ".join(f"[ {dk}, %{pk} ]" for dk, pk in zip(deltas_g, preds_g))
+                        extra_phi_lines.append(f"  {d_ssa} = phi i64 {pair_txt}")
+                        post_phi_insns.append(
+                            f"  {base_ssa} = getelementptr i8, ptr {root_g}, i64 {d_ssa} ; unified stack-phi base ({root_g})"
+                        )
+                    else:
+                        # Cascading multi-level stack-PHI merge: emit ONE `phi ptr` selecting each arm's
+                        # already-dominating base pointer (shifted by `dk` in `pk` right before terminator if `dk != 0`).
+                        if any(dk != 0 and pk not in blk_bufs for pk, dk in zip(preds_g, deltas_g)):
+                            continue
+                        arm_ptrs: List[str] = []
+                        ok_arms = True
+                        for pk, bk, dk in zip(preds_g, bases_g, deltas_g):
+                            if dk == 0:
+                                arm_ptrs.append(bk)
+                            else:
+                                ckey = (pk, bk, dk)
+                                a_ssa = arm_gep_cache.get(ckey)
+                                if a_ssa is None:
+                                    a_ssa = next_tmp("%__sphi_base_")
+                                    ins_ok = _insert_before_blk_term(
+                                        pk,
+                                        f"  {a_ssa} = getelementptr i8, ptr {bk}, i64 {dk} ; unified cascade stack-phi arm",
+                                    )
+                                    if not ins_ok:
+                                        ok_arms = False
+                                        break
+                                    arm_gep_cache[ckey] = a_ssa
+                                    ptr_origin[a_ssa] = (bk, dk, ())
+                                    tainted_by_alloca[a_ssa] = {root_g}
+                                arm_ptrs.append(a_ssa)
+                        if not ok_arms:
+                            continue
+                        base_ssa = next_tmp("%__sphi_base_")
+                        pair_txt = ", ".join(f"[ {ap}, %{pk} ]" for ap, pk in zip(arm_ptrs, preds_g))
+                        extra_phi_lines.append(
+                            f"  {base_ssa} = phi ptr {pair_txt} ; unified cascade stack-phi base ({root_g})"
+                        )
+
+                    alloca_align_u[base_ssa] = d_al
+                    derived_base_info[base_ssa] = (root_g, eff_shifts, 0, d_al)
+                    root_children.setdefault(root_g, []).append(base_ssa)
+                    tainted_by_alloca[base_ssa] = {root_g}
+                    ptr_origin[base_ssa] = (base_ssa, 0, ())
+                    _preseed_rel_mem(base_ssa, 0)
+
+                    for i_pl, _pty, dst_p, c0_p in ptr_mems:
+                        factored_phi_ptrs[i_pl] = (dst_p, base_ssa, c0_p, root_g)
+                        ptr_origin[dst_p] = (base_ssa, c0_p, ())
+                        tainted_by_alloca[dst_p] = {root_g}
+                    for _i_pl, _pty, dst_i, c0_i in i64_mems:
+                        int_origin[dst_i] = (base_ssa, c0_i, ())
+
+                # Emit remaining original PHIs first, then new `%__sphi_d_*` PHIs, then post-PHI GEPs
+                for i_pl, pln in enumerate(phi_lines):
+                    if i_pl in zero_delta_ptrs:
+                        dst_p, r0, c0 = zero_delta_ptrs[i_pl]
+                        post_phi_insns.append(
+                            f"  {dst_p} = getelementptr i8, ptr {r0}, i64 {c0} ; unified zero-delta stack phi"
+                        )
+                        ptr_origin[dst_p] = (r0, c0, ())
+                        tainted_by_alloca[dst_p] = {r0}
+                        changes += 1
+                        continue
+                    if i_pl in factored_phi_ptrs:
+                        dst_p, base_ssa, c0_p, _rg = factored_phi_ptrs[i_pl]
+                        post_phi_insns.append(
+                            f"  {dst_p} = getelementptr i8, ptr {base_ssa}, i64 {c0_p} ; unified factored stack phi"
+                        )
+                        changes += 1
+                        continue
+                    _update_taint_for_insn(pln, pln.strip())
+                    out_lines.append(pln)
+                out_lines.extend(extra_phi_lines)
+                out_lines.extend(post_phi_insns)
             continue
         if tag == "BLK_END":
             blbl_e = item[1]
@@ -3342,8 +4224,13 @@ def unified_vm_propagate_pass(
             ov_consts.clear()
             _clear_mem_state()
             local_allocas_fn.clear()
+            entry_roots_fn.clear()
+            derived_base_info.clear()
+            root_children.clear()
             alloca_sizes.clear()
             alloca_align_u.clear()
+            cur_fn_blocks_ref = ()
+            cur_fn_i2p_deps = None
             tainted_by_alloca.clear()
             tainted_slots.clear()
             globally_escaped.clear()
@@ -3359,6 +4246,8 @@ def unified_vm_propagate_pass(
                 ptr_origin[lhs] = (lhs, 0, ())
                 byte_mem[lhs] = {}
                 local_allocas_fn.add(lhs)
+                if cur_is_entry_blk:
+                    entry_roots_fn.add(lhs)
                 m_asz = re.search(r"alloca\s+\[\s*(\d+)\s*x\s*i8\s*\]", s)
                 if m_asz:
                     alloca_sizes[lhs] = int(m_asz.group(1))
@@ -3371,23 +4260,6 @@ def unified_vm_propagate_pass(
             continue
 
         _update_taint_for_insn(ln, s)
-
-        # 0. PHI pointer/constant convergence (all incoming edges agree!)
-        m_phi = _phi_i64_re.match(ln)
-        if m_phi:
-            dst_p, pairs_s = m_phi.groups()
-            inc_vals = [m.group(1).strip() for m in re.finditer(r"\[\s*([^,\]]+),\s*%[A-Za-z0-9_.\-]+\s*\]", pairs_s)]
-            if inc_vals:
-                if all(v in int_origin for v in inc_vals):
-                    o0 = int_origin[inc_vals[0]]
-                    if all(int_origin[v] == o0 for v in inc_vals[1:]):
-                        int_origin[dst_p] = o0
-                else:
-                    evs = [_eval_int(v, 64) for v in inc_vals]
-                    if all(e is not None for e in evs) and len(set(evs)) == 1:
-                        int_consts[dst_p] = (int(evs[0]), 64)
-            out_lines.append(ln)
-            continue
 
         # 1. GEPs on `%stack` / `%vm_scratch_*`
         m_gep = _GEP_STACK_RE.match(ln) or _GEP_ARR_STACK_RE.match(ln)
@@ -3443,6 +4315,7 @@ def unified_vm_propagate_pass(
                     if sm:
                         for soff in [k for k in sm if k < off + sz and off < k + 8]:
                             del sm[soff]
+                    _propagate_alias_invalidation(root, off, sz)
                 else:
                     _invalidate_from(root, off, (off + sz) if sz > 0 else None)
             else:
@@ -3469,6 +4342,7 @@ def unified_vm_propagate_pass(
                     if sm:
                         for soff in [k for k in sm if k < off + sz and off < k + 8]:
                             del sm[soff]
+                    _propagate_alias_invalidation(root, off, sz)
                 else:
                     _invalidate_from(root, off, (off + sz) if sz > 0 else None)
             else:
@@ -3519,6 +4393,7 @@ def unified_vm_propagate_pass(
                     del d_sm[soff]
                 for new_k, orig_ssa in snap_ssas:
                     d_sm[new_k] = orig_ssa
+                _propagate_alias_invalidation(d_root, d_off, sz)
             elif dst_p in ptr_origin and not ptr_origin[dst_p][2] and 0 <= sz <= 65536:
                 d_root, d_off, _ = ptr_origin[dst_p]
                 _invalidate_range(d_root, d_off, sz)
@@ -3547,9 +4422,7 @@ def unified_vm_propagate_pass(
                         max_e = (d_off + dyn_ub + sz_c) if (sz_c is not None and 0 <= sz_c <= 65536) else None
                         _invalidate_from(d_root, d_off, max_e)
                     else:
-                        byte_mem[d_root] = {}
-                        ptr_slot_mem[d_root] = {}
-                        ssa_slot_mem[d_root] = {}
+                        _clear_roots((d_root,))
             else:
                 alias_roots = set(globally_escaped) | set(tainted_by_alloca.get(dst_p, ()))
                 if alias_roots:
@@ -3687,9 +4560,7 @@ def unified_vm_propagate_pass(
                     if dyn_ub is not None:
                         _invalidate_from(root, off, off + dyn_ub + (bits // 8))
                     else:
-                        byte_mem[root] = {}
-                        ptr_slot_mem[root] = {}
-                        ssa_slot_mem[root] = {}
+                        _clear_roots((root,))
             else:
                 # Capture-sound: an external store can ONLY alias a local alloca if
                 # that alloca has already globally escaped OR taints `dst_p`!
@@ -3718,12 +4589,11 @@ def unified_vm_propagate_pass(
                             if sm:
                                 for soff in [k for k in sm if k < off + 16 and off < k + 8]:
                                     del sm[soff]
+                            _propagate_alias_invalidation(root, off, 16)
                         else:
                             _invalidate_range(root, off, 16)
                     else:
-                        byte_mem[root] = {}
-                        ptr_slot_mem[root] = {}
-                        ssa_slot_mem[root] = {}
+                        _clear_roots((root,))
                 else:
                     alias_roots = set(globally_escaped) | set(tainted_by_alloca.get(dst_p, ()))
                     if alias_roots:
@@ -3988,9 +4858,7 @@ def unified_vm_propagate_pass(
                             if not d_o:
                                 _invalidate_range(r_o, c_o, msz)
                             else:
-                                byte_mem[r_o] = {}
-                                ptr_slot_mem[r_o] = {}
-                                ssa_slot_mem[r_o] = {}
+                                _clear_roots((r_o,))
                         elif atok in int_consts and int_consts[atok][0] == 0:
                             pass  # NULL optional out-pointer
                         elif _parse_int(atok) == 0:
@@ -4149,15 +5017,21 @@ def unified_vm_propagate_pass(
             if src_tok:
                 root, c0, dyns = int_origin[src_tok]
                 mi = _eval_int(mask_tok, 64)
-                if mi is not None and not dyns and mi in (
-                    0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFC, 0xFFFFFFFFFFFFFFF8,
-                    0xFFFFFFFFFFFFFFF0, 0xFFFFFFFFFFFFFFE0, 0xFFFFFFFFFFFFFFC0,
-                ):
-                    req_al = -_signed(mi, 64)
-                    if req_al <= alloca_align_u.get(root, 64 if root.startswith("%stack") else 16):
-                        int_origin[dst] = (root, c0 & _signed(mi, 64), ())
-                        out_lines.append(ln)
-                        continue
+                if mi is not None and not dyns:
+                    cleared = (~mi) & 0xFFFFFFFFFFFFFFFF
+                    s_mi = _signed(mi, 64)
+                    if root in derived_base_info:
+                        _pr, _esh, c_sh, d_al = derived_base_info[root]
+                        if cleared < d_al and (d_al & (d_al - 1)) == 0:
+                            int_origin[dst] = (root, ((c0 + c_sh) & s_mi) - c_sh, ())
+                            out_lines.append(ln)
+                            continue
+                    else:
+                        avail_al = alloca_align_u.get(root, 64 if root.startswith("%stack") else 16)
+                        if cleared < avail_al and (avail_al & (avail_al - 1)) == 0:
+                            int_origin[dst] = (root, c0 & s_mi, ())
+                            out_lines.append(ln)
+                            continue
             av, bv = _eval_int(a_t, 64), _eval_int(b_t, 64)
             if av is not None and bv is not None:
                 int_consts[dst] = (av & bv, 64)
@@ -4233,19 +5107,56 @@ def unified_vm_propagate_pass(
                 if a_t_c in int_origin and b_t_c in int_origin:
                     ra, oa, da = int_origin[a_t_c]
                     rb, ob, db = int_origin[b_t_c]
-                    asz = alloca_sizes.get(ra)
-                    if ra == rb and not da and not db and asz is not None and 0 <= oa <= asz and 0 <= ob <= asz:
-                        res_b = {
-                            "eq": oa == ob, "ne": oa != ob,
-                            "ult": oa < ob, "ule": oa <= ob, "ugt": oa > ob, "uge": oa >= ob,
-                        }[pred]
-                        out_lines.append(
-                            f"  {dst} = icmp eq i1 {'true' if res_b else 'false'}, true "
-                            f"; unified same-alloca bounds fold ({ra}+{oa} {pred} {ra}+{ob})"
+                    if not da and not db:
+                        pa, sa_list = (
+                            (derived_base_info[ra][0], derived_base_info[ra][1])
+                            if ra in derived_base_info
+                            else (ra, (0,))
                         )
-                        int_consts[dst] = (1 if res_b else 0, 1)
-                        changes += 1
-                        continue
+                        pb, sb_list = (
+                            (derived_base_info[rb][0], derived_base_info[rb][1])
+                            if rb in derived_base_info
+                            else (rb, (0,))
+                        )
+                        asz = alloca_sizes.get(pa)
+                        if pa == pb and asz is not None:
+                            if ra == rb:
+                                if all(0 <= oa + s <= asz and 0 <= ob + s <= asz for s in sa_list):
+                                    res_b = {
+                                        "eq": oa == ob, "ne": oa != ob,
+                                        "ult": oa < ob, "ule": oa <= ob, "ugt": oa > ob, "uge": oa >= ob,
+                                    }[pred]
+                                    out_lines.append(
+                                        f"  {dst} = icmp eq i1 {'true' if res_b else 'false'}, true "
+                                        f"; unified same-alloca bounds fold ({ra}+{oa} {pred} {ra}+{ob})"
+                                    )
+                                    int_consts[dst] = (1 if res_b else 0, 1)
+                                    changes += 1
+                                    continue
+                            elif (
+                                len(sa_list) * len(sb_list) <= 32
+                                and all(0 <= oa + sa <= asz for sa in sa_list)
+                                and all(0 <= ob + sb <= asz for sb in sb_list)
+                            ):
+                                cmp_map = {
+                                    "eq": lambda x, y: x == y,
+                                    "ne": lambda x, y: x != y,
+                                    "ult": lambda x, y: x < y,
+                                    "ule": lambda x, y: x <= y,
+                                    "ugt": lambda x, y: x > y,
+                                    "uge": lambda x, y: x >= y,
+                                }
+                                cmp_fn = cmp_map[pred]
+                                outs = {cmp_fn(oa + sa, ob + sb) for sa in sa_list for sb in sb_list}
+                                if len(outs) == 1:
+                                    res_b = next(iter(outs))
+                                    out_lines.append(
+                                        f"  {dst} = icmp eq i1 {'true' if res_b else 'false'}, true "
+                                        f"; unified derived-alloca bounds fold ({ra}+{oa} {pred} {rb}+{ob})"
+                                    )
+                                    int_consts[dst] = (1 if res_b else 0, 1)
+                                    changes += 1
+                                    continue
             if bits == 64 and pred in ("ult", "ule", "ugt", "uge"):
                 bc_i = _eval_int(b_t_c, 64)
                 if bc_i is not None and 0 <= bc_i <= _U63_MAX and a_t_c.startswith("%"):
@@ -4262,17 +5173,157 @@ def unified_vm_propagate_pass(
             out_lines.append(ln)
             continue
 
+        m_sel_i2p = _SELECT_PTR_I2P_RE.match(ln)
+        if m_sel_i2p:
+            dst, cond_t, a_va_s, b_va_s = m_sel_i2p.groups()
+            cv = _eval_int(cond_t, 1)
+            if cv is not None:
+                va = (int(a_va_s) if cv else int(b_va_s)) & 0xFFFFFFFFFFFFFFFF
+                ms = match_scratch(va) if s_ranges else None
+                if ms is not None and ms[0] in avail_scratch:
+                    sname, soff = ms
+                    out_lines.append(
+                        f"  {dst} = getelementptr i8, ptr {sname}, i64 {soff} ; unified const-select scratch va 0x{va:x}"
+                    )
+                    ptr_origin[dst] = (sname, soff, ())
+                    changes += 1
+                    continue
+                ptr_consts[dst] = va
+            out_lines.append(ln)
+            continue
+
+        m_sel_ptr = _SELECT_PTR_SSA_RE.match(ln)
+        if m_sel_ptr:
+            dst, cond_t, t_t, f_t = m_sel_ptr.groups()
+            cond_c, t_c, f_c = cond_t.strip(), t_t.strip(), f_t.strip()
+            cv = _eval_int(cond_c, 1)
+            if cv is not None:
+                pick = t_c if cv else f_c
+                if pick in ptr_origin:
+                    ptr_origin[dst] = ptr_origin[pick]
+                elif pick in ptr_consts:
+                    ptr_consts[dst] = ptr_consts[pick]
+                elif pick in ptr_small_offs:
+                    ptr_small_offs[dst] = ptr_small_offs[pick]
+                elif pick in ptr_small_ro:
+                    ptr_small_ro[dst] = ptr_small_ro[pick]
+                out_lines.append(ln)
+                continue
+            if t_c in ptr_origin and f_c in ptr_origin:
+                rt, ct, dt = ptr_origin[t_c]
+                rf, cf, df = ptr_origin[f_c]
+                if rt == rf and rt in entry_roots_fn and not dt and not df:
+                    if ct == cf:
+                        out_lines.append(
+                            f"  {dst} = getelementptr i8, ptr {rt}, i64 {ct} ; unified zero-delta stack select"
+                        )
+                        ptr_origin[dst] = (rt, ct, ())
+                        tainted_by_alloca[dst] = {rt}
+                        changes += 1
+                        continue
+                    skey = (rt, cond_c, cf - ct)
+                    if skey in blk_sel_emitted:
+                        base_ssa = blk_sel_emitted[skey]
+                        out_lines.append(
+                            f"  {dst} = getelementptr i8, ptr {base_ssa}, i64 {ct} ; unified factored stack select"
+                        )
+                        ptr_origin[dst] = (base_ssa, ct, ())
+                        tainted_by_alloca[dst] = {rt}
+                        changes += 1
+                        continue
+                    if skey in blk_sel_pending:
+                        p_idx, p_dst, p_ct = blk_sel_pending.pop(skey)
+                        d_ssa = next_tmp("%__ssel_d_")
+                        base_ssa = next_tmp("%__ssel_base_")
+                        blk_sel_emitted[skey] = base_ssa
+                        root_al = alloca_align_u.get(rt, 64 if rt.startswith("%stack") else 16)
+                        uniq_d = (0, cf - ct)
+                        d_al_s = _pow2_delta_align(root_al, uniq_d)
+                        alloca_align_u[base_ssa] = d_al_s
+                        derived_base_info[base_ssa] = (rt, uniq_d, 0, d_al_s)
+                        root_children.setdefault(rt, []).append(base_ssa)
+                        tainted_by_alloca[base_ssa] = {rt}
+                        ptr_origin[base_ssa] = (base_ssa, 0, ())
+                        out_lines[p_idx] = "\n".join([
+                            f"  {d_ssa} = select i1 {cond_c}, i64 0, i64 {cf - ct}",
+                            f"  {base_ssa} = getelementptr i8, ptr {rt}, i64 {d_ssa} ; unified stack-select base ({rt})",
+                            f"  {p_dst} = getelementptr i8, ptr {base_ssa}, i64 {p_ct} ; unified factored stack select",
+                        ])
+                        ptr_origin[p_dst] = (base_ssa, p_ct, ())
+                        tainted_by_alloca[p_dst] = {rt}
+                        out_lines.append(
+                            f"  {dst} = getelementptr i8, ptr {base_ssa}, i64 {ct} ; unified factored stack select"
+                        )
+                        ptr_origin[dst] = (base_ssa, ct, ())
+                        tainted_by_alloca[dst] = {rt}
+                        changes += 2
+                        continue
+                    blk_sel_pending[skey] = (len(out_lines), dst, ct)
+            out_lines.append(ln)
+            continue
+
         m_sel = _SELECT_RE.match(ln)
         if m_sel:
             dst, cond_t, bits_s, t_t, f_t = m_sel.groups()
             bits = int(bits_s)
-            cv = _eval_int(cond_t, 1)
+            cond_c, t_c, f_c = cond_t.strip(), t_t.strip(), f_t.strip()
+            cv = _eval_int(cond_c, 1)
             if cv is not None:
-                chosen = _eval_int(t_t if cv else f_t, bits)
+                pick = t_c if cv else f_c
+                chosen = _eval_int(pick, bits)
                 if chosen is not None:
                     int_consts[dst] = (chosen, bits)
+                elif bits == 64 and pick in int_origin:
+                    int_origin[dst] = int_origin[pick]
             else:
-                tv, fv = _eval_int(t_t, bits), _eval_int(f_t, bits)
+                if bits == 64 and t_c in int_origin and f_c in int_origin:
+                    rt, ct, dt = int_origin[t_c]
+                    rf, cf, df = int_origin[f_c]
+                    if rt == rf and rt in entry_roots_fn and not dt and not df:
+                        if ct == cf:
+                            int_origin[dst] = (rt, ct, ())
+                        else:
+                            skey = (rt, cond_c, cf - ct)
+                            if skey in blk_sel_emitted:
+                                int_origin[dst] = (blk_sel_emitted[skey], ct, ())
+                            elif skey in blk_sel_pending:
+                                p_idx, p_dst, p_ct = blk_sel_pending.pop(skey)
+                                d_ssa = next_tmp("%__ssel_d_")
+                                base_ssa = next_tmp("%__ssel_base_")
+                                blk_sel_emitted[skey] = base_ssa
+                                root_al = alloca_align_u.get(rt, 64 if rt.startswith("%stack") else 16)
+                                uniq_d = (0, cf - ct)
+                                alloca_align_u[base_ssa] = _pow2_delta_align(root_al, uniq_d)
+                                derived_base_info[base_ssa] = (rt, uniq_d)
+                                root_children.setdefault(rt, []).append(base_ssa)
+                                tainted_by_alloca[base_ssa] = {rt}
+                                ptr_origin[base_ssa] = (base_ssa, 0, ())
+                                out_lines[p_idx] = "\n".join([
+                                    f"  {d_ssa} = select i1 {cond_c}, i64 0, i64 {cf - ct}",
+                                    f"  {base_ssa} = getelementptr i8, ptr {rt}, i64 {d_ssa} ; unified stack-select base ({rt})",
+                                    f"  {p_dst} = getelementptr i8, ptr {base_ssa}, i64 {p_ct} ; unified factored stack select",
+                                ])
+                                ptr_origin[p_dst] = (base_ssa, p_ct, ())
+                                tainted_by_alloca[p_dst] = {rt}
+                                int_origin[dst] = (base_ssa, ct, ())
+                                changes += 1
+                            elif dst in _get_fn_i2p_deps():
+                                d_ssa = next_tmp("%__ssel_d_")
+                                base_ssa = next_tmp("%__ssel_base_")
+                                blk_sel_emitted[skey] = base_ssa
+                                root_al = alloca_align_u.get(rt, 64 if rt.startswith("%stack") else 16)
+                                uniq_d = (0, cf - ct)
+                                alloca_align_u[base_ssa] = _pow2_delta_align(root_al, uniq_d)
+                                derived_base_info[base_ssa] = (rt, uniq_d)
+                                root_children.setdefault(rt, []).append(base_ssa)
+                                tainted_by_alloca[base_ssa] = {rt}
+                                ptr_origin[base_ssa] = (base_ssa, 0, ())
+                                out_lines.append(f"  {d_ssa} = select i1 {cond_c}, i64 0, i64 {cf - ct}")
+                                out_lines.append(
+                                    f"  {base_ssa} = getelementptr i8, ptr {rt}, i64 {d_ssa} ; unified stack-select base ({rt})"
+                                )
+                                int_origin[dst] = (base_ssa, ct, ())
+                tv, fv = _eval_int(t_c, bits), _eval_int(f_c, bits)
                 if tv is not None and fv is not None:
                     comb = tuple(dict.fromkeys((tv, fv)))
                     if len(comb) == 1:
@@ -4294,6 +5345,18 @@ def unified_vm_propagate_pass(
                         int_origin[dst] = int_origin[a_t_c]
                     elif a_t_c in neg_int_origin and b_t_c in neg_int_origin and neg_int_origin[a_t_c] == neg_int_origin[b_t_c]:
                         neg_int_origin[dst] = neg_int_origin[a_t_c]
+                    else:
+                        s_tok, k_val = (a_t_c, bv) if (a_t_c in int_origin and bv is not None) else ((b_t_c, av) if (b_t_c in int_origin and av is not None) else ("", None))
+                        if s_tok and k_val is not None and not int_origin[s_tok][2]:
+                            r0, c0, _ = int_origin[s_tok]
+                            if r0 in derived_base_info:
+                                _pr, _esh, c_sh, d_al = derived_base_info[r0]
+                                if k_val < d_al and (d_al & (d_al - 1)) == 0:
+                                    int_origin[dst] = (r0, ((c0 + c_sh) | k_val) - c_sh, ())
+                            else:
+                                avail_al = alloca_align_u.get(r0, 64 if r0.startswith("%stack") else 16)
+                                if k_val < avail_al and (avail_al & (avail_al - 1)) == 0:
+                                    int_origin[dst] = (r0, c0 | k_val, ())
                 elif op == "xor":
                     # Exact two's-complement bitwise NOT involution: `~x == -x - 1 (mod 2^64)`
                     if bv == 0xFFFFFFFFFFFFFFFF:
@@ -4310,6 +5373,18 @@ def unified_vm_propagate_pass(
                         elif b_t_c in neg_int_origin and not neg_int_origin[b_t_c][2]:
                             r0, c0, _ = neg_int_origin[b_t_c]
                             int_origin[dst] = (r0, -1 - c0, ())
+                    else:
+                        s_tok, k_val = (a_t_c, bv) if (a_t_c in int_origin and bv is not None) else ((b_t_c, av) if (b_t_c in int_origin and av is not None) else ("", None))
+                        if s_tok and k_val is not None and not int_origin[s_tok][2]:
+                            r0, c0, _ = int_origin[s_tok]
+                            if r0 in derived_base_info:
+                                _pr, _esh, c_sh, d_al = derived_base_info[r0]
+                                if k_val < d_al and (d_al & (d_al - 1)) == 0:
+                                    int_origin[dst] = (r0, ((c0 + c_sh) ^ k_val) - c_sh, ())
+                            else:
+                                avail_al = alloca_align_u.get(r0, 64 if r0.startswith("%stack") else 16)
+                                if k_val < avail_al and (avail_al & (avail_al - 1)) == 0:
+                                    int_origin[dst] = (r0, c0 ^ k_val, ())
                 if op == "lshr" and bv is not None and 1 <= bv < 64:
                     u_bound[dst] = (1 << (64 - bv)) - 1
                 elif op == "shl" and bv is not None and 0 <= bv < 63 and a_t_c in u_bound:
@@ -4519,58 +5594,165 @@ def eliminate_dead_local_alloca_stores(
         i = fn_end + 1
 
         # 1. Identify local allocas (`%stack`, `%vm_scratch_*`, or spliced `%*_stack`),
-        #    constant-offset GEPs, AND integer pointer provenance (`ptrtoint(%stack) + const`)
-        #    so we know the EXACT `%stack` offset passed to non-capturing Win32 APIs!
+        #    constant-offset GEPs, multi-offset `phi ptr`/`select ptr` (e.g. merged stack
+        #    alignment depths), AND integer pointer provenance (`ptrtoint(%stack) + const`)
+        #    so we know exact `%stack` offsets across arbitrary CFG block layouts!
         local_allocas: Set[str] = set()
         ptr_loc: Dict[str, Tuple[str, Optional[int]]] = {}  # ptr_ssa -> (root, const_off or None)
+        ptr_multi_loc: Dict[str, Tuple[str, Tuple[int, ...]]] = {}  # ptr_ssa -> (root, exact_offs)
         int_loc: Dict[str, Tuple[str, Optional[int]]] = {}  # i64_ssa -> (root, const_off or None)
-        for fl in fn_lines[1:-1]:
-            s = fl.strip()
-            if " = alloca " in fl:
-                lhs = s.split("=", 1)[0].strip()
-                if (
-                    lhs.startswith("%stack")
-                    or lhs.startswith("%vm_scratch")
-                    or lhs.endswith("_stack")
-                    or "_vm_scratch" in lhs
-                ):
-                    local_allocas.add(lhs)
-                    ptr_loc[lhs] = (lhs, 0)
-                continue
-            m_gep = _GEP_STACK_RE.match(fl) or _GEP_ARR_STACK_RE.match(fl)
-            if m_gep:
-                dst, base_p, off_tok = m_gep.groups()
-                if base_p in ptr_loc:
-                    root, c0 = ptr_loc[base_p]
-                    ci = _parse_int(off_tok)
-                    ptr_loc[dst] = (root, (c0 + ci) if (c0 is not None and ci is not None) else None)
-                continue
-            m_p2i = _PTRTOINT_RE.match(fl)
-            if m_p2i and m_p2i.group(2) in ptr_loc:
-                int_loc[m_p2i.group(1)] = ptr_loc[m_p2i.group(2)]
-                continue
-            m_add = _ADD_I64_RE.match(fl)
-            if m_add:
-                dst, a_t, b_t = m_add.groups()
-                a_t, b_t = a_t.strip(), b_t.strip()
-                if a_t in int_loc:
-                    r0, c0 = int_loc[a_t]
-                    ci = _parse_int(b_t)
-                    int_loc[dst] = (r0, (c0 + ci) if (c0 is not None and ci is not None) else None)
-                elif b_t in int_loc:
-                    r0, c0 = int_loc[b_t]
-                    ci = _parse_int(a_t)
-                    int_loc[dst] = (r0, (c0 + ci) if (c0 is not None and ci is not None) else None)
-                continue
-            m_sub = _SUB_I64_RE.match(fl)
-            if m_sub:
-                dst, a_t, b_t = m_sub.groups()
-                a_t, b_t = a_t.strip(), b_t.strip()
-                if a_t in int_loc:
-                    r0, c0 = int_loc[a_t]
-                    ci = _parse_int(b_t)
-                    int_loc[dst] = (r0, (c0 - ci) if (c0 is not None and ci is not None) else None)
-                continue
+        for _loc_round in range(8):
+            _loc_chg = False
+            for fl in fn_lines[1:-1]:
+                s = fl.strip()
+                if " = alloca " in fl:
+                    lhs = s.split("=", 1)[0].strip()
+                    if (
+                        lhs.startswith("%stack")
+                        or lhs.startswith("%vm_scratch")
+                        or lhs.endswith("_stack")
+                        or "_vm_scratch" in lhs
+                    ):
+                        if lhs not in local_allocas:
+                            local_allocas.add(lhs)
+                            ptr_loc[lhs] = (lhs, 0)
+                            _loc_chg = True
+                    continue
+                m_gep = _GEP_STACK_RE.match(fl) or _GEP_ARR_STACK_RE.match(fl)
+                if m_gep:
+                    dst, base_p, off_tok = m_gep.groups()
+                    if base_p in ptr_loc:
+                        ci = _parse_int(off_tok)
+                        if base_p in ptr_multi_loc and ci is not None:
+                            root, base_offs = ptr_multi_loc[base_p]
+                            new_mo = (root, tuple(o + ci for o in base_offs))
+                            if ptr_loc.get(dst) != (root, None) or ptr_multi_loc.get(dst) != new_mo:
+                                ptr_loc[dst] = (root, None)
+                                ptr_multi_loc[dst] = new_mo
+                                _loc_chg = True
+                        else:
+                            root, c0 = ptr_loc[base_p]
+                            new_loc = (root, (c0 + ci) if (c0 is not None and ci is not None) else None)
+                            if ptr_loc.get(dst) != new_loc:
+                                ptr_loc[dst] = new_loc
+                                ptr_multi_loc.pop(dst, None)
+                                _loc_chg = True
+                    continue
+                m_pphi = _PHI_PTR_I64_RE.match(fl)
+                if m_pphi and m_pphi.group(2) == "ptr":
+                    dst_pp, _pty, pairs_s = m_pphi.groups()
+                    inc_vs = [v.strip() for v, _ in _PHI_PAIR_RE.findall(pairs_s)]
+                    if inc_vs and all(v in ptr_loc for v in inc_vs):
+                        r0 = ptr_loc[inc_vs[0]][0]
+                        if all(ptr_loc[v][0] == r0 for v in inc_vs[1:]):
+                            all_offs: List[int] = []
+                            unk_off = False
+                            for v in inc_vs:
+                                if v in ptr_multi_loc:
+                                    all_offs.extend(ptr_multi_loc[v][1])
+                                elif ptr_loc[v][1] is not None:
+                                    all_offs.append(int(ptr_loc[v][1]))
+                                else:
+                                    unk_off = True
+                                    break
+                            if not unk_off:
+                                uniq_o = tuple(dict.fromkeys(all_offs))
+                                if len(uniq_o) == 1:
+                                    if ptr_loc.get(dst_pp) != (r0, uniq_o[0]):
+                                        ptr_loc[dst_pp] = (r0, uniq_o[0])
+                                        ptr_multi_loc.pop(dst_pp, None)
+                                        _loc_chg = True
+                                elif 2 <= len(uniq_o) <= 16:
+                                    if ptr_loc.get(dst_pp) != (r0, None) or ptr_multi_loc.get(dst_pp) != (r0, uniq_o):
+                                        ptr_loc[dst_pp] = (r0, None)
+                                        ptr_multi_loc[dst_pp] = (r0, uniq_o)
+                                        _loc_chg = True
+                                elif ptr_loc.get(dst_pp) != (r0, None):
+                                    ptr_loc[dst_pp] = (r0, None)
+                                    ptr_multi_loc.pop(dst_pp, None)
+                                    _loc_chg = True
+                            elif ptr_loc.get(dst_pp) != (r0, None):
+                                ptr_loc[dst_pp] = (r0, None)
+                                ptr_multi_loc.pop(dst_pp, None)
+                                _loc_chg = True
+                    continue
+                m_sp = _SELECT_PTR_SSA_RE.match(fl)
+                if m_sp:
+                    dst_sp, _c_sp, t_sp, f_sp = m_sp.groups()
+                    t_sp, f_sp = t_sp.strip(), f_sp.strip()
+                    if t_sp in ptr_loc and f_sp in ptr_loc and ptr_loc[t_sp][0] == ptr_loc[f_sp][0]:
+                        r0 = ptr_loc[t_sp][0]
+                        all_offs = []
+                        unk_off = False
+                        for v in (t_sp, f_sp):
+                            if v in ptr_multi_loc:
+                                all_offs.extend(ptr_multi_loc[v][1])
+                            elif ptr_loc[v][1] is not None:
+                                all_offs.append(int(ptr_loc[v][1]))
+                            else:
+                                unk_off = True
+                                break
+                        if not unk_off:
+                            uniq_o = tuple(dict.fromkeys(all_offs))
+                            if len(uniq_o) == 1:
+                                if ptr_loc.get(dst_sp) != (r0, uniq_o[0]):
+                                    ptr_loc[dst_sp] = (r0, uniq_o[0])
+                                    ptr_multi_loc.pop(dst_sp, None)
+                                    _loc_chg = True
+                            elif 2 <= len(uniq_o) <= 16:
+                                if ptr_loc.get(dst_sp) != (r0, None) or ptr_multi_loc.get(dst_sp) != (r0, uniq_o):
+                                    ptr_loc[dst_sp] = (r0, None)
+                                    ptr_multi_loc[dst_sp] = (r0, uniq_o)
+                                    _loc_chg = True
+                            elif ptr_loc.get(dst_sp) != (r0, None):
+                                ptr_loc[dst_sp] = (r0, None)
+                                ptr_multi_loc.pop(dst_sp, None)
+                                _loc_chg = True
+                        elif ptr_loc.get(dst_sp) != (r0, None):
+                            ptr_loc[dst_sp] = (r0, None)
+                            ptr_multi_loc.pop(dst_sp, None)
+                            _loc_chg = True
+                    continue
+                m_p2i = _PTRTOINT_RE.match(fl)
+                if m_p2i and m_p2i.group(2) in ptr_loc:
+                    new_il = ptr_loc[m_p2i.group(2)]
+                    if int_loc.get(m_p2i.group(1)) != new_il:
+                        int_loc[m_p2i.group(1)] = new_il
+                        _loc_chg = True
+                    continue
+                m_add = _ADD_I64_RE.match(fl)
+                if m_add:
+                    dst, a_t, b_t = m_add.groups()
+                    a_t, b_t = a_t.strip(), b_t.strip()
+                    if a_t in int_loc:
+                        r0, c0 = int_loc[a_t]
+                        ci = _parse_int(b_t)
+                        new_il = (r0, (c0 + ci) if (c0 is not None and ci is not None) else None)
+                        if int_loc.get(dst) != new_il:
+                            int_loc[dst] = new_il
+                            _loc_chg = True
+                    elif b_t in int_loc:
+                        r0, c0 = int_loc[b_t]
+                        ci = _parse_int(a_t)
+                        new_il = (r0, (c0 + ci) if (c0 is not None and ci is not None) else None)
+                        if int_loc.get(dst) != new_il:
+                            int_loc[dst] = new_il
+                            _loc_chg = True
+                    continue
+                m_sub = _SUB_I64_RE.match(fl)
+                if m_sub:
+                    dst, a_t, b_t = m_sub.groups()
+                    a_t, b_t = a_t.strip(), b_t.strip()
+                    if a_t in int_loc:
+                        r0, c0 = int_loc[a_t]
+                        ci = _parse_int(b_t)
+                        new_il = (r0, (c0 - ci) if (c0 is not None and ci is not None) else None)
+                        if int_loc.get(dst) != new_il:
+                            int_loc[dst] = new_il
+                            _loc_chg = True
+                    continue
+            if not _loc_chg:
+                break
 
         if not local_allocas:
             out_lines.extend(fn_lines)
@@ -4695,11 +5877,16 @@ def eliminate_dead_local_alloca_stores(
                         stb = cur_stb[r_ld]
                         if None in stb:
                             t_set.update(stb[None])
-                        if o_ld is None:
+                        nb = int(m_ld_t.group(2)) // 8
+                        if src_p in ptr_multi_loc:
+                            for o_m in ptr_multi_loc[src_p][1]:
+                                for b in range(nb):
+                                    if (o_m + b) in stb:
+                                        t_set.update(stb[o_m + b])
+                        elif o_ld is None:
                             for st_s in stb.values():
                                 t_set.update(st_s)
                         else:
-                            nb = int(m_ld_t.group(2)) // 8
                             for b in range(nb):
                                 if (o_ld + b) in stb:
                                     t_set.update(stb[o_ld + b])
@@ -4723,12 +5910,20 @@ def eliminate_dead_local_alloca_stores(
                 m_st_t = _STORE_RE.match(fl)
                 if m_st_t and m_st_t.group(3) in ptr_loc:
                     vtok = m_st_t.group(2).strip()
-                    root_s, off_s = ptr_loc[m_st_t.group(3)]
+                    dst_pt = m_st_t.group(3)
+                    root_s, off_s = ptr_loc[dst_pt]
                     stb = cur_stb[root_s]
                     nb = int(m_st_t.group(1)) // 8
                     if vtok in tainted:
                         vt = tainted[vtok]
-                        if off_s is None:
+                        if dst_pt in ptr_multi_loc:
+                            for o_m in ptr_multi_loc[dst_pt][1]:
+                                for b in range(nb):
+                                    cur_s = stb.setdefault(o_m + b, set())
+                                    if not vt.issubset(cur_s):
+                                        cur_s.update(vt)
+                                        chg = True
+                        elif off_s is None:
                             cur_s = stb.setdefault(None, set())
                             if not vt.issubset(cur_s):
                                 cur_s.update(vt)
@@ -4992,9 +6187,9 @@ def eliminate_dead_local_alloca_stores(
                     dst_p = m_st.group(3)
                     if dst_p in ptr_loc:
                         root, off = ptr_loc[dst_p]
+                        lb = live_bytes[root]
+                        nbytes = bits // 8
                         if off is not None:
-                            lb = live_bytes[root]
-                            nbytes = bits // 8
                             if lb is not None:
                                 if not any((off + b) in lb for b in range(nbytes)):
                                     if record_edits:
@@ -5003,6 +6198,12 @@ def eliminate_dead_local_alloca_stores(
                                 else:
                                     for b in range(nbytes):
                                         lb.discard(off + b)
+                        elif dst_p in ptr_multi_loc and lb is not None:
+                            offs_m = ptr_multi_loc[dst_p][1]
+                            if not any((o_m + b) in lb for o_m in offs_m for b in range(nbytes)):
+                                if record_edits:
+                                    del_idx.add(k)
+                                    rem_cnt += 1
                     continue
                 m_ms = _MEMSET_CALL_RE.match(fl)
                 if m_ms:
@@ -5010,9 +6211,9 @@ def eliminate_dead_local_alloca_stores(
                     if dst_p in ptr_loc:
                         root, off = ptr_loc[dst_p]
                         sz = int(sz_s)
-                        if off is not None and 0 <= sz <= 65536:
+                        if 0 <= sz <= 65536:
                             lb = live_bytes[root]
-                            if lb is not None:
+                            if off is not None and lb is not None:
                                 needed = [b for b in range(sz) if (off + b) in lb]
                                 if not needed:
                                     if record_edits:
@@ -5037,6 +6238,12 @@ def eliminate_dead_local_alloca_stores(
                                         rem_cnt += 1
                                     for b in range(sz):
                                         lb.discard(off + b)
+                            elif dst_p in ptr_multi_loc and lb is not None:
+                                offs_m = ptr_multi_loc[dst_p][1]
+                                if not any((o_m + b) in lb for o_m in offs_m for b in range(sz)):
+                                    if record_edits:
+                                        del_idx.add(k)
+                                        rem_cnt += 1
                     continue
                 m_mc = _MEMCPY_INIT_RE.match(fl)
                 if m_mc:
@@ -5120,7 +6327,13 @@ def eliminate_dead_local_alloca_stores(
                         root, off = ptr_loc[src_p]
                         lb = live_bytes[root]
                         if lb is not None:
-                            if off is None:
+                            if src_p in ptr_multi_loc:
+                                for o_m in ptr_multi_loc[src_p][1]:
+                                    for b in range(bits // 8):
+                                        lb.add(o_m + b)
+                                if len(lb) > 65536:
+                                    live_bytes[root] = None
+                            elif off is None:
                                 live_bytes[root] = None
                             else:
                                 for b in range(bits // 8):
@@ -5996,7 +7209,7 @@ _SELECT_PTR_INTTOPTR_RE = re.compile(
 _IND_JMP_ANCHOR_RE = re.compile(
     r"^\s*(?:tail\s+)?call\s+void\s+@__artex_ind_jmp\(\s*i64\s+([^,]+),\s*i64\s+([^\s)]+)\s*\)"
 )
-_VM_BAIL_DECL = "declare i64 @__artex_vm_bail(i32, i64, i64) cold"
+_VM_BAIL_DECL = "declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)"
 
 
 def canonicalize_bool_mux_to_select_pass(ll_text: str) -> Tuple[str, int]:
@@ -6045,6 +7258,14 @@ def canonicalize_bool_mux_to_select_pass(ll_text: str) -> Tuple[str, int]:
     _ev_re = re.compile(
         r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*extractvalue\s+\{\s*i(\d+),\s*i1\s*\}\s+"
         r"(%[A-Za-z0-9_.\-]+),\s*(0|1)(?=[,\s;]|$)"
+    )
+    _fsh_re = re.compile(
+        r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*(?:(?:tail|musttail|notail)\s+)?call\s+"
+        r"i(8|16|32|64)\s+@llvm\.(fshl|fshr)\.i\2\(\s*i\2\s+([^,]+),\s*i\2\s+([^,]+),\s*i\2\s+([^)]+)\)"
+    )
+    _bsw_re = re.compile(
+        r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*(?:(?:tail|musttail|notail)\s+)?call\s+"
+        r"i(16|32|64)\s+@llvm\.bswap\.i\2\(\s*i\2\s+([^)]+)\)"
     )
     _lbl_re = re.compile(r"^([A-Za-z0-9_.\-]+):\s*(?:;.*)?$")
 
@@ -6169,6 +7390,16 @@ def canonicalize_bool_mux_to_select_pass(ll_text: str) -> Tuple[str, int]:
                 dst, bw, src_ov, ev_i_s = m.groups()
                 ev_i = int(ev_i_s)
                 defs[dst] = ("ev", int(bw) if ev_i == 0 else 1, f"ev{ev_i}", (src_ov.strip(), int(bw), ev_i), cur_blk, bi)
+                continue
+            m = _fsh_re.match(bln)
+            if m:
+                dst, bw, fop, fa, fb, fc = m.groups()
+                defs[dst] = ("fsh", int(bw), fop, (fa.strip(), fb.strip(), fc.strip()), cur_blk, bi)
+                continue
+            m = _bsw_re.match(bln)
+            if m:
+                dst, bw, ba = m.groups()
+                defs[dst] = ("bsw", int(bw), "bswap", (ba.strip(),), cur_blk, bi)
                 continue
 
         if entry_blk is None:
@@ -6333,6 +7564,26 @@ def canonicalize_bool_mux_to_select_pass(ll_text: str) -> Tuple[str, int]:
                     st["order"].append(t)
                     return True
 
+                if kind == "fsh":
+                    fa, fb, fc = args
+                    st["visited"].add(t)
+                    st["non_triv"] += 1
+                    st["has_mux"] = True
+                    if not (_dfs(fa, bits) and _dfs(fb, bits) and _dfs(fc, bits)):
+                        return False
+                    st["order"].append(t)
+                    return True
+
+                if kind == "bsw":
+                    (ba,) = args
+                    st["visited"].add(t)
+                    st["non_triv"] += 1
+                    st["has_mux"] = True
+                    if not _dfs(ba, bits):
+                        return False
+                    st["order"].append(t)
+                    return True
+
                 return False
 
             if not _dfs(root_ssa, defs[root_ssa][1]):
@@ -6420,6 +7671,19 @@ def canonicalize_bool_mux_to_select_pass(ll_text: str) -> Tuple[str, int]:
                     if av is None or bv is None:
                         return None
                     vals[ssa] = _eval_ov(ov_op, av, bv, ov_w, ev_i)
+                elif kind == "fsh":
+                    av, bv, cv = _get(args[0], bits), _get(args[1], bits), _get(args[2], bits)
+                    if av is None or bv is None or cv is None:
+                        return None
+                    sh = cv % bits
+                    comb = (av << bits) | bv
+                    vals[ssa] = (((comb << sh) >> bits) & mask) if op == "fshl" else ((comb >> sh) & mask)
+                elif kind == "bsw":
+                    av = _get(args[0], bits)
+                    if av is None:
+                        return None
+                    nb = bits // 8
+                    vals[ssa] = int.from_bytes(av.to_bytes(nb, "little")[::-1], "little")
                 else:
                     return None
             return vals.get(root_ssa)
@@ -7267,10 +8531,15 @@ def optimize_ir_fixpoint(
                 cur_ll = run_llvm_opt(cur_ll, "-O3", timeout_s=opt_timeout_s)
             cur_ll, n_mba = simplify_llvm_ir_mba_gamba(cur_ll, timeout_ms=mba_timeout_ms)
             cur_ll, n_ic = simplify_single_var_icmp_z3(cur_ll, timeout_ms=min(mba_timeout_ms, 500))
-            n_mba += n_ic
+            cur_ll, n_ic2v = simplify_flag_and_bool_icmp_z3(cur_ll, timeout_ms=min(mba_timeout_ms, 500))
+            n_mba += n_ic + n_ic2v
             total_mba += n_mba
             if n_mba > 0:
                 cur_ll = run_llvm_opt(cur_ll, "-O3", timeout_s=opt_timeout_s)
+                cur_ll, n_bm2 = canonicalize_bool_mux_to_select_pass(cur_ll)
+                if n_bm2 > 0:
+                    total_folds += n_bm2
+                    cur_ll = run_llvm_opt(cur_ll, "-O3", timeout_s=opt_timeout_s)
             n_dse2 = 0
             if n_coal > 0 or n_mba > 0:
                 cur_ll, n_dse2 = eliminate_dead_local_alloca_stores(cur_ll, callee_summaries=callee_summaries)
@@ -7306,6 +8575,8 @@ def optimize_ir_fixpoint(
                     total_folds += n_c2
                     cur_ll = run_llvm_opt(cur_ll, "-O3", timeout_s=opt_timeout_s)
                 cur_ll, n_ic2 = simplify_single_var_icmp_z3(cur_ll, timeout_ms=min(mba_timeout_ms, 500))
+                cur_ll, n_ic2v2 = simplify_flag_and_bool_icmp_z3(cur_ll, timeout_ms=min(mba_timeout_ms, 500))
+                n_ic2 += n_ic2v2
                 if n_ic2 > 0:
                     total_mba += n_ic2
                     cur_ll = run_llvm_opt(cur_ll, "-O3", timeout_s=opt_timeout_s)

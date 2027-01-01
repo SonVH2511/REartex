@@ -397,7 +397,7 @@ class VMIRBuilder:
             return
         # Default `"bail"` mode: call cold `@__artex_vm_bail(reason_code, pc, 0)` so
         # IR, compiled `.obj`, and DifferentialOracle distinguish it cleanly from real `ret 0`!
-        self._intrinsics.add("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+        self._intrinsics.add("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
         bv = self.t("bail")
         self._emit(f"  {bv} = call i64 @__artex_vm_bail(i32 {reason_code}, i64 {pc}, i64 0)")
         if self.ret_type == "void":

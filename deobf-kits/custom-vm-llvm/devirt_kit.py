@@ -1082,6 +1082,7 @@ class DevirtSession:
                 run_mba_pass=True,
                 compile_obj=False,
                 max_steps=max_steps,
+                chunk_steps=chunk_steps,
                 strict_dispatch_guards=True,
                 bail_marker_call=True,
                 stop_vas=stop_set,
@@ -1510,12 +1511,30 @@ class DevirtSession:
                     ref_error_vectors_out=probe_ref_error_vecs,
                 )
             )
+            va_obs_mask = 0xFFFFFFFFFFFFFFFF if orc.is64 else 0xFFFFFFFF
+            extra_obs_globals: List[Tuple[int, int]] = []
+            for _tv_g in list(all_training_seeds) + list(used_vecs):
+                for _g_va, _g_bytes in _tv_g.globals_init.items():
+                    if _g_bytes:
+                        _g_lo = int(_g_va) & va_obs_mask
+                        extra_obs_globals.append((_g_lo, _g_lo + len(_g_bytes)))
+
+            def _base_img_mem_reader(va_r: int, sz_r: int) -> Optional[bytes]:
+                if sz_r <= 0:
+                    return b""
+                for seg_va, seg_b in img_fn.segments:
+                    if seg_va <= va_r and va_r + sz_r <= seg_va + len(seg_b):
+                        off_s = va_r - seg_va
+                        return seg_b[off_s : off_s + sz_r]
+                return None
+
             drep = orc.compare(
                 img_fn,
                 cand,
                 used_vecs,
                 track_inputs=True,
                 reg_track_unique_pc_limit=reg_track_unique_pc_limit,
+                extra_observed_ranges=extra_obs_globals,
             )
             ref_errors.extend(probe_ref_errors)
             if drep.reference_errors:
@@ -1532,7 +1551,8 @@ class DevirtSession:
             replay_errors: List[str] = []
             if seed_replays:
                 replay = orc.compare(img_fn, cand, seed_replays, track_inputs=True,
-                                     reg_track_unique_pc_limit=reg_track_unique_pc_limit)
+                                     reg_track_unique_pc_limit=reg_track_unique_pc_limit,
+                                     extra_observed_ranges=extra_obs_globals)
                 replay_errors = replay.consistency_errors(seed_replays)
                 if not replay_errors:
                     by_run.update((_run_key(sv, self.abi), row)
@@ -1568,6 +1588,7 @@ class DevirtSession:
                 eff = effective_input_fingerprint(
                     tv, abi=self.abi, observed_mem_reads=reads, observed_arg_indices=indices,
                     observed_arg_masks=masks, observed_mock_events=row.get("observed_mock_events", ()),
+                    base_mem_reader=_base_img_mem_reader,
                 )
                 return eff, (reads, tuple(indices), masks)
 
@@ -1610,6 +1631,7 @@ class DevirtSession:
                 seed_observed_specs=seed_obs_specs,
                 compared_observed_mock_events=compared_mock_events,
                 effective_audit_incomplete_reasons=eff_audit_incomplete_reasons,
+                base_mem_reader=_base_img_mem_reader,
             )
             oracle_status = eval_out["oracle_status"]
             generalization_verified = eval_out["generalization_verified"]

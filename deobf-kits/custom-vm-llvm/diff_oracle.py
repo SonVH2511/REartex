@@ -1832,6 +1832,7 @@ class DifferentialOracle:
         track_inputs: bool = False,
         watch_exec_vas: Sequence[int] = (),
         reg_track_unique_pc_limit: int = 65_536,
+        extra_observed_ranges: Sequence[Tuple[int, int]] = (),
     ) -> ExecResult:
         uc = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64 if self.is64 else unicorn.UC_MODE_32)
         ptr_sz = 8 if self.is64 else 4
@@ -2001,12 +2002,39 @@ class DifferentialOracle:
         rdtsc_idx = [0]
 
         # Shadow byte arrays for exact READ-BEFORE-WRITE observation on materialized input memory
-        # and stack arguments: 0 = untouched, 1 = read before write (observed input), 2 = written before read (clobbered)
-        mem_shadows: List[Tuple[int, int, bytearray]] = (
-            [(m_va, m_va + len(m_bytes), bytearray(len(m_bytes))) for m_va, m_bytes in mat.mem_regions if m_bytes]
-            if track_inputs
-            else []
-        )
+        # (plus any cross-vector `globals_init` ranges so vectors relying on default PE `.data`
+        # bytes still record reads of those globals!) and stack arguments:
+        # 0 = untouched, 1 = read before write (observed input), 2 = written before read (clobbered)
+        mem_shadows: List[Tuple[int, int, bytearray]] = []
+        if track_inputs:
+            covered_spans: List[Tuple[int, int]] = []
+            for m_va, m_bytes in mat.mem_regions:
+                if m_bytes:
+                    lo_m, hi_m = int(m_va), int(m_va) + len(m_bytes)
+                    mem_shadows.append((lo_m, hi_m, bytearray(len(m_bytes))))
+                    covered_spans.append((lo_m, hi_m))
+            for e_lo_raw, e_hi_raw in extra_observed_ranges:
+                e_lo, e_hi = int(e_lo_raw), int(e_hi_raw)
+                if e_hi <= e_lo:
+                    continue
+                rem: List[Tuple[int, int]] = [(e_lo, e_hi)]
+                for c_lo, c_hi in covered_spans:
+                    nxt_rem: List[Tuple[int, int]] = []
+                    for r_lo, r_hi in rem:
+                        if r_hi <= c_lo or r_lo >= c_hi:
+                            nxt_rem.append((r_lo, r_hi))
+                        else:
+                            if r_lo < c_lo:
+                                nxt_rem.append((r_lo, c_lo))
+                            if r_hi > c_hi:
+                                nxt_rem.append((c_hi, r_hi))
+                    rem = nxt_rem
+                    if not rem:
+                        break
+                for r_lo, r_hi in rem:
+                    if 0 < (r_hi - r_lo) <= 1024 * 1024:
+                        mem_shadows.append((r_lo, r_hi, bytearray(r_hi - r_lo)))
+                        covered_spans.append((r_lo, r_hi))
         sa_base = rsp_init + ((0x28 if self.abi == "win64" else 0x08) if self.is64 else 4)
         sa_size = stack_arg_count * ptr_sz
         stack_arg_shadow = bytearray(sa_size) if (track_inputs and sa_size > 0) else bytearray()
@@ -2316,6 +2344,7 @@ class DifferentialOracle:
         track_inputs: bool = False,
         cand_required_exec_vas: Sequence[int] = (),
         reg_track_unique_pc_limit: int = 65_536,
+        extra_observed_ranges: Sequence[Tuple[int, int]] = (),
     ) -> DiffReport:
         passed = 0
         cov_passed = 0
@@ -2331,6 +2360,13 @@ class DifferentialOracle:
         va_mask = 0xFFFFFFFFFFFFFFFF if self.is64 else 0xFFFFFFFF
         eff_mask = ret_mask & va_mask
         req_exec_list = [int(v) & va_mask for v in cand_required_exec_vas]
+        eff_obs_ranges: List[Tuple[int, int]] = list(extra_observed_ranges)
+        if track_inputs:
+            for tv_g in vectors:
+                for g_va, g_bytes in tv_g.globals_init.items():
+                    if g_bytes:
+                        g_lo = int(g_va) & va_mask
+                        eff_obs_ranges.append((g_lo, g_lo + len(g_bytes)))
 
         for idx_v, tv in enumerate(vectors):
             r_orig = self.run_one(
@@ -2338,6 +2374,7 @@ class DifferentialOracle:
                 tv,
                 track_inputs=track_inputs,
                 reg_track_unique_pc_limit=reg_track_unique_pc_limit,
+                extra_observed_ranges=eff_obs_ranges,
             )
             r_cand = self.run_one(cand, tv, track_inputs=False, watch_exec_vas=req_exec_list)
             orig_insns_sum += r_orig.insn_count

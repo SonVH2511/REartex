@@ -172,6 +172,7 @@ def effective_input_fingerprint(
     env_tag: str = "",
     allow_unobserved_arg_fallback: bool = False,
     observed_arg_masks: ArgMasks = (),
+    base_mem_reader: Optional[Callable[[int, int], Optional[bytes]]] = None,
 ) -> str:
     """
     Compute the SHA-256 fingerprint of ONLY the inputs actually OBSERVED (read-before-write)
@@ -209,24 +210,63 @@ def effective_input_fingerprint(
 
     eff_mem: List[List[Any]] = []
     if read_byte_addrs:
-        for base_va, blob in mat.mem_regions:
-            end_va = base_va + len(blob)
-            hit_addrs = sorted(a for a in read_byte_addrs if base_va <= a < end_va)
-            if not hit_addrs:
-                continue
-            # Group contiguous observed byte runs
-            run_start = hit_addrs[0]
-            run_prev = run_start
-            for a in hit_addrs[1:]:
-                if a == run_prev + 1:
-                    run_prev = a
+        if base_mem_reader is None:
+            for base_va, blob in mat.mem_regions:
+                end_va = base_va + len(blob)
+                hit_addrs = sorted(a for a in read_byte_addrs if base_va <= a < end_va)
+                if not hit_addrs:
+                    continue
+                # Group contiguous observed byte runs
+                run_start = hit_addrs[0]
+                run_prev = run_start
+                for a in hit_addrs[1:]:
+                    if a == run_prev + 1:
+                        run_prev = a
+                    else:
+                        sl = blob[run_start - base_va : run_prev + 1 - base_va]
+                        eff_mem.append([run_start, len(sl), hashlib.sha256(sl).hexdigest()])
+                        run_start = a
+                        run_prev = a
+                sl = blob[run_start - base_va : run_prev + 1 - base_va]
+                eff_mem.append([run_start, len(sl), hashlib.sha256(sl).hexdigest()])
+        else:
+            # Canonical byte resolution across `mat.mem_regions` (overrides) + `base_mem_reader`
+            # (default PE image bytes) so vectors relying on default `.data` match identical
+            # explicit `globals_init` overrides while staying distinct from differing values!
+            sorted_addrs = sorted(read_byte_addrs)
+            runs: List[Tuple[int, int]] = []
+            rs = sorted_addrs[0]
+            rp = rs
+            for a in sorted_addrs[1:]:
+                if a == rp + 1:
+                    rp = a
                 else:
-                    sl = blob[run_start - base_va : run_prev + 1 - base_va]
-                    eff_mem.append([run_start, len(sl), hashlib.sha256(sl).hexdigest()])
-                    run_start = a
-                    run_prev = a
-            sl = blob[run_start - base_va : run_prev + 1 - base_va]
-            eff_mem.append([run_start, len(sl), hashlib.sha256(sl).hexdigest()])
+                    runs.append((rs, rp + 1))
+                    rs = a
+                    rp = a
+            runs.append((rs, rp + 1))
+            for r_lo, r_hi in runs:
+                sub_start: Optional[int] = None
+                sub_buf = bytearray()
+                base_slice = base_mem_reader(r_lo, r_hi - r_lo)
+                for off_i, a in enumerate(range(r_lo, r_hi)):
+                    b_val: Optional[int] = None
+                    for base_va, blob in mat.mem_regions:
+                        if base_va <= a < base_va + len(blob):
+                            b_val = blob[a - base_va]
+                            break
+                    if b_val is None and base_slice is not None and off_i < len(base_slice):
+                        b_val = base_slice[off_i]
+                    if b_val is not None:
+                        if sub_start is None:
+                            sub_start = a
+                        sub_buf.append(b_val)
+                    elif sub_start is not None:
+                        eff_mem.append([sub_start, len(sub_buf), hashlib.sha256(bytes(sub_buf)).hexdigest()])
+                        sub_start = None
+                        sub_buf.clear()
+                if sub_start is not None:
+                    eff_mem.append([sub_start, len(sub_buf), hashlib.sha256(bytes(sub_buf)).hexdigest()])
 
     norm_mock_events = [list(ev) for ev in observed_mock_events]
     payload = {
@@ -316,6 +356,7 @@ def partition_seed_and_holdout(
     eval_reference_error_indices: Optional[Sequence[int]] = None,
     eval_observed_mock_events: Optional[Sequence[Sequence[Tuple[Any, ...]]]] = None,
     require_observed_dedup: bool = False,
+    base_mem_reader: Optional[Callable[[int, int], Optional[bytes]]] = None,
 ) -> VectorSplitAudit:
     """
     Order-invariant partitioning of `eval_vectors` separating three distinct questions:
@@ -462,6 +503,7 @@ def partition_seed_and_holdout(
                 observed_arg_masks=masks,
                 abi=abi,
                 env_tag=env_tag,
+                base_mem_reader=base_mem_reader,
             )
             if pfp in fp_to_name:
                 return fp_to_name[pfp], pfp
@@ -588,6 +630,7 @@ def evaluate_verification_outcomes(
     compared_observed_mock_events: Optional[Sequence[Sequence[Tuple[Any, ...]]]] = None,
     effective_audit_incomplete_reasons: Sequence[str] = (),
     require_observed_dedup: bool = True,
+    base_mem_reader: Optional[Callable[[int, int], Optional[bytes]]] = None,
 ) -> Dict[str, Any]:
     """
     Single unified verification outcome & status evaluator (P0.4 / P1 / P2):
@@ -648,6 +691,7 @@ def evaluate_verification_outcomes(
                         observed_arg_masks=row.get("observed_arg_masks", ()),
                         observed_mem_reads=row.get("observed_mem_reads", ()),
                         observed_mock_events=row.get("observed_mock_events", ()),
+                        base_mem_reader=base_mem_reader,
                     )
                     if actual != all_eval_eff_fps[i]:
                         audit_reasons.append(f"eval_fingerprint_mismatch({tv.name})")
@@ -673,6 +717,7 @@ def evaluate_verification_outcomes(
         eval_reference_error_indices=ref_err_indices,
         eval_observed_mock_events=all_eval_mock_events,
         require_observed_dedup=require_observed_dedup,
+        base_mem_reader=base_mem_reader,
     )
 
     # Tally outcomes order-invariantly across equivalence classes!

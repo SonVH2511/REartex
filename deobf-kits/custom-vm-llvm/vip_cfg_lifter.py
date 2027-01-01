@@ -29,6 +29,7 @@ from __future__ import annotations
 import re
 import struct
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
@@ -50,11 +51,19 @@ from concolic_lifter import (
     FLAGS_ORDER,
     TraceStep,
     _ConcolicTraceEmitter,
+    _DECL_SYM_RE,
+    _GLOBAL_DEF_RE,
     _TraceNode,
+    _extract_optimized_chunk_parts,
+    _image_content_fingerprint,
     _in_any_range,
     _infer_text_and_vm_ranges,
+    _is_chkstk_helper,
     _make_auto_outline_mock,
     _merge_ranges,
+    _optimize_one_chunk,
+    _probe_static_crt_memop,
+    _probe_text_vmp_import_thunk,
     _split_rwx_ranges,
 )
 from diff_oracle import (
@@ -101,6 +110,7 @@ class _DispatchTrace:
     error: str
     termination_kind: str = "return"  # "return" | "stop_va" | "budget" | "error"
     stopped_va: Optional[int] = None
+    discovered_callees: Dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -141,6 +151,7 @@ class VIPCFGLiftResult:
     stopped_at_stop_vas: List[int] = field(default_factory=list)
     vip_regs: List[str] = field(default_factory=list)
     rolling_key_regs_by_vip: Dict[str, Tuple[Optional[str], int]] = field(default_factory=dict)
+    discovered_callees: Dict[int, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -199,12 +210,67 @@ def _trace_with_dispatch_snaps(
         install_spoof_cpuid_hook(uc)
     stop_set = set(stop_vas or ())
 
+    def _chkstk(u: unicorn.Uc, _a: Tuple[int, ...], _s: Dict[str, Any]) -> int:
+        return u.reg_read(uc_x86.UC_X86_REG_RAX)
+
     mocks = dict(mock_handlers or {})
-    mocks.setdefault("__chkstk", lambda u, _a, _s: u.reg_read(uc_x86.UC_X86_REG_RAX))
-    mocks.setdefault("_chkstk", lambda u, _a, _s: u.reg_read(uc_x86.UC_X86_REG_RAX))
+    mocks.setdefault("__chkstk", _chkstk)
+    mocks.setdefault("_chkstk", _chkstk)
+    _chkstk_names = {"__chkstk", "_chkstk", "___chkstk_ms"}
 
     stub_dispatch: Dict[int, Tuple[str, MockFn]] = {}
     iat_stub_to_name: Dict[int, str] = {}
+    discovered_callees: Dict[int, str] = {}
+    vm_stub_cache: Dict[int, bool] = {}
+
+    def _is_vm_reentry_stub(u: unicorn.Uc, tgt_va: int) -> bool:
+        if tgt_va in vm_stub_cache:
+            return vm_stub_cache[tgt_va]
+        if not eff_vm_ranges:
+            vm_stub_cache[tgt_va] = False
+            return False
+        try:
+            probe_b = bytes(u.mem_read(tgt_va, 48))
+        except Exception:
+            vm_stub_cache[tgt_va] = False
+            return False
+        is_stub = False
+        for i_idx, d_ins in enumerate(md.disasm(probe_b, tgt_va)):
+            if i_idx >= 5:
+                break
+            mn = d_ins.mnemonic.lower()
+            if mn in ("call", "jmp") and d_ins.operands and d_ins.operands[0].type == cs_x86.X86_OP_IMM:
+                dtgt = d_ins.operands[0].imm & 0xFFFFFFFFFFFFFFFF
+                if _in_any_range(dtgt, eff_vm_ranges):
+                    is_stub = True
+                    break
+            if mn in ("ret", "retn"):
+                break
+        vm_stub_cache[tgt_va] = is_stub
+        return is_stub
+
+    def _register_auto_callee(
+        u: unicorn.Uc,
+        tgt_va: int,
+        short_name: str,
+        full_name: str,
+        canonical_va: Optional[int] = None,
+        custom_fn: Optional[MockFn] = None,
+        record_discovered: bool = True,
+    ) -> str:
+        fn = (
+            custom_fn
+            if custom_fn is not None
+            else _make_auto_outline_mock(short_name, full_name, mocks, ensure_mapped_fn=ensure_mapped)
+        )
+        ensure_mapped(tgt_va, 0x10)
+        u.mem_write(tgt_va, b"\xc3")
+        stub_dispatch[tgt_va] = (short_name, fn)
+        iat_stub_to_name[tgt_va] = short_name
+        c_va = canonical_va if canonical_va is not None else tgt_va
+        if record_discovered and short_name.lower() not in _chkstk_names:
+            discovered_callees[c_va] = short_name
+        return short_name
     next_stub = DEFAULT_STUB_BASE
     for iat_va, sym_name in image.iat_stubs.items():
         short_name = sym_name.split("!")[-1]
@@ -426,43 +492,53 @@ def _trace_with_dispatch_snaps(
                     if rn in _UC_GPR_MAP:
                         tgt = u.reg_read(_UC_GPR_MAP[rn])
                 if tgt is not None:
-                    if tgt not in iat_stub_to_name and auto_outline_vm_exits and tgt in image.sys_exports:
-                        fnm = image.sys_exports[tgt]
-                        snm = fnm.split("!")[-1]
-                        ensure_mapped(tgt, 0x10)
-                        u.mem_write(tgt, b"\xc3")
-                        fn = _make_auto_outline_mock(snm, fnm, mocks, ensure_mapped_fn=ensure_mapped)
-                        stub_dispatch[tgt] = (snm, fn)
-                        iat_stub_to_name[tgt] = snm
+                    if tgt not in iat_stub_to_name and auto_outline_vm_exits:
+                        if tgt in image.sys_exports:
+                            fnm = image.sys_exports[tgt]
+                            _register_auto_callee(u, tgt, fnm.split("!")[-1], fnm)
+                        elif _is_chkstk_helper(image, tgt, abi=abi):
+                            _register_auto_callee(u, tgt, "__chkstk", "__chkstk", custom_fn=_chkstk, record_discovered=False)
                     if tgt in iat_stub_to_name:
                         step.is_outlined_call = True
                         step.outlined_name = iat_stub_to_name[tgt]
+                        if step.outlined_name.lower() not in _chkstk_names:
+                            discovered_callees.setdefault(tgt, step.outlined_name)
             elif mnem in ("ret", "retn"):
                 try:
                     ret_tgt = struct.unpack("<Q", bytes(u.mem_read(cur_sp, 8)))[0]
                 except Exception:
                     ret_tgt = 0
-                if auto_outline_vm_exits and ret_tgt not in iat_stub_to_name and ret_tgt not in (0, DEFAULT_RET_SENTINEL):
+                if auto_outline_vm_exits and ret_tgt not in iat_stub_to_name and ret_tgt not in (0, DEFAULT_RET_SENTINEL) and ret_tgt not in stop_set:
                     if ret_tgt in image.sys_exports:
                         fnm = image.sys_exports[ret_tgt]
-                        snm = fnm.split("!")[-1]
-                        ensure_mapped(ret_tgt, 0x10)
-                        u.mem_write(ret_tgt, b"\xc3")
-                        fn = _make_auto_outline_mock(snm, fnm, mocks, ensure_mapped_fn=ensure_mapped)
-                        stub_dispatch[ret_tgt] = (snm, fn)
-                        iat_stub_to_name[ret_tgt] = snm
-                    elif eff_vm_ranges and eff_text_ranges and _in_any_range(addr, eff_vm_ranges) and _in_any_range(ret_tgt, eff_text_ranges) and ret_tgt != entry_va:
+                        _register_auto_callee(u, ret_tgt, fnm.split("!")[-1], fnm)
+                    elif _is_chkstk_helper(image, ret_tgt, abi=abi):
+                        _register_auto_callee(u, ret_tgt, "__chkstk", "__chkstk", custom_fn=_chkstk, record_discovered=False)
+                    elif (
+                        eff_vm_ranges
+                        and eff_text_ranges
+                        and _in_any_range(addr, eff_vm_ranges)
+                        and _in_any_range(ret_tgt, eff_text_ranges)
+                        and ret_tgt != entry_va
+                    ):
                         try:
                             cand_cont = struct.unpack("<Q", bytes(u.mem_read(cur_sp + 8, 8)))[0]
                         except Exception:
                             cand_cont = 0
-                        if _in_any_range(cand_cont, eff_vm_ranges):
-                            snm = f"sub_{ret_tgt:x}"
-                            ensure_mapped(ret_tgt, 0x10)
-                            u.mem_write(ret_tgt, b"\xc3")
-                            fn = _make_auto_outline_mock(snm, snm, mocks, ensure_mapped_fn=ensure_mapped)
-                            stub_dispatch[ret_tgt] = (snm, fn)
-                            iat_stub_to_name[ret_tgt] = snm
+                        if _in_any_range(cand_cont, eff_vm_ranges) and not _is_vm_reentry_stub(u, ret_tgt):
+                            resolved_imp = _probe_text_vmp_import_thunk(image, ret_tgt, eff_vm_ranges)
+                            if resolved_imp is not None:
+                                api_va, full_api = resolved_imp
+                                _register_auto_callee(
+                                    u, ret_tgt, full_api.split("!")[-1], full_api, canonical_va=api_va
+                                )
+                            else:
+                                crt_kind = _probe_static_crt_memop(image, ret_tgt, abi=abi)
+                                if crt_kind is not None:
+                                    _register_auto_callee(u, ret_tgt, crt_kind, crt_kind)
+                                else:
+                                    snm = f"sub_{ret_tgt:x}"
+                                    _register_auto_callee(u, ret_tgt, snm, snm)
                 if ret_tgt in iat_stub_to_name:
                     try:
                         cont_va = struct.unpack("<Q", bytes(u.mem_read(cur_sp + 8, 8)))[0]
@@ -514,6 +590,7 @@ def _trace_with_dispatch_snaps(
         error=err_msg,
         termination_kind=termination_kind,
         stopped_va=(final_rip if termination_kind == "stop_va" else None),
+        discovered_callees=discovered_callees,
     )
 
 
@@ -925,6 +1002,9 @@ class _VIPSuperBlock:
     header_key_bits: int = 64
     header_vip_reg: str = ""
     header_key_reg: Optional[str] = None
+    # Parallel to `step_traces`: internal fused VIP dispatch offsets ->
+    # `(vip_reg, expected_vip_va, key_reg, expected_key, key_bits)` for K02 soundness!
+    internal_vip_guards: List[Dict[int, Tuple[str, int, Optional[str], Optional[int], int]]] = field(default_factory=list)
 
 
 def _compute_cfg_natural_loops(
@@ -1176,20 +1256,24 @@ def _partition_traces_into_vip_cfg(
         )
         super_blocks[h] = sb
 
-    # Collect fused trace segments (and exact header rolling-key values) for each super-block
-    header_keys: Dict[Any, Set[int]] = defaultdict(set)
-    header_keys_lo8: Dict[Any, Set[int]] = defaultdict(set)
+    # Collect fused trace segments (and exact header + internal rolling-key values) for each super-block
+    node_keys: Dict[Any, Set[int]] = defaultdict(set)
+    node_keys_lo8: Dict[Any, Set[int]] = defaultdict(set)
+    sb_raw_internal_offs: Dict[Any, List[List[Tuple[int, Any]]]] = defaultdict(list)
     for tr in traces:
         valid_dispatches = _dedup_valid_dispatches(tr)
+        for d_idx, dv in valid_dispatches:
+            dv_reg = _vip_node_reg(dv, default_vr)
+            dk_reg, _ = key_map.get(dv_reg, (None, 64))
+            if dk_reg is not None:
+                kv = tr.gpr_snaps[d_idx].get(dk_reg, 0)
+                node_keys[dv].add(kv)
+                node_keys_lo8[dv].add(kv & 0xFF)
         k = 0
         while k < len(valid_dispatches):
             s_idx, v = valid_dispatches[k]
             if v in super_blocks:
                 sb = super_blocks[v]
-                if sb.header_key_reg is not None:
-                    kv = tr.gpr_snaps[s_idx].get(sb.header_key_reg, 0)
-                    header_keys[v].add(kv)
-                    header_keys_lo8[v].add(kv & 0xFF)
                 ch_len = len(sb.vip_chain)
                 if (
                     k + ch_len <= len(valid_dispatches)
@@ -1201,35 +1285,59 @@ def _partition_traces_into_vip_cfg(
                         continue
                     e_idx = valid_dispatches[k + ch_len][0] if not is_last_in_trace else len(tr.steps)
                     sb.step_traces.append(tr.steps[s_idx:e_idx])
+                    raw_offs = [
+                        (valid_dispatches[k + j][0] - s_idx, valid_dispatches[k + j][1])
+                        for j in range(1, ch_len)
+                    ]
+                    sb_raw_internal_offs[v].append(raw_offs)
                     k += ch_len
                     continue
             k += 1
 
     # Assign deterministic rolling-key constants per VM register group independently
+    node_det_keys: Dict[Any, Tuple[Optional[str], Optional[int], int]] = {}
     for vr in vip_regs_list:
         vr_sbs = [sb for sb in super_blocks.values() if sb.header_vip_reg == vr and sb.header_key_reg is not None]
         if not vr_sbs:
             continue
         k_reg, k_bits = key_map.get(vr, (None, 64))
+        vr_nodes = [nv for nv in all_vips if _vip_node_reg(nv, default_vr) == vr]
         use_lo8 = (k_bits == 8)
         if not use_lo8:
-            any_multi64 = any(len(header_keys.get(sb.header_vip, ())) > 1 for sb in vr_sbs)
-            all_det8 = all(len(header_keys_lo8.get(sb.header_vip, ())) <= 1 for sb in vr_sbs)
-            if any_multi64 and all_det8 and any(header_keys_lo8.get(sb.header_vip) for sb in vr_sbs):
+            any_multi64 = any(len(node_keys.get(nv, ())) > 1 for nv in vr_nodes)
+            all_det8 = all(len(node_keys_lo8.get(nv, ())) <= 1 for nv in vr_nodes)
+            if any_multi64 and all_det8 and any(node_keys_lo8.get(nv) for nv in vr_nodes):
                 use_lo8 = True
-        for sb in vr_sbs:
-            hv = sb.header_vip
+        for nv in vr_nodes:
             if use_lo8:
-                ks8 = header_keys_lo8.get(hv)
+                ks8 = node_keys_lo8.get(nv)
                 if ks8 and len(ks8) == 1:
-                    sb.header_key = next(iter(ks8))
-                    sb.header_key_bits = 8
+                    node_det_keys[nv] = (k_reg, next(iter(ks8)), 8)
             else:
-                ks = header_keys.get(hv)
+                ks = node_keys.get(nv)
                 if ks and len(ks) == 1:
                     kv = next(iter(ks))
-                    sb.header_key = kv
-                    sb.header_key_bits = 8 if 0 <= kv <= 0xFF else 64
+                    node_det_keys[nv] = (k_reg, kv, 8 if 0 <= kv <= 0xFF else 64)
+        for sb in vr_sbs:
+            det = node_det_keys.get(sb.header_vip)
+            if det is not None:
+                sb.header_key = det[1]
+                sb.header_key_bits = det[2]
+
+    # Populate exact per-trace internal VIP + rolling-key guard maps for fused chains
+    for hv, sb in super_blocks.items():
+        raw_list = sb_raw_internal_offs.get(hv, [])
+        for raw_offs in raw_list:
+            gmap: Dict[int, Tuple[str, int, Optional[str], Optional[int], int]] = {}
+            for rel_off, vk in raw_offs:
+                v_reg = _vip_node_reg(vk, default_vr)
+                v_va = _vip_node_va(vk)
+                det = node_det_keys.get(vk)
+                if det is not None:
+                    gmap[rel_off] = (v_reg, v_va, det[0], det[1], det[2])
+                else:
+                    gmap[rel_off] = (v_reg, v_va, None, None, 64)
+            sb.internal_vip_guards.append(gmap)
 
     # K08: Compute exact dominance-based CFG back-edges & natural loops, distinct from trace revisits!
     dom_back_edges, natural_loops = _compute_cfg_natural_loops(entry_vips, super_blocks)
@@ -1281,6 +1389,12 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         prologue_traces: Optional[Sequence[List[TraceStep]]] = None,
         entry_vips: Optional[Sequence[int]] = None,
         callee_summaries: Optional[Dict[str, Any]] = None,
+        chunk_steps: int = 0,
+        parallel_chunks: bool = True,
+        extra_ro_ranges: Sequence[Tuple[int, int]] = (),
+        extra_mem_blobs: Sequence[Tuple[int, bytes]] = (),
+        image_fp: Optional[str] = None,
+        chunk_workers_cap: int = 8,
     ):
         super().__init__(
             lifter,
@@ -1316,6 +1430,18 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         self.traces_partially_merged: int = 0
         self.traces_dropped_va_mismatch: int = 0
         self.merge_warnings: List[str] = []
+        self._min_sp: int = min_sp
+        self.chunk_steps: int = int(chunk_steps) if chunk_steps and chunk_steps > 0 else 0
+        self.parallel_chunks: bool = bool(parallel_chunks)
+        self._extra_ro_ranges: List[Tuple[int, int]] = list(extra_ro_ranges)
+        self._extra_mem_blobs: List[Tuple[int, bytes]] = list(extra_mem_blobs)
+        self._image_fp: Optional[str] = image_fp
+        self._chunk_workers_cap: int = max(1, int(chunk_workers_cap))
+        self._chunk_decls: Dict[str, str] = {}
+        self._chunk_globals: Dict[str, str] = {}
+        self._chunk_bodies: List[str] = []
+        self._chunk_run_seq: int = 0
+        self._has_chunk_state: bool = False
         # Determine active rolling-key width soundly: if detected as 8-bit or all observed
         # header keys fit in 8 bits (e.g. byte-wise `mov r8b, imm` rolling keys), guard and
         # seed ONLY the low 8 bits so arbitrary caller upper bits never trigger false bails
@@ -1566,6 +1692,231 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         self._block_const_regs.clear()
         return False
 
+    def _emit_internal_vip_guard(
+        self,
+        vip_reg: str,
+        expected_vip_va: int,
+        key_reg: Optional[str],
+        expected_key: Optional[int],
+        key_bits: int,
+        label_prefix: str,
+    ) -> None:
+        """Emit an inline K02-sound VIP (+ rolling-key) guard inside a fused straight-line super-block."""
+        cur_v, _ = self._read_reg(vip_reg)
+        vc = self.t()
+        self.emit_line(f"  {vc} = icmp eq i64 {cur_v}, {expected_vip_va}")
+        cond_v = vc
+        if key_reg and expected_key is not None:
+            cur_k, _ = self._read_reg(key_reg)
+            kc = self._emit_key_match(cur_k, expected_key, key_bits=key_bits)
+            comb = self.t()
+            self.emit_line(f"  {comb} = and i1 {vc}, {kc}")
+            cond_v = comb
+        self._guard_seq += 1
+        cont_lbl = f"{label_prefix}_vg_{self._guard_seq}"
+        self.emit_line(f"  br i1 {cond_v}, label %{cont_lbl}, label %vip_bail")
+        self.emit_line(f"{cont_lbl}:")
+        self._block_const_regs.clear()
+        self._write_reg(vip_reg, str(expected_vip_va), 64)
+        if key_reg and expected_key is not None:
+            self._seed_header_key(expected_key, key_reg=key_reg, key_bits=key_bits)
+
+    def _emit_chunked_linear_run(
+        self,
+        steps_run: Sequence[TraceStep],
+        guards_run: Dict[int, Tuple[str, int, Optional[str], Optional[int], int]],
+        label_prefix: str,
+        context: str,
+    ) -> None:
+        """
+        Hierarchically pre-optimize a giant linear step run (`len(steps_run) > chunk_steps`)
+        into 4,000-step chunks using `_optimize_one_chunk` + single-flight `_CHUNK_OPT_CACHE`,
+        tree-merge groups of 5 into one `define internal i1 @__vip_run_<id>(...) alwaysinline`,
+        and emit a compact pack -> call -> unpack -> bail-check sequence in `@<func_name>`.
+        """
+        self._chunk_run_seq += 1
+        rid = self._chunk_run_seq
+        cs = self.chunk_steps
+        slices = [steps_run[i : i + cs] for i in range(0, len(steps_run), cs)]
+        num_chunks = len(slices)
+        scratch_param_names = [sname for _, _, sname, _ in self.scratch_regions]
+        raw_chunks: List[Tuple[str, str]] = []
+        gid_cursor = rid * 1_000_000 + 1
+
+        for idx, sl in enumerate(slices):
+            base_off = idx * cs
+            sl_guards = (
+                {pos - base_off: g for pos, g in guards_run.items() if base_off <= pos < base_off + len(sl)}
+                if guards_run
+                else None
+            )
+            cname = f"__vip_r{rid}_c{idx}"
+            em_c = _ConcolicTraceEmitter(
+                self.lifter,
+                func_name=cname,
+                entry_va=self.entry_va,
+                root=None,
+                all_nodes=[],
+                entry_sp=self.entry_sp,
+                min_sp=self._min_sp,
+                vm_scratch_ranges=[(lo, hi) for lo, hi, _, _ in self.scratch_regions],
+                strict_jcc_guards=self.strict_dispatch_guards,
+                guard_bail_ret=-1,
+                bail_marker_call=self.bail_marker_call,
+                emit_ind_jmp_anchors=False,
+                callee_summaries=self.callee_summaries,
+            )
+            cll = em_c.emit_chunk_module(
+                cname,
+                sl,
+                is_last_chunk=False,
+                gid_base=gid_cursor,
+                internal_vip_guards=sl_guards,
+                vip_bail_only=True,
+            )
+            gid_cursor += len(sl) + 1
+            raw_chunks.append((cname, cll))
+            self.unsupported.extend(em_c.unsupported)
+            self.unsupported_records.extend(em_c.unsupported_records)
+            self.unguarded_jccs += em_c.unguarded_jccs
+            self.unguarded_jcc_vas.extend(em_c.unguarded_jcc_vas)
+
+        has_guards = bool(self.strict_dispatch_guards or guards_run)
+        chunk_ret_ty = "i1" if has_guards else "void"
+        if self._image_fp is None:
+            self._image_fp = _image_content_fingerprint(self.lifter.image)
+        img_fp = self._image_fp
+
+        def _opt_pair(pair: Tuple[str, str]) -> Tuple[str, str]:
+            cname, cll = pair
+            return cname, _optimize_one_chunk(
+                cll,
+                self.lifter.image,
+                self._extra_ro_ranges,
+                self._extra_mem_blobs,
+                self.scratch_va_ranges,
+                image_fp=img_fp,
+            )
+
+        if self.parallel_chunks and num_chunks > 1:
+            with ThreadPoolExecutor(max_workers=min(self._chunk_workers_cap, num_chunks)) as ex:
+                cur_pairs = list(ex.map(_opt_pair, raw_chunks))
+        else:
+            cur_pairs = [_opt_pair(p) for p in raw_chunks]
+
+        def _stitch_group(group_name: str, child_pairs: Sequence[Tuple[str, str]]) -> Tuple[str, str]:
+            decls: Dict[str, str] = {}
+            globs: Dict[str, str] = {}
+            bodies: List[str] = []
+            for cname, cll in child_pairs:
+                d, g, b = _extract_optimized_chunk_parts(cll, cname, ret_ty=chunk_ret_ty)
+                decls.update(d)
+                globs.update(g)
+                bodies.append(b)
+            params_def = ["ptr noalias %st_regs", "ptr noalias %st_flags", "ptr noalias %st_xmms", "ptr %stack"]
+            params_call = ["ptr %st_regs", "ptr %st_flags", "ptr %st_xmms", "ptr %stack"]
+            for sname in scratch_param_names:
+                params_def.append(f"ptr {sname}")
+                params_call.append(f"ptr {sname}")
+            hdr = [
+                f'; ModuleID = "artex_vip_group:{group_name}"',
+                'target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"',
+                'target triple = "x86_64-pc-windows-msvc"' if self.lifter.abi == "win64" else 'target triple = "x86_64-unknown-linux-gnu"',
+                "",
+            ]
+            hdr.extend(sorted(decls.values()))
+            hdr.extend(sorted(globs.values()))
+            hdr.append("")
+            hdr.extend(bodies)
+            hdr.append("")
+            hdr.append(f"define {chunk_ret_ty} @{group_name}({', '.join(params_def)}) {{")
+            hdr.append("entry:")
+            for ci, (cname, _) in enumerate(child_pairs):
+                if has_guards:
+                    hdr.append(f"  %b_{ci} = call i1 @{cname}({', '.join(params_call)})")
+                    hdr.append(f"  br i1 %b_{ci}, label %g_bail, label %g_ok_{ci}")
+                    hdr.append(f"g_ok_{ci}:")
+                else:
+                    hdr.append(f"  call void @{cname}({', '.join(params_call)})")
+            if has_guards:
+                hdr.append("  ret i1 false")
+                hdr.append("g_bail:")
+                hdr.append("  ret i1 true")
+            else:
+                hdr.append("  ret void")
+            hdr.append("}")
+            return group_name, "\n".join(hdr) + "\n"
+
+        # Tree-reduce groups of 5 down to ONE optimized `alwaysinline` helper function
+        lvl = 0
+        while len(cur_pairs) > 1:
+            lvl += 1
+            groups_in = [
+                _stitch_group(f"__vip_r{rid}_l{lvl}_g{gi}", cur_pairs[i : i + 5])
+                for gi, i in enumerate(range(0, len(cur_pairs), 5))
+            ]
+            if self.parallel_chunks and len(groups_in) > 1:
+                with ThreadPoolExecutor(max_workers=min(self._chunk_workers_cap, len(groups_in))) as ex:
+                    cur_pairs = list(ex.map(_opt_pair, groups_in))
+            else:
+                cur_pairs = [_opt_pair(g) for g in groups_in]
+
+        final_name, final_ll = cur_pairs[0]
+        d_f, g_f, b_f = _extract_optimized_chunk_parts(final_ll, final_name, ret_ty=chunk_ret_ty)
+        self._chunk_decls.update(d_f)
+        self._chunk_globals.update(g_f)
+        self._chunk_bodies.append(b_f)
+
+        # Pack local `%reg_*` / `%fl_*` / `%reg_xmm*` into `%st_regs` / `%st_flags` / `%st_xmms`
+        for idx, g in enumerate(ALL_GPRS):
+            p, v = self.t(), self.t()
+            self.emit_line(f"  {v} = load i64, ptr %reg_{g}")
+            self.emit_line(f"  {p} = getelementptr inbounds i64, ptr %st_regs, i64 {idx}")
+            self.emit_line(f"  store i64 {v}, ptr {p}, align 8")
+        for idx, fl in enumerate(FLAGS_ORDER):
+            p, v, z = self.t(), self.t(), self.t()
+            self.emit_line(f"  {v} = load i1, ptr %fl_{fl}")
+            self.emit_line(f"  {z} = zext i1 {v} to i8")
+            self.emit_line(f"  {p} = getelementptr inbounds i8, ptr %st_flags, i64 {idx}")
+            self.emit_line(f"  store i8 {z}, ptr {p}, align 1")
+        for xi in range(16):
+            p, v = self.t(), self.t()
+            self.emit_line(f"  {v} = load i128, ptr %reg_xmm{xi}")
+            self.emit_line(f"  {p} = getelementptr inbounds i128, ptr %st_xmms, i64 {xi}")
+            self.emit_line(f"  store i128 {v}, ptr {p}, align 16")
+
+        c_args = ["ptr %st_regs", "ptr %st_flags", "ptr %st_xmms", "ptr %stack"]
+        for sname in scratch_param_names:
+            c_args.append(f"ptr {sname}")
+        if has_guards:
+            bv = self.t()
+            self._guard_seq += 1
+            cont_lbl = f"{label_prefix}_ck_{self._guard_seq}"
+            self.emit_line(f"  {bv} = call i1 @{final_name}({', '.join(c_args)})")
+            self.emit_line(f"  br i1 {bv}, label %vip_bail, label %{cont_lbl}")
+            self.emit_line(f"{cont_lbl}:")
+        else:
+            self.emit_line(f"  call void @{final_name}({', '.join(c_args)})")
+
+        # Unpack updated architectural state back into local allocas
+        for idx, g in enumerate(ALL_GPRS):
+            p, v = self.t(), self.t()
+            self.emit_line(f"  {p} = getelementptr inbounds i64, ptr %st_regs, i64 {idx}")
+            self.emit_line(f"  {v} = load i64, ptr {p}, align 8")
+            self.emit_line(f"  store i64 {v}, ptr %reg_{g}")
+        for idx, fl in enumerate(FLAGS_ORDER):
+            p, v, b = self.t(), self.t(), self.t()
+            self.emit_line(f"  {p} = getelementptr inbounds i8, ptr %st_flags, i64 {idx}")
+            self.emit_line(f"  {v} = load i8, ptr {p}, align 1")
+            self.emit_line(f"  {b} = trunc i8 {v} to i1")
+            self.emit_line(f"  store i1 {b}, ptr %fl_{fl}")
+        for xi in range(16):
+            p, v = self.t(), self.t()
+            self.emit_line(f"  {p} = getelementptr inbounds i128, ptr %st_xmms, i64 {xi}")
+            self.emit_line(f"  {v} = load i128, ptr {p}, align 16")
+            self.emit_line(f"  store i128 {v}, ptr %reg_xmm{xi}")
+        self._block_const_regs.clear()
+
     def _emit_step_tree_region(
         self,
         step_traces: Sequence[List[TraceStep]],
@@ -1575,11 +1926,13 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         *,
         can_return_at_leaf: bool = False,
         context: str = "",
+        internal_vip_guards: Optional[Sequence[Dict[int, Tuple[str, int, Optional[str], Optional[int], int]]]] = None,
     ) -> None:
         """
         K05 & K10 unified trace-region emitter shared identically by prologue,
         straight-line VIP blocks, AND multi-branch micro-trace-tree VIP blocks so
-        merging, native Jcc branching, single-sided Jcc bail guards, and
+        merging, native Jcc branching, single-sided Jcc bail guards, internal fused
+        VIP guards (K02), chunked pre-optimization (> `chunk_steps`), and
         unsupported-instruction recording behave 100% uniformly everywhere!
         """
         micro_root, n_splits, split_ids = self._build_micro_trace_tree(step_traces, context=context)
@@ -1587,16 +1940,51 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
             finish_fn()
             return
 
+        # Build node_id -> internal VIP guard mapping from `internal_vip_guards` (when guarded fusion active)
+        node_guards: Dict[int, Tuple[str, int, Optional[str], Optional[int], int]] = {}
+        if self.strict_dispatch_guards and internal_vip_guards:
+            for ti, tr_steps in enumerate(step_traces):
+                if ti >= len(internal_vip_guards) or not internal_vip_guards[ti]:
+                    continue
+                gmap = internal_vip_guards[ti]
+                cur_n: Optional[_TraceNode] = micro_root
+                idx = 0
+                while cur_n is not None and idx < len(tr_steps):
+                    if cur_n.step.va != tr_steps[idx].va:
+                        break
+                    if idx in gmap and cur_n.id not in node_guards:
+                        node_guards[cur_n.id] = gmap[idx]
+                    if cur_n.id in split_ids:
+                        st_j = tr_steps[idx].jcc_taken
+                        cur_n = cur_n.taken_node if st_j else cur_n.not_taken_node
+                    else:
+                        cur_n = cur_n.next_node
+                    idx += 1
+
         if n_splits == 0:
             self._unsupported_context = f"{context}:linear"
-            cur: Optional[_TraceNode] = micro_root
+            lin_nodes: List[_TraceNode] = []
+            cur_l: Optional[_TraceNode] = micro_root
+            while cur_l is not None:
+                lin_nodes.append(cur_l)
+                cur_l = cur_l.next_node
+
+            if self.chunk_steps > 0 and self._has_chunk_state and len(lin_nodes) > self.chunk_steps:
+                lin_steps = [nd.step for nd in lin_nodes]
+                lin_guards = {i: node_guards[nd.id] for i, nd in enumerate(lin_nodes) if nd.id in node_guards}
+                self._emit_chunked_linear_run(lin_steps, lin_guards, label_prefix, context)
+                finish_fn()
+                return
+
             returned = False
-            while cur is not None:
+            for idx_n, cur in enumerate(lin_nodes):
+                if cur.id in node_guards:
+                    vr, eva, kr, ek, kb = node_guards[cur.id]
+                    self._emit_internal_vip_guard(vr, eva, kr, ek, kb, label_prefix)
                 step = cur.step
                 ins = self._disasm_step(step)
                 if ins is None:
                     self._record_unsupported(step.va, "undisasm", step.raw.hex())
-                    cur = cur.next_node
                     continue
                 mn = ins.mnemonic.lower()
                 if mn in JCC_MAP:
@@ -1607,24 +1995,21 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
                         else 0
                     )
                     if tgt_va == fall_va:
-                        cur = cur.next_node
                         continue
                     if self._emit_single_sided_jcc_guard(step, mn, label_prefix):
                         returned = True
                         break
-                    cur = cur.next_node
                     continue
                 st = self._emit_step_body(
                     step,
                     ins,
                     arg_regs,
-                    is_final_step=(can_return_at_leaf and cur.next_node is None),
+                    is_final_step=(can_return_at_leaf and idx_n == len(lin_nodes) - 1),
                     chunk_mode=False,
                 )
                 if st == "return":
                     returned = True
                     break
-                cur = cur.next_node
             if not returned:
                 finish_fn()
             return
@@ -1641,60 +2026,81 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
             emitted_n.add(hd.id)
             self._block_const_regs.clear()
             self.emit_line(f"{label_prefix}_n_{hd.id}:")
+
+            # Collect straight-line prefix up to the first `split_ids` Jcc node (or end)
+            seg_nodes: List[_TraceNode] = []
             cur = hd
+            split_node: Optional[_TraceNode] = None
+            while cur is not None:
+                if cur.id in split_ids:
+                    split_node = cur
+                    break
+                seg_nodes.append(cur)
+                cur = cur.next_node
+
             returned = False
             branched = False
-            while cur is not None:
-                step = cur.step
-                ins = self._disasm_step(step)
-                if ins is None:
-                    self._record_unsupported(step.va, "undisasm", step.raw.hex())
-                    cur = cur.next_node
-                    continue
-                mn = ins.mnemonic.lower()
-                if mn in JCC_MAP:
-                    fall_va = step.va + step.size
-                    tgt_va = (
-                        int(ins.operands[0].imm) & 0xFFFFFFFFFFFFFFFF
-                        if ins.operands and ins.operands[0].type == cs_x86.X86_OP_IMM
-                        else 0
-                    )
-                    if tgt_va == fall_va:
-                        cur = cur.next_node
+            if self.chunk_steps > 0 and self._has_chunk_state and len(seg_nodes) > self.chunk_steps:
+                seg_steps = [nd.step for nd in seg_nodes]
+                seg_guards = {i: node_guards[nd.id] for i, nd in enumerate(seg_nodes) if nd.id in node_guards}
+                self._emit_chunked_linear_run(seg_steps, seg_guards, f"{label_prefix}_n{hd.id}", context)
+            else:
+                for idx_s, sn in enumerate(seg_nodes):
+                    if sn.id in node_guards:
+                        vr, eva, kr, ek, kb = node_guards[sn.id]
+                        self._emit_internal_vip_guard(vr, eva, kr, ek, kb, label_prefix)
+                    step = sn.step
+                    ins = self._disasm_step(step)
+                    if ins is None:
+                        self._record_unsupported(step.va, "undisasm", step.raw.hex())
                         continue
-                    if cur.id in split_ids:
-                        cond = self._eval_cc(JCC_MAP[mn])
-                        if cur.taken_node is not None:
-                            t_lbl = f"{label_prefix}_n_{cur.taken_node.id}"
-                            work_n.append(cur.taken_node)
-                        else:
-                            t_lbl = f"{label_prefix}_fin_t_{cur.id}"
-                            empty_fin_lbls.append(t_lbl)
-                        if cur.not_taken_node is not None:
-                            nt_lbl = f"{label_prefix}_n_{cur.not_taken_node.id}"
-                            work_n.append(cur.not_taken_node)
-                        else:
-                            nt_lbl = f"{label_prefix}_fin_f_{cur.id}"
-                            empty_fin_lbls.append(nt_lbl)
-                        self.emit_line(f"  br i1 {cond}, label %{t_lbl}, label %{nt_lbl}")
-                        branched = True
-                        break
-                    if self._emit_single_sided_jcc_guard(step, mn, label_prefix):
+                    mn = ins.mnemonic.lower()
+                    if mn in JCC_MAP:
+                        fall_va = step.va + step.size
+                        tgt_va = (
+                            int(ins.operands[0].imm) & 0xFFFFFFFFFFFFFFFF
+                            if ins.operands and ins.operands[0].type == cs_x86.X86_OP_IMM
+                            else 0
+                        )
+                        if tgt_va == fall_va:
+                            continue
+                        if self._emit_single_sided_jcc_guard(step, mn, label_prefix):
+                            returned = True
+                            break
+                        continue
+                    st = self._emit_step_body(
+                        step,
+                        ins,
+                        arg_regs,
+                        is_final_step=(can_return_at_leaf and split_node is None and idx_s == len(seg_nodes) - 1),
+                        chunk_mode=False,
+                    )
+                    if st == "return":
                         returned = True
                         break
-                    cur = cur.next_node
-                    continue
-                st = self._emit_step_body(
-                    step,
-                    ins,
-                    arg_regs,
-                    is_final_step=(can_return_at_leaf and cur.next_node is None),
-                    chunk_mode=False,
-                )
-                if st == "return":
-                    returned = True
-                    break
-                cur = cur.next_node
+
+            if not returned and split_node is not None:
+                if split_node.id in node_guards:
+                    vr, eva, kr, ek, kb = node_guards[split_node.id]
+                    self._emit_internal_vip_guard(vr, eva, kr, ek, kb, label_prefix)
+                s_ins = self._disasm_step(split_node.step)
+                s_mn = s_ins.mnemonic.lower() if s_ins is not None else ""
+                if s_mn in JCC_MAP:
+                    cond = self._eval_cc(JCC_MAP[s_mn])
+                    if split_node.taken_node is not None:
+                        t_lbl = f"{label_prefix}_n_{split_node.taken_node.id}"
+                        work_n.append(split_node.taken_node)
+                    else:
+                        t_lbl = f"{label_prefix}_fin_t_{split_node.id}"
+                        empty_fin_lbls.append(t_lbl)
+                    if split_node.not_taken_node is not None:
+                        nt_lbl = f"{label_prefix}_n_{split_node.not_taken_node.id}"
+                        work_n.append(split_node.not_taken_node)
+                    else:
+                        nt_lbl = f"{label_prefix}_fin_f_{split_node.id}"
+                        empty_fin_lbls.append(nt_lbl)
+                    self.emit_line(f"  br i1 {cond}, label %{t_lbl}, label %{nt_lbl}")
+                    branched = True
             if not returned and not branched:
                 finish_fn()
 
@@ -1706,6 +2112,17 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
     def emit_vip_cfg_module(self) -> str:
         arg_regs = self._abi_arg_regs()
         params = self._entry_signature()
+        self._has_chunk_state = bool(
+            self.chunk_steps > 0
+            and (
+                any(len(pt) > self.chunk_steps for pt in self.prologue_traces)
+                or any(
+                    len(st) > self.chunk_steps
+                    for sb in self.super_blocks.values()
+                    for st in sb.step_traces
+                )
+            )
+        )
         self.emit_line(f"define i64 @{self.func_name}({params}) {{")
         self.emit_line("entry:")
 
@@ -1718,6 +2135,11 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
         for xi in range(16):
             self.emit_line(f"  %reg_xmm{xi} = alloca i128, align 16")
             self.emit_line(f"  store i128 0, ptr %reg_xmm{xi}")
+
+        if self._has_chunk_state:
+            self.emit_line("  %st_regs = alloca [16 x i64], align 16")
+            self.emit_line("  %st_flags = alloca [5 x i8], align 8")
+            self.emit_line("  %st_xmms = alloca [16 x i128], align 16")
 
         self.emit_line(f"  %stack = alloca [{self.stack_size} x i8], align 64")
         self._intrinsic("declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)")
@@ -1775,18 +2197,49 @@ class _VIPCFGEmitter(_ConcolicTraceEmitter):
                 finish_fn=lambda _sb=sb: self._emit_vip_dispatch_terminator(_sb),
                 can_return_at_leaf=(sb.returns and not sb.truncated and not sb.succ_vips),
                 context=lbl_name,
+                internal_vip_guards=sb.internal_vip_guards,
             )
             self.emit_line("")
 
         self.emit_line("vip_bail:")
         if self.bail_marker_call:
-            self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+            self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
             self.emit_line("  %__vip_bail_v = call i64 @__artex_vm_bail(i32 -1, i64 0, i64 0)")
             self.emit_line("  ret i64 %__vip_bail_v")
         else:
             self.emit_line("  ret i64 -1")
         self.emit_line("}")
-        return "\n".join(self._build_module_header() + self.lines) + "\n"
+
+        hdr = self._build_module_header()
+        if not self._chunk_bodies:
+            return "\n".join(hdr + self.lines) + "\n"
+
+        # Deduplicate chunk declarations and globals cleanly against the main module header
+        seen_decl_syms: Set[str] = set()
+        seen_glob_names: Set[str] = set()
+        for ln in hdr:
+            s = ln.strip()
+            if s.startswith("declare "):
+                m = _DECL_SYM_RE.search(s)
+                if m:
+                    seen_decl_syms.add(m.group(1))
+            else:
+                mg = _GLOBAL_DEF_RE.match(s)
+                if mg:
+                    seen_glob_names.add(mg.group(1))
+
+        extra_hdr: List[str] = []
+        for sym, dline in sorted(self._chunk_decls.items()):
+            if sym not in seen_decl_syms and sym != self.func_name and not sym.startswith("__vip_"):
+                seen_decl_syms.add(sym)
+                extra_hdr.append(dline)
+        for gname, gline in sorted(self._chunk_globals.items()):
+            if gname not in seen_glob_names:
+                seen_glob_names.add(gname)
+                extra_hdr.append(gline)
+        if extra_hdr:
+            extra_hdr.append("")
+        return "\n".join(hdr + extra_hdr + self._chunk_bodies + [""] + self.lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -1838,6 +2291,9 @@ class VIPCFGLifter:
         strict_dispatch_guards: bool = True,
         bail_marker_call: bool = True,
         stop_vas: Optional[Iterable[int]] = None,
+        chunk_steps: int = 4000,
+        parallel_chunks: bool = True,
+        fuse_straight_line: Optional[bool] = None,
     ) -> VIPCFGLiftResult:
         if not seeds:
             raise ValueError("lift_vip_cfg requires at least one concrete TestVector seed")
@@ -1911,6 +2367,14 @@ class VIPCFGLifter:
                 eff_key_reg, eff_key_bits = detect_rolling_key_register_with_width(traces, eff_vip_regs[0], ro_all)
             rolling_keys_by_vip[eff_vip_regs[0]] = (eff_key_reg, eff_key_bits)
 
+        max_tr_steps = max((len(tr.steps) for tr in traces), default=0)
+        eff_fuse = (
+            bool(fuse_straight_line)
+            if fuse_straight_line is not None
+            else ((not strict_dispatch_guards) or (optimize and chunk_steps > 0 and max_tr_steps > chunk_steps))
+        )
+        eff_chunk_steps = chunk_steps if (optimize and chunk_steps > 0 and max_tr_steps > chunk_steps) else 0
+
         (
             prologue_traces,
             entry_vips,
@@ -1924,7 +2388,7 @@ class VIPCFGLifter:
             eff_vip_regs if is_multi_vip else eff_vip_regs[0],
             ro_all,
             rolling_key_reg=(None if is_multi_vip else eff_key_reg),
-            fuse_straight_line=(not strict_dispatch_guards),
+            fuse_straight_line=eff_fuse,
             rolling_key_bits=eff_key_bits,
             rolling_keys_by_vip=(rolling_keys_by_vip if is_multi_vip else None),
         )
@@ -1937,7 +2401,8 @@ class VIPCFGLifter:
         )
 
         entry_sp = traces[0].steps[0].sp
-        min_sp = min(st.sp for tr in traces for st in tr.steps)
+        valid_sps = [st.sp for tr in traces for st in tr.steps if DEFAULT_STACK_BASE <= st.sp <= entry_sp]
+        min_sp = min(valid_sps) if valid_sps else entry_sp
         base_lifter = CFGLifter(self.image, abi=self.abi, external_calls=self.external_calls,
                                 entry_arg_count=max(len(tv.args) for tv in seeds))
         em = _VIPCFGEmitter(
@@ -1956,6 +2421,11 @@ class VIPCFGLifter:
             strict_dispatch_guards=strict_dispatch_guards,
             bail_marker_call=bail_marker_call,
             callee_summaries=self.callee_summaries,
+            chunk_steps=eff_chunk_steps,
+            parallel_chunks=parallel_chunks,
+            extra_ro_ranges=extra_ro_ranges,
+            extra_mem_blobs=extra_mem_blobs,
+            image_fp=(_image_content_fingerprint(self.image) if eff_chunk_steps > 0 else None),
         )
         raw_ll = em.emit_vip_cfg_module()
 
@@ -1990,6 +2460,10 @@ class VIPCFGLifter:
             if len(sb.succ_vips) > 1
         ]
         uniq_vips = sum(len(sb.vip_chain) for sb in super_blocks.values())
+        all_discovered_callees: Dict[int, str] = {}
+        for tr in traces:
+            all_discovered_callees.update(tr.discovered_callees)
+
         return VIPCFGLiftResult(
             func_name=func_name,
             entry_va=entry_va,
@@ -2026,4 +2500,5 @@ class VIPCFGLifter:
             stopped_at_stop_vas=sorted({tr.stopped_va for tr in traces if tr.stopped_va is not None}),
             vip_regs=list(eff_vip_regs),
             rolling_key_regs_by_vip=dict(rolling_keys_by_vip),
+            discovered_callees=all_discovered_callees,
         )

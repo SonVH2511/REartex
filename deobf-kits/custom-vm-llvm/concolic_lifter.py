@@ -1947,7 +1947,7 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
                                 rv, _ = self._read_reg("rax")
                                 self.emit_line(f"  ret i64 {rv}")
                             else:
-                                self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+                                self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
                                 tb = self.t()
                                 self.emit_line(f"  {tb} = call i64 @__artex_vm_bail(i32 -2, i64 {step.va}, i64 {step.next_va})")
                                 self.emit_line(f"  ret i64 {tb}")
@@ -1990,7 +1990,7 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
                             rv, _ = self._read_reg("rax")
                             self.emit_line(f"  ret i64 {rv}")
                         else:
-                            self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+                            self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
                             tb = self.t()
                             self.emit_line(f"  {tb} = call i64 @__artex_vm_bail(i32 -2, i64 {step.va}, i64 {step.next_va})")
                             self.emit_line(f"  ret i64 {tb}")
@@ -2011,7 +2011,7 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
                         rv, _ = self._read_reg("rax")
                         self.emit_line(f"  ret i64 {rv}")
                     else:
-                        self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+                        self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
                         tb = self.t()
                         self.emit_line(f"  {tb} = call i64 @__artex_vm_bail(i32 -2, i64 {step.va}, i64 {step.next_va})")
                         self.emit_line(f"  ret i64 {tb}")
@@ -2022,7 +2022,7 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
             self.emit_line("")
 
         if side_exit_blocks:
-            self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+            self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
             for se_lbl, gid, tva, uva in side_exit_blocks:
                 self.emit_line(f"{se_lbl}:")
                 self.emit_line(f"  %__jcc_bail_{gid} = call i64 @__artex_vm_bail(i32 {gid}, i64 {tva}, i64 {uva})")
@@ -2040,20 +2040,25 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
         chunk_steps: Sequence[TraceStep],
         is_last_chunk: bool,
         gid_base: int = 1,
+        internal_vip_guards: Optional[Dict[int, Tuple[str, int, Optional[str], Optional[int], int]]] = None,
+        vip_bail_only: bool = False,
     ) -> str:
         """
         Emit one standalone linear chunk function `@chunk_k(ptr %st_regs, ptr %st_flags,
         ptr %st_xmms, ptr %stack, ptr %vm_scratch_0, ...)` for parallel chunk optimization.
-        When `self.strict_jcc_guards=True`, returns `i1` (`true` on guarded Jcc side-exit bail,
-        `false` on normal completion) so chunked lifting has 100% identical branch soundness to
-        single-module lifting (K06).
+        When `self.strict_jcc_guards=True` or `internal_vip_guards` is non-empty, returns
+        `i1` (`true` on guarded Jcc/VIP side-exit bail, `false` on normal completion) so
+        chunked lifting has 100% identical branch soundness to single-module lifting (K02/K06).
+        When `vip_bail_only=True`, guarded side-exits return `i1 true` directly so the
+        caller's single `%vip_bail` block owns `@__artex_vm_bail`.
         """
         arg_regs = self._abi_arg_regs()
         params = ["ptr noalias %st_regs", "ptr noalias %st_flags", "ptr noalias %st_xmms", "ptr %stack"]
         for _, _, sname, _ in self.scratch_regions:
             params.append(f"ptr {sname}")
 
-        ret_ty = "i1" if self.strict_jcc_guards else "void"
+        has_guards = bool(self.strict_jcc_guards or internal_vip_guards)
+        ret_ty = "i1" if has_guards else "void"
         self.emit_line(f"define {ret_ty} @{chunk_name}({', '.join(params)}) {{")
         self.emit_line("entry:")
 
@@ -2081,7 +2086,42 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
         self._block_const_regs.clear()
         n = len(chunk_steps)
         chunk_bails: List[Tuple[str, int, int, int]] = []
+        vip_bail_needed = False
         for i, step in enumerate(chunk_steps):
+            if internal_vip_guards and i in internal_vip_guards:
+                vr, exp_va, kr, exp_k, kbits = internal_vip_guards[i]
+                cur_v, _ = self._read_reg(vr)
+                vc = self.t()
+                self.emit_line(f"  {vc} = icmp eq i64 {cur_v}, {exp_va}")
+                cond_v = vc
+                if kr and exp_k is not None:
+                    cur_k, _ = self._read_reg(kr)
+                    kc = self.t()
+                    if kbits == 8:
+                        lo = self.t()
+                        self.emit_line(f"  {lo} = trunc i64 {cur_k} to i8")
+                        self.emit_line(f"  {kc} = icmp eq i8 {lo}, {exp_k & 0xFF}")
+                    else:
+                        self.emit_line(f"  {kc} = icmp eq i64 {cur_k}, {exp_k}")
+                    comb = self.t()
+                    self.emit_line(f"  {comb} = and i1 {vc}, {kc}")
+                    cond_v = comb
+                c_lbl = f"ck_vcont_{i}"
+                vip_bail_needed = True
+                self.emit_line(f"  br i1 {cond_v}, label %{c_lbl}, label %ck_vip_bail")
+                self.emit_line(f"{c_lbl}:")
+                self._block_const_regs.clear()
+                self._write_reg(vr, str(exp_va), 64)
+                if kr and exp_k is not None:
+                    if kbits == 8:
+                        ck2, _ = self._read_reg(kr)
+                        hi2, cmb2 = self.t(), self.t()
+                        self.emit_line(f"  {hi2} = and i64 {ck2}, -256")
+                        self.emit_line(f"  {cmb2} = or i64 {hi2}, {exp_k & 0xFF}")
+                        self._write_reg(kr, cmb2, 64)
+                    else:
+                        self._write_reg(kr, str(exp_k), 64)
+
             ins = self._disasm_step(step)
             if ins is None:
                 self._record_unsupported(step.va, "undisasm", step.raw.hex(), context=f"chunk:{chunk_name}")
@@ -2104,9 +2144,13 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
                     gid = gid_base + i
                     self.jcc_guards_emitted += 1
                     self.jcc_guard_branches.append((taken_va, untaken_va))
-                    b_lbl = f"ck_bail_{i}"
                     c_lbl = f"ck_cont_{i}"
-                    chunk_bails.append((b_lbl, gid, taken_va, untaken_va))
+                    if vip_bail_only:
+                        vip_bail_needed = True
+                        b_lbl = "ck_vip_bail"
+                    else:
+                        b_lbl = f"ck_bail_{i}"
+                        chunk_bails.append((b_lbl, gid, taken_va, untaken_va))
                     if step.jcc_taken:
                         self.emit_line(f"  br i1 {cond}, label %{c_lbl}, label %{b_lbl}")
                     else:
@@ -2146,10 +2190,13 @@ class _ConcolicTraceEmitter(_LLVMEmitter):
             self.emit_line(f"  {p} = getelementptr inbounds i128, ptr %st_xmms, i64 {xi}")
             self.emit_line(f"  store i128 {v}, ptr {p}, align 16")
 
-        if self.strict_jcc_guards:
+        if has_guards:
             self.emit_line("  ret i1 false")
+            if vip_bail_needed:
+                self.emit_line("ck_vip_bail:")
+                self.emit_line("  ret i1 true")
             if chunk_bails and self.bail_marker_call:
-                self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold")
+                self._intrinsic("declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)")
             for b_lbl, gid, tva, uva in chunk_bails:
                 self.emit_line(f"{b_lbl}:")
                 if self.bail_marker_call:
@@ -2234,6 +2281,8 @@ def _extract_optimized_chunk_parts(
             if m:
                 if m.group(1) == "__artex_ind_jmp":
                     declares[m.group(1)] = "declare void @__artex_ind_jmp(i64, i64) memory(inaccessiblemem: write)"
+                elif m.group(1) == "__artex_vm_bail":
+                    declares[m.group(1)] = "declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)"
                 elif has_inacc_r and "memory(" not in clean_d:
                     declares[m.group(1)] = clean_d + " memory(inaccessiblemem: read)"
                 else:
@@ -3276,7 +3325,7 @@ class ConcolicLifter:
             main_lines.append("  %ret_val = load i64, ptr %st_regs, align 8")
             main_lines.append("  ret i64 %ret_val")
         else:
-            all_decls["__artex_vm_bail"] = "declare i64 @__artex_vm_bail(i32, i64, i64) cold"
+            all_decls["__artex_vm_bail"] = "declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)"
             last_va = steps[-1].va if steps else 0
             last_nxt = steps[-1].next_va if steps else 0
             main_lines.append(f"  %ret_trunc = call i64 @__artex_vm_bail(i32 -2, i64 {last_va}, i64 {last_nxt})")

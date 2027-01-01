@@ -119,7 +119,7 @@ _INV_ICMP = {
     "sle": "sgt", "sgt": "sle",
 }
 
-_VM_BAIL_DECL = "declare i64 @__artex_vm_bail(i32, i64, i64) cold"
+_VM_BAIL_DECL = "declare i64 @__artex_vm_bail(i32, i64, i64) cold memory(inaccessiblemem: readwrite)"
 
 
 def _strip_ir_attrs_and_md(line: str) -> str:
