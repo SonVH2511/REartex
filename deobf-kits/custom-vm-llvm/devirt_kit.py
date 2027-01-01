@@ -2201,7 +2201,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     # peel
     p_pl = sub.add_parser("peel", help="Run semantic_peel DAG if-conversion, A2B/B2A scan, and sound unmasking on an .ll file")
     p_pl.add_argument("ll_path", help="Input LLVM IR (.ll) file")
-    p_pl.add_argument("--params", default="", help="Comma-separated SSA input params (e.g. %k,%seed)")
+    p_pl.add_argument("--params", default="", help="Comma-separated SSA input params (e.g. %%k,%%seed)")
     p_pl.add_argument("--no-unmask", action="store_true")
     p_pl.add_argument("--out", default=None, help="Optional output path for peeled .ll")
 

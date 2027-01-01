@@ -416,7 +416,8 @@ func (s *MCPServer) registerTools() {
 				"fact_type":   enumProp("Fact classification (default: observation)", "observation", "math_model", "dead_end", "hypothesis", "milestone"),
 				"source":      enumProp("Evidence source (default: tool_output)", "tool_output", "operator_input", "inference", "target_response"),
 				"confidence":  enumProp("Confidence level (default: observed)", "observed", "derived", "inferred"),
-				"activity_id": intProp("Backend tool_result activity_id from reartex_run_solve or reartex_run_provider"),
+				"activity_id":            intProp("Backend tool_result activity_id from reartex_run_solve or reartex_run_provider"),
+				"provenance_activity_id": intProp("Optional alias of activity_id matching handoff provenance_activity_id output"),
 				"summary":     strProp("Concise factual summary"),
 				"detail":      strProp("Optional extended technical detail"),
 				"evidence":    strProp("Optional verbatim tool output lines"),
@@ -432,16 +433,17 @@ func (s *MCPServer) registerTools() {
 				return "task_id is required", true
 			}
 			payload := map[string]any{
-				"intent_id":   argInt64(args, "intent_id"),
-				"fact_type":   argStr(args, "fact_type"),
-				"source":      argStr(args, "source"),
-				"confidence":  argStr(args, "confidence"),
-				"activity_id": argInt64(args, "activity_id"),
-				"summary":     argStr(args, "summary"),
-				"detail":      argStr(args, "detail"),
-				"evidence":    argStr(args, "evidence"),
-				"model_ref":   argStr(args, "model_ref"),
-				"worker":      argStr(args, "worker"),
+				"intent_id":              argInt64(args, "intent_id"),
+				"fact_type":              argStr(args, "fact_type"),
+				"source":                 argStr(args, "source"),
+				"confidence":             argStr(args, "confidence"),
+				"activity_id":            argInt64(args, "activity_id"),
+				"provenance_activity_id": argInt64(args, "provenance_activity_id"),
+				"summary":                argStr(args, "summary"),
+				"detail":                 argStr(args, "detail"),
+				"evidence":               argStr(args, "evidence"),
+				"model_ref":              argStr(args, "model_ref"),
+				"worker":                 argStr(args, "worker"),
 			}
 			if st, ok := args["structured"]; ok && st != nil {
 				payload["structured"] = st

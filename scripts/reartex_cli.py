@@ -369,6 +369,15 @@ def main() -> int:
             bindings = []
         elif not isinstance(bindings, list):
             sys.exit("error: --bindings-json / --bindings-file must decode to a JSON array")
+        if args.bind_artifact < 0:
+            sys.exit("error: --bind-artifact must be a positive artifact ID")
+        has_bind_coords = any(
+            (args.va, args.rva, args.file_offset, args.symbol_name, args.bind_note)
+        )
+        if has_bind_coords and args.bind_artifact <= 0:
+            sys.exit(
+                "error: coordinate flags (--va, --rva, --file-offset, --symbol-name, --bind-note) require --bind-artifact > 0"
+            )
         if args.bind_artifact > 0:
             b: dict = {"artifact_id": args.bind_artifact, "role": args.bind_role}
             if args.va:
