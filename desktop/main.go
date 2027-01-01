@@ -1177,6 +1177,11 @@ func bindWindowControls(hwnd uintptr, w webview2.WebView) {
 		}
 		openURLInBrowser(baseURL + safe)
 	})
+	_ = w.Bind("__reartexOpenExternalURL", func(rawURL string) {
+		if safe := SanitizeExternalBrowserURL(rawURL); safe != "" {
+			openURLInBrowser(safe)
+		}
+	})
 	_ = w.Bind("__reartexRequestExit", func(source string) {
 		if strings.TrimSpace(source) == "" {
 			source = "window_close"
@@ -1368,6 +1373,48 @@ const desktopInitScript = `
   window.addEventListener('mousedown', blockMouseSideNav, true);
   window.addEventListener('mouseup', blockMouseSideNav, true);
   window.addEventListener('auxclick', blockMouseSideNav, true);
+
+  function resolveExternalHTTPURL(rawHref) {
+    if (!rawHref || typeof rawHref !== 'string') return '';
+    var trimmed = rawHref.trim();
+    if (!trimmed || trimmed.charAt(0) === '#') return '';
+    try {
+      var parsed = new URL(trimmed, window.location.href);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+      if (parsed.origin === window.location.origin) return '';
+      return parsed.href;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function interceptExternalLink(e) {
+    if (e.defaultPrevented) return;
+    if (e.type === 'click' && e.button !== 0) return;
+    if (e.type === 'auxclick' && e.button !== 1) return;
+    var el = e.target && e.target.nodeType === 1 ? e.target : (e.target && e.target.parentElement);
+    var anchor = el && el.closest ? el.closest('a[href]') : null;
+    if (!anchor || anchor.hasAttribute('download')) return;
+    var ext = resolveExternalHTTPURL(anchor.getAttribute('href') || anchor.href);
+    if (!ext) return;
+    if (typeof window.__reartexOpenExternalURL === 'function') {
+      e.preventDefault();
+      e.stopPropagation();
+      try { window.__reartexOpenExternalURL(ext); } catch (_) {}
+    }
+  }
+  document.addEventListener('click', interceptExternalLink, true);
+  document.addEventListener('auxclick', interceptExternalLink, true);
+
+  var origWindowOpen = window.open;
+  window.open = function(url, target, features) {
+    var ext = resolveExternalHTTPURL(typeof url === 'string' ? url : (url ? String(url) : ''));
+    if (ext && typeof window.__reartexOpenExternalURL === 'function') {
+      try { window.__reartexOpenExternalURL(ext); } catch (_) {}
+      return null;
+    }
+    return origWindowOpen ? origWindowOpen.apply(window, arguments) : null;
+  };
 
   window.addEventListener('keydown', function(e) {
     if (e.ctrlKey && e.shiftKey && (e.key === 'R' || e.key === 'r')) {

@@ -158,6 +158,13 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
+  const formatSourceUpdateDetail = (st: UpdateCheckStatus | null): string => {
+    if (!st?.source_update_available) return "";
+    if (st.source_latest_tag) return st.source_latest_tag;
+    const count = st.source_commits_capped ? `${st.source_commits_ahead ?? 0}+` : String(st.source_commits_ahead ?? 0);
+    return t("{count} commits ahead", { count });
+  };
+
   const checkUpdatesNow = () => {
     setCheckingUpdates(true);
     api
@@ -168,6 +175,8 @@ export default function SystemSettingsPage() {
           toast.error(st.error);
         } else if (st.update_available && st.latest_version) {
           toast.info(t("REartex {version} is available", { version: st.latest_version }));
+        } else if (st.source_update_available) {
+          toast.info(t("Newer source is available on GitHub ({detail})", { detail: formatSourceUpdateDetail(st) }));
         } else {
           toast.success(t("REartex v{version} is up to date", { version: st.current_version || "dev" }));
         }
@@ -380,7 +389,7 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               {t(
-                "Checks the public GitHub Releases and tags API at most once every 24 hours with a generic User-Agent (no cookies, telemetry, or host identifiers). Turn off for air-gapped labs, or set ARTEX_UPDATE_CHECK=0.",
+                "Checks the public GitHub Releases, tags, and main branch commits API at most once every 24 hours with a generic User-Agent (no cookies, telemetry, or host identifiers). Turn off for air-gapped labs, or set ARTEX_UPDATE_CHECK=0.",
               )}
             </CardDescription>
           </CardHeader>
@@ -405,16 +414,32 @@ export default function SystemSettingsPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono font-medium">
                   v{updateStatus?.current_version || "—"}
+                  {updateStatus?.current_revision && (
+                    <span className="ml-1 font-normal text-muted-foreground">
+                      ({updateStatus.current_revision.slice(0, 8)})
+                    </span>
+                  )}
                 </span>
-                {updateStatus?.update_available && updateStatus.latest_version ? (
+                {updateStatus?.update_available && updateStatus.latest_version && (
                   <Badge variant="default" className="text-[10px]">
                     {t("Update: {version}", { version: updateStatus.latest_version })}
                   </Badge>
-                ) : updateStatus?.latest_version ? (
-                  <Badge variant="secondary" className="text-[10px]">
-                    {t("Up to date")}
+                )}
+                {updateStatus?.source_update_available && (
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500/40 bg-amber-500/10 text-[10px] text-amber-900 dark:text-amber-200"
+                  >
+                    {t("Source: {detail}", { detail: formatSourceUpdateDetail(updateStatus) })}
                   </Badge>
-                ) : null}
+                )}
+                {!updateStatus?.update_available &&
+                  !updateStatus?.source_update_available &&
+                  (updateStatus?.latest_version || updateStatus?.checked_at) && (
+                    <Badge variant="secondary" className="text-[10px]">
+                      {t("Up to date")}
+                    </Badge>
+                  )}
               </div>
               <div className="flex items-center gap-2">
                 {updateStatus?.update_available && updateStatus.release_url && (
@@ -422,6 +447,14 @@ export default function SystemSettingsPage() {
                     <a href={updateStatus.release_url} target="_blank" rel="noreferrer">
                       <ExternalLinkIcon className="size-3.5" />
                       {t("Release")}
+                    </a>
+                  </Button>
+                )}
+                {updateStatus?.source_update_available && updateStatus.source_url && (
+                  <Button asChild size="sm" variant="secondary" className="h-7 text-xs">
+                    <a href={updateStatus.source_url} target="_blank" rel="noreferrer">
+                      <ExternalLinkIcon className="size-3.5" />
+                      {t("Source")}
                     </a>
                   </Button>
                 )}

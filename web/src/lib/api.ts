@@ -324,9 +324,17 @@ export const api = {
       ok: boolean;
       service: string;
       version: string;
+      revision?: string;
       latest_version?: string;
       latest_release_url?: string;
       latest_release_notes?: string;
+      source_update_available?: boolean;
+      source_latest_tag?: string;
+      source_latest_commit?: string;
+      source_latest_message?: string;
+      source_commits_ahead?: number;
+      source_commits_capped?: boolean;
+      source_url?: string;
       update_check_enabled?: boolean;
       isolation?: { mode: "isolated" | "degraded"; reason?: string };
     }>("/health"),

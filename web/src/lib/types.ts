@@ -1457,12 +1457,22 @@ export interface Settings {
 
 export interface UpdateCheckStatus {
   current_version: string;
+  current_revision?: string;
   latest_version?: string;
   update_available: boolean;
   release_url: string;
   release_notes?: string;
   published_at?: string;
-  source?: "release" | "tag" | string;
+  release_has_assets?: boolean;
+  source?: "release" | "tag" | "main" | string;
+  source_update_available?: boolean;
+  source_latest_tag?: string;
+  source_latest_commit?: string;
+  source_latest_message?: string;
+  source_latest_date?: string;
+  source_commits_ahead?: number;
+  source_commits_capped?: boolean;
+  source_url?: string;
   checked_at?: string;
   auto_check_enabled: boolean;
   env_override?: "" | "enabled" | "disabled" | string;

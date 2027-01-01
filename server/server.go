@@ -1141,13 +1141,39 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	// Cached 24h update check (can be disabled via System -> Settings or ARTEX_UPDATE_CHECK=0).
 	updEnabled, updEnvOv := s.updateCheckConfig()
 	out["update_check_enabled"] = updEnabled
-	if st := updates.check(r.Context(), time.Now(), BuildVersion, updEnabled, false, updEnvOv); st.UpdateAvailable {
-		out["latest_version"] = st.LatestVersion
-		if st.ReleaseURL != "" {
-			out["latest_release_url"] = st.ReleaseURL
+	if rev := currentBuildRevision(); rev != "" {
+		out["revision"] = rev
+	}
+	if st := updates.checkWithRevision(r.Context(), time.Now(), BuildVersion, currentBuildRevision(), updEnabled, false, updEnvOv); st.UpdateAvailable || st.SourceUpdateAvailable {
+		if st.UpdateAvailable {
+			out["latest_version"] = st.LatestVersion
+			if st.ReleaseURL != "" {
+				out["latest_release_url"] = st.ReleaseURL
+			}
+			if st.ReleaseNotes != "" {
+				out["latest_release_notes"] = st.ReleaseNotes
+			}
 		}
-		if st.ReleaseNotes != "" {
-			out["latest_release_notes"] = st.ReleaseNotes
+		if st.SourceUpdateAvailable {
+			out["source_update_available"] = true
+			if st.SourceLatestTag != "" {
+				out["source_latest_tag"] = st.SourceLatestTag
+			}
+			if st.SourceLatestCommit != "" {
+				out["source_latest_commit"] = st.SourceLatestCommit
+			}
+			if st.SourceLatestMessage != "" {
+				out["source_latest_message"] = st.SourceLatestMessage
+			}
+			if st.SourceCommitsAhead > 0 {
+				out["source_commits_ahead"] = st.SourceCommitsAhead
+			}
+			if st.SourceCommitsCapped {
+				out["source_commits_capped"] = true
+			}
+			if st.SourceURL != "" {
+				out["source_url"] = st.SourceURL
+			}
 		}
 	}
 	writeJSON(w, 200, out)

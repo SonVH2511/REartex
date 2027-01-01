@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,6 +309,31 @@ func SplashRecoveryURL(appLoaded bool, targetURL string) string {
 		return ""
 	}
 	return targetURL
+}
+
+// SanitizeExternalBrowserURL validates an external URL before passing it to
+// Windows ShellExecuteW("open", ...). Only absolute http/https URLs with a
+// non-empty host and no control characters are permitted, preventing local
+// file, protocol-handler, or UNC path execution from untrusted web content.
+func SanitizeExternalBrowserURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 4096 {
+		return ""
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return ""
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return u.String()
 }
 
 var errDesktopExitCancelled = errors.New("exit cancelled by user")
