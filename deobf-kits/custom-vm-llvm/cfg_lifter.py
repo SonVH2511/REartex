@@ -1446,6 +1446,15 @@ class _LLVMEmitter:
                 return False
             spec = self._resolve_call_spec(ins)
             if spec is not None:
+                # Windows x64 `__chkstk` / `_chkstk` / `___chkstk_ms` is a pure stack-guard
+                # page-probing prologue helper that reads the frame size from `RAX` and
+                # preserves `RAX`, `RSP`, and all other registers/flags. In lifted LLVM IR
+                # the local frame is already allocated via `%stack = alloca [...]` (and
+                # `compile_ll_to_coff_obj` injects `"no-stack-arg-probe"`), so emitting a
+                # 0-arg `call @__chkstk()` would either drop `RAX` (corrupting `sub rsp, rax`)
+                # or invoke a real `__chkstk` with garbage in `RAX`. Elide it cleanly.
+                if spec.name.lower() in ("__chkstk", "_chkstk", "___chkstk_ms"):
+                    return False
                 self.decl_externs[spec.name] = spec
                 abi_regs = self._abi_arg_regs()
                 call_args = []

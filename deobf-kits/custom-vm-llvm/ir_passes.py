@@ -8252,17 +8252,49 @@ def analyze_ir_cleanliness(
     alloca_re = re.compile(r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*alloca\s+\[(\d+)\s+x\s+i8\]")
     alloca_scalar_re = re.compile(r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*alloca\s+i(\d+)\b")
     store_const_i64_re = re.compile(r"^\s*store\s+i64\s+(-?\d+),\s*ptr\s+(%[A-Za-z0-9_.\-]+)\b")
+    clean_store_re = re.compile(
+        r"^\s*store\s+(?:volatile\s+)?(i(?:8|16|32|64|128)|ptr)\s+([^,]+),\s*ptr\s+(%[A-Za-z0-9_.\-]+)\b"
+    )
+    clean_load_re = re.compile(
+        r"^\s*(%[A-Za-z0-9_.\-]+)\s*=\s*load\s+(?:volatile\s+)?(i(?:8|16|32|64|128)|ptr|<[^>]+>|float|double),\s*ptr\s+(%[A-Za-z0-9_.\-]+)\b"
+    )
+    clean_ptr_op_re = re.compile(
+        r"^\s*(?:ptrtoint\b|select\b|phi\b|add(?:\s+nuw|\s+nsw)*\s+i64\b|sub(?:\s+nuw|\s+nsw)*\s+i64\b|getelementptr\b|bitcast\b|freeze\b)"
+    )
     v_ranges = list(vm_ranges or ())
+
+    def _type_byte_width(ty: str) -> int:
+        t_s = ty.strip()
+        if t_s == "ptr" or t_s == "double":
+            return 8
+        if t_s == "float":
+            return 4
+        if t_s.startswith("i") and t_s[1:].isdigit():
+            return max(1, (int(t_s[1:]) + 7) // 8)
+        return 16
 
     local_roots: Set[str] = set()
     ptr_loc: Dict[str, str] = {}
+    ptr_off: Dict[str, Optional[int]] = {}
     tainted: Dict[str, Set[str]] = {}
-    stored_tainted_roots: Set[str] = set()
+    clean_ptr_ssa: Set[str] = set()
+    stored_tainted_ranges: Dict[str, List[Tuple[int, int]]] = {}
+    stored_tainted_wild: Set[str] = set()
+    inttoptr_defs: List[Tuple[str, str, str]] = []  # (lhs, src, stripped_line)
 
     def _add_cause(msg: str) -> None:
         if msg not in escape_causes and len(escape_causes) < 8:
             escape_causes.append(msg)
 
+    def _ranges_overlap(root: str, off: int, width: int) -> bool:
+        lo, hi = off, off + width
+        for s_lo, s_hi in stored_tainted_ranges.get(root, ()):
+            if s_lo < hi and lo < s_hi:
+                return True
+        return False
+
+    # Pass 1: Collect allocas, GEPs, memsets, VMP-addr stores, and fixed-point
+    # per-offset taint + clean pointer-derivation sets (handles loop PHIs cleanly).
     for ln in lines:
         s = ln.strip()
         if not s or s.startswith(";"):
@@ -8274,7 +8306,9 @@ def analyze_ir_cleanliness(
                 stack_allocas.append((nm, sz))
                 local_roots.add(nm)
                 ptr_loc[nm] = nm
+                ptr_off[nm] = 0
                 tainted[nm] = {nm}
+                clean_ptr_ssa.add(nm)
             continue
         mas = alloca_scalar_re.match(ln)
         if mas:
@@ -8283,16 +8317,23 @@ def analyze_ir_cleanliness(
                 stack_allocas.append((nm, bits // 8))
                 local_roots.add(nm)
                 ptr_loc[nm] = nm
+                ptr_off[nm] = 0
                 tainted[nm] = {nm}
+                clean_ptr_ssa.add(nm)
             continue
         mg = _GEP_STACK_RE.match(ln) or _GEP_ARR_STACK_RE.match(ln)
         if mg and mg.group(2) in ptr_loc:
-            root = ptr_loc[mg.group(2)]
+            base = mg.group(2)
+            root = ptr_loc[base]
             ptr_loc[mg.group(1)] = root
             tainted[mg.group(1)] = {root}
+            clean_ptr_ssa.add(mg.group(1))
             try:
-                int(mg.group(3).strip(), 0)
+                delta = int(mg.group(3).strip(), 0)
+                base_off = ptr_off.get(base)
+                ptr_off[mg.group(1)] = (base_off + delta) if base_off is not None else None
             except ValueError:
+                ptr_off[mg.group(1)] = None
                 _add_cause(f"dyn_gep: {s[:90]}")
             continue
         mms = _MEMSET_CALL_RE.match(ln)
@@ -8306,48 +8347,192 @@ def analyze_ir_cleanliness(
                 cval = int(mc64.group(1)) & 0xFFFFFFFFFFFFFFFF
                 if v_ranges and any(lo <= cval < hi for lo, hi in v_ranges):
                     leaked_vmp_addr_stores += 1
-            mst = _STORE_RE.match(ln)
-            if mst:
-                vtok, dp = mst.group(2).strip(), mst.group(3)
-                if dp in ptr_loc:
-                    if vtok in tainted:
-                        stored_tainted_roots.add(ptr_loc[dp])
-                else:
-                    if vtok in tainted:
-                        _add_cause(f"ext_store_of_stack_ptr: {s[:90]}")
-            continue
-        if " = " in s and not s.startswith("define "):
+
+    # Propagate taint & clean-pointer derivation to a fixpoint (handles loop PHIs).
+    for _ in range(4):
+        changed = False
+        for ln in lines:
+            s = ln.strip()
+            if not s or s.startswith(";") or s.startswith("define "):
+                continue
+            if s.startswith("store "):
+                mst = clean_store_re.match(ln)
+                if mst:
+                    sty, vtok, dp = mst.group(1), mst.group(2).strip(), mst.group(3)
+                    if dp in ptr_loc and vtok in tainted:
+                        root = ptr_loc[dp]
+                        off = ptr_off.get(dp)
+                        if off is None:
+                            if root not in stored_tainted_wild:
+                                stored_tainted_wild.add(root)
+                                changed = True
+                        else:
+                            rng = (off, off + _type_byte_width(sty))
+                            bucket = stored_tainted_ranges.setdefault(root, [])
+                            if rng not in bucket:
+                                bucket.append(rng)
+                                changed = True
+                continue
+            if " = " not in s:
+                continue
             lhs, rhs = s.split("=", 1)
             lhs = lhs.strip()
-            m_ec = _EXT_CALL_PARSE_RE.match(ln)
-            if m_ec:
-                cn = m_ec.group(1)
-                cn_l = cn.lower()
-                cs_a = sum_map.get(cn_l)
-                if (
-                    cn_l not in _WIN32_NONCAPTURING_APIS
-                    and cn_l not in non_deref_callees
-                    and not (cs_a is not None and not cs_a.captures)
-                    and not any(pfx in s for pfx in _PURE_INTRINSIC_PREFIXES)
-                ):
-                    if any(tok in tainted for tok in ssa_re.findall(m_ec.group(2))):
-                        _add_cause(f"unknown_callee: @{cn}")
+            rhs_s = rhs.strip()
+            if lhs in ptr_loc:
                 continue
-            mld = _LOAD_PTR_SSA_RE.match(ln)
+            if _EXT_CALL_PARSE_RE.match(ln):
+                continue
+            mld = clean_load_re.match(ln)
             if mld:
-                sp = mld.group(3)
-                if sp in ptr_loc and ptr_loc[sp] in stored_tainted_roots:
-                    tainted[lhs] = {ptr_loc[sp]}
+                lty, sp = mld.group(2), mld.group(3)
+                lw = _type_byte_width(lty)
+                if sp in ptr_loc and lw >= 8:
+                    root = ptr_loc[sp]
+                    loff = ptr_off.get(sp)
+                    is_tainted_slot = (
+                        root in stored_tainted_wild
+                        or loff is None
+                        or _ranges_overlap(root, loff, lw)
+                    )
+                    if is_tainted_slot and lhs not in tainted:
+                        tainted[lhs] = {root}
+                        changed = True
                 continue
-            if "%" in rhs:
-                t_u: Set[str] = set()
-                for tok in ssa_re.findall(rhs):
-                    if tok in tainted:
-                        t_u.update(tainted[tok])
-                if t_u:
-                    tainted[lhs] = t_u
-                    if _INTTOPTR_SSA_RE.match(ln):
-                        _add_cause(f"dyn_inttoptr: {s[:90]}")
+            if "%" not in rhs_s:
+                continue
+            t_u: Set[str] = set()
+            tainted_toks: List[str] = []
+            for tok in ssa_re.findall(rhs_s):
+                if tok in tainted:
+                    t_u.update(tainted[tok])
+                    tainted_toks.append(tok)
+            if t_u:
+                prev = tainted.get(lhs)
+                if prev != t_u:
+                    tainted[lhs] = set(t_u)
+                    changed = True
+                m_i2p = _INTTOPTR_SSA_RE.match(ln)
+                if m_i2p:
+                    if m_i2p.group(2) in clean_ptr_ssa and lhs not in clean_ptr_ssa:
+                        clean_ptr_ssa.add(lhs)
+                        changed = True
+                elif clean_ptr_op_re.match(rhs_s):
+                    # Clean pointer arithmetic (`ptrtoint`/`select`/`phi`/`add`/`sub`):
+                    # every tainted input must itself be cleanly derived (not MBA/bitwise).
+                    if all(tok in clean_ptr_ssa for tok in tainted_toks):
+                        if lhs not in clean_ptr_ssa:
+                            clean_ptr_ssa.add(lhs)
+                            changed = True
+                    elif lhs in clean_ptr_ssa:
+                        clean_ptr_ssa.discard(lhs)
+                        changed = True
+                else:
+                    if lhs in clean_ptr_ssa:
+                        clean_ptr_ssa.discard(lhs)
+                        changed = True
+        if not changed:
+            break
+
+    # Pass 2: Audit real escapes — external stores, unknown capturing callees, and
+    # dynamic `inttoptr` (exempting strictly local-dereference clean pointer selections
+    # such as MSVC `std::wstring` SSO `select(is_heap, heap_ptr, stack_buf)`).
+    for ln in lines:
+        s = ln.strip()
+        if not s or s.startswith(";") or s.startswith("define "):
+            continue
+        if s.startswith("store "):
+            mst = clean_store_re.match(ln)
+            if mst:
+                vtok, dp = mst.group(2).strip(), mst.group(3)
+                if dp not in ptr_loc and vtok in tainted:
+                    _add_cause(f"ext_store_of_stack_ptr: {s[:90]}")
+            continue
+        if " = " not in s:
+            continue
+        lhs, rhs = s.split("=", 1)
+        lhs = lhs.strip()
+        m_ec = _EXT_CALL_PARSE_RE.match(ln)
+        if m_ec:
+            cn = m_ec.group(1)
+            cn_l = cn.lower()
+            cs_a = sum_map.get(cn_l)
+            if (
+                cn_l not in _WIN32_NONCAPTURING_APIS
+                and cn_l not in non_deref_callees
+                and not (cs_a is not None and not cs_a.captures)
+                and not any(pfx in s for pfx in _PURE_INTRINSIC_PREFIXES)
+            ):
+                if any(tok in tainted for tok in ssa_re.findall(m_ec.group(2))):
+                    _add_cause(f"unknown_callee: @{cn}")
+            continue
+        m_i2p = _INTTOPTR_SSA_RE.match(ln)
+        if m_i2p and m_i2p.group(2) in tainted:
+            inttoptr_defs.append((m_i2p.group(1), m_i2p.group(2), s))
+
+    def _is_local_deref_only_ptr(ptr_ssa: str) -> bool:
+        """
+        Return True iff `ptr_ssa` (and any GEPs derived from it) is used ONLY as a
+        memory-address operand of `load`/`store` or in `icmp`/non-capturing calls —
+        never stored as a value, returned, or converted back via `ptrtoint`.
+        """
+        tracked: Set[str] = {ptr_ssa}
+        # Expand GEP chains derived from `ptr_ssa`.
+        for _ in range(3):
+            added = False
+            for ln2 in lines:
+                mg2 = _GEP_STACK_RE.match(ln2) or _GEP_ARR_STACK_RE.match(ln2)
+                if mg2 and mg2.group(2) in tracked and mg2.group(1) not in tracked:
+                    tracked.add(mg2.group(1))
+                    added = True
+            if not added:
+                break
+        used_anywhere = False
+        for ln2 in lines:
+            s2 = ln2.strip()
+            if not s2 or s2.startswith(";") or s2.startswith("define "):
+                continue
+            # Skip defining line of `ptr_ssa` or its derived GEPs
+            if " = " in s2:
+                lhs2 = s2.split("=", 1)[0].strip()
+                rhs2 = s2.split("=", 1)[1].strip()
+                if lhs2 in tracked and (lhs2 == ptr_ssa or rhs2.startswith("getelementptr")):
+                    continue
+                if not any(tok in tracked for tok in ssa_re.findall(rhs2)):
+                    continue
+                used_anywhere = True
+                mld2 = clean_load_re.match(ln2)
+                if mld2 and mld2.group(3) in tracked:
+                    continue
+                if rhs2.startswith("icmp "):
+                    continue
+                m_ec2 = _EXT_CALL_PARSE_RE.match(ln2)
+                if m_ec2:
+                    cn2 = m_ec2.group(1).lower()
+                    cs2 = sum_map.get(cn2)
+                    if (
+                        cn2 in _WIN32_NONCAPTURING_APIS
+                        or cn2 in non_deref_callees
+                        or (cs2 is not None and not cs2.captures)
+                        or any(pfx in s2 for pfx in _PURE_INTRINSIC_PREFIXES)
+                    ):
+                        continue
+                return False
+            else:
+                if not any(tok in tracked for tok in ssa_re.findall(s2)):
+                    continue
+                used_anywhere = True
+                mst2 = clean_store_re.match(ln2)
+                if mst2 and mst2.group(3) in tracked and mst2.group(2).strip() not in tracked:
+                    continue
+                if s2.startswith("call void @llvm.mem"):
+                    continue
+                return False
+        return used_anywhere
+
+    for i2p_lhs, i2p_src, i2p_s in inttoptr_defs:
+        if i2p_src in clean_ptr_ssa and _is_local_deref_only_ptr(i2p_lhs):
+            continue
+        _add_cause(f"dyn_inttoptr: {i2p_s[:90]}")
 
     stack_escaped = any(
         c.startswith(("unknown_callee:", "dyn_inttoptr:", "ext_store_of_stack_ptr:"))

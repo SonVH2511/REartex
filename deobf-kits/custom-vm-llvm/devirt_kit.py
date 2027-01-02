@@ -71,6 +71,7 @@ from vip_cfg_lifter import (
     detect_vip_registers,
 )
 from ir_passes import (
+    _WIN32_NONCAPTURING_APIS,
     CalleeSummary,
     CleanlinessReport,
     analyze_ir_cleanliness,
@@ -283,11 +284,14 @@ def _audit_on_disk_pe_provenance(
     expected_devirt_sec_va: int,
     obj_bytes: bytes,
     func_name: str,
+    expected_section_name: str = ".devirt",
 ) -> Dict[str, Any]:
     """
     Independent on-disk PE artifact provenance audit (P0):
-      1. Confirms `.devirt` executable section exists in `out_pe_path` on disk and
-         contains `devirt_va` (at `expected_devirt_sec_va` when specified).
+      1. Confirms the appended executable `.devirt` (or non-colliding `.devirtN`)
+         section exists in `out_pe_path` on disk and contains `devirt_va`
+         (matching `expected_devirt_sec_va` when specified, even if an earlier
+         section already carried the name `.devirt`).
       2. Confirms the entry bytes at `orig_va` on disk were ACTUALLY patched (differ
          from `orig_img` AND decode as a detour jump targeting `devirt_va` for `E9`).
       3. Confirms the non-relocated machine code bytes at `devirt_va` on disk match
@@ -304,10 +308,35 @@ def _audit_on_disk_pe_provenance(
     try:
         pe_d = pefile.PE(out_pe_path, fast_load=True)
         ib = pe_d.OPTIONAL_HEADER.ImageBase
-        dev_sec = next(
-            (s for s in pe_d.sections if s.Name.rstrip(b"\x00").decode(errors="ignore") == ".devirt"),
-            None,
-        )
+        target_name = expected_section_name or ".devirt"
+        dev_secs = [
+            s for s in pe_d.sections
+            if s.Name.rstrip(b"\x00").decode(errors="ignore") == target_name
+        ]
+        if not dev_secs and target_name != ".devirt":
+            dev_secs = [
+                s for s in pe_d.sections
+                if s.Name.rstrip(b"\x00").decode(errors="ignore").startswith(".devirt")
+            ]
+        dev_sec = None
+        if dev_secs:
+            if expected_devirt_sec_va:
+                dev_sec = next(
+                    (s for s in dev_secs if (ib + s.VirtualAddress) == expected_devirt_sec_va),
+                    None,
+                )
+            if dev_sec is None:
+                dev_sec = next(
+                    (
+                        s for s in dev_secs
+                        if (ib + s.VirtualAddress)
+                        <= devirt_va
+                        < (ib + s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData))
+                    ),
+                    None,
+                )
+            if dev_sec is None:
+                dev_sec = dev_secs[-1]
         if dev_sec is None:
             errors.append("missing_devirt_section_on_disk")
         else:
@@ -463,6 +492,8 @@ class DevirtFunctionReport:
     stop_vas: Optional[set] = field(default=None, repr=False)
     stopped_at_stop_vas: List[int] = field(default_factory=list)
     fixed_rdtsc: Optional[int] = field(default=None, repr=False)
+    mock_overrides: Dict[str, MockFn] = field(default_factory=dict, repr=False)
+    address_mock_overrides: Dict[int, Tuple[str, MockFn]] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         cr = self.cleanliness
@@ -984,34 +1015,68 @@ class DevirtSession:
                 "_security_check_cookie",
                 "__chkstk",
                 "_chkstk",
+                "___chkstk_ms",
                 "__GSHandlerCheck",
             }
+            norm_sums_static = {k.lower(): v for k, v in eff_sums.items()}
+            norm_api_arities = {k.lower(): int(v) for k, v in self.api_arities.items()}
+            str_override_vas = {int(v) for v in (string_decrypt_overrides or {}).keys()}
+
+            def _resolve_static_arity(sym_name: str, default_n: int = 4) -> Tuple[int, bool]:
+                low = sym_name.lower()
+                cs_s = norm_sums_static.get(low)
+                ret_v = (
+                    cs_s.returns_value
+                    if cs_s is not None
+                    else (sym_name not in _void_preserve_rax_names and low not in _void_preserve_rax_names)
+                )
+                if low in norm_api_arities:
+                    return norm_api_arities[low], ret_v
+                if cs_s is not None and cs_s.arity >= 0:
+                    return int(cs_s.arity), ret_v
+                if low in _WIN32_NONCAPTURING_APIS:
+                    return int(_WIN32_NONCAPTURING_APIS[low][0]), ret_v
+                return default_n, ret_v
+
             for iva, full in (img_fn.iat_stubs or {}).items():
                 snm = full.split("!")[-1]
-                ext[iva] = ExternalCallSpec(
-                    name=snm,
-                    num_args=self.api_arities.get(snm, 4),
-                    returns_value=(snm not in _void_preserve_rax_names),
-                )
+                n_a, rv_a = _resolve_static_arity(snm, 4)
+                ext[iva] = ExternalCallSpec(name=snm, num_args=n_a, returns_value=rv_a)
             for sva, full in (img_fn.sys_exports or {}).items():
                 snm = full.split("!")[-1]
-                ext.setdefault(
-                    sva,
-                    ExternalCallSpec(
-                        name=snm,
-                        num_args=self.api_arities.get(snm, 4),
-                        returns_value=(snm not in _void_preserve_rax_names),
-                    ),
-                )
+                n_a, rv_a = _resolve_static_arity(snm, 4)
+                ext.setdefault(sva, ExternalCallSpec(name=snm, num_args=n_a, returns_value=rv_a))
             for d_va, (d_name, _) in eff_str_addr_mocks.items():
-                ext[d_va] = ExternalCallSpec(name=d_name, num_args=1, returns_value=True)
+                # Genuine `string_decrypt_overrides` take 1 arg (encrypted string ptr);
+                # arbitrary `address_mocks` (e.g. VM-wrapped Win32 APIs like Process32NextW)
+                # MUST consult `api_arities` / `callee_summaries` / Win32 table and default to 4!
+                d_def = 1 if d_va in str_override_vas else 4
+                n_a, rv_a = _resolve_static_arity(d_name, d_def)
+                ext[d_va] = ExternalCallSpec(name=d_name, num_args=n_a, returns_value=rv_a)
+                static_known_arities[d_name] = n_a
             # Auto-register direct `.text` callees & detect MSVC __security_check_cookie / __chkstk
             # byte signatures so `mode="static_cfg"` never clobbers RAX or fails on unmapped calls!
+            _chkstk_gs10_re = re.compile(rb"\x65[\x48\x4c]\x8b[\x04\x0c\x14\x1c\x24\x2c\x34\x3c]\x25\x10\x00\x00\x00")
             text_bounds = [(lo, hi) for nm, lo, hi in img_fn.exec_sections if nm.lower() == ".text"]
             if text_bounds and img_fn.segments:
                 t_lo, t_hi = text_bounds[0]
                 for seg_va, seg_b in img_fn.segments:
                     if seg_va <= t_lo and seg_va + len(seg_b) >= t_hi:
+                        def _is_cookie_body(body_b: bytes) -> bool:
+                            return (
+                                body_b.startswith(b"\x48\x3b\x0d")
+                                and b"\x48\xc1\xc1\x10" in body_b[:32]
+                            )
+
+                        def _is_chkstk_body(body_b: bytes) -> bool:
+                            if not _chkstk_gs10_re.search(body_b[:64]):
+                                return False
+                            return (
+                                b"\x4c\x2b\xd0" in body_b[:48]
+                                or b"\x66\x41\x81\xe2\x00\xf0" in body_b[:64]
+                                or b"\x41\xc6\x03\x00" in body_b[:64]
+                            )
+
                         # Scan `.pdata` entries if available in the PE headers
                         try:
                             _pe_hdr = pefile.PE(data=seg_b, fast_load=True)
@@ -1027,17 +1092,16 @@ class DevirtSession:
                                         _fva = seg_va + _br
                                         if _fva == va or not (t_lo <= _fva < t_hi) or _fva in ext:
                                             continue
-                                        _body = seg_b[_br : min(_br + 32, len(seg_b))]
-                                        # MSVC __security_check_cookie: `cmp rcx, [rip+...]; jne ...; rol rcx, 16`
-                                        is_cookie = (
-                                            _body.startswith(b"\x48\x3b\x0d")
-                                            and b"\x48\xc1\xc1\x10" in _body[:24]
-                                        )
-                                        # MSVC __chkstk: reads `gs:[0x10]`
-                                        is_chkstk = (
-                                            b"\x65\x48\x8b\x14\x25\x10\x00\x00\x00" in _body
-                                            or b"\x65\x4c\x8b\x14\x25\x10\x00\x00\x00" in _body
-                                        )
+                                        _body = seg_b[_br : min(_br + 64, len(seg_b))]
+                                        # Follow a single `E9 rel32` jump thunk for cookie/chkstk wrappers.
+                                        _target_body = _body
+                                        if len(_body) >= 5 and _body[0] == 0xE9:
+                                            _rel = struct.unpack_from("<i", _body, 1)[0]
+                                            _tbr = _br + 5 + _rel
+                                            if 0 <= _tbr < len(seg_b):
+                                                _target_body = seg_b[_tbr : min(_tbr + 64, len(seg_b))]
+                                        is_cookie = _is_cookie_body(_body) or _is_cookie_body(_target_body)
+                                        is_chkstk = _is_chkstk_body(_body) or _is_chkstk_body(_target_body)
                                         if is_cookie:
                                             _cname = f"sub_{_fva:x}"
                                             ext[_fva] = ExternalCallSpec(
@@ -1050,8 +1114,10 @@ class DevirtSession:
                                             )
                                             static_known_arities["__chkstk"] = 0
                                         else:
+                                            _cname = f"sub_{_fva:x}"
+                                            n_a, rv_a = _resolve_static_arity(_cname, 4)
                                             ext[_fva] = ExternalCallSpec(
-                                                name=f"sub_{_fva:x}", num_args=4, returns_value=True
+                                                name=_cname, num_args=n_a, returns_value=rv_a
                                             )
                         except Exception:
                             pass
@@ -1466,7 +1532,17 @@ class DevirtSession:
                 ro_ranges=list(self.image.ro_ranges) + list(cand_raw.ro_ranges),
                 spoof_cpuid=self.image.spoof_cpuid,
             )
-            cand_mocks, addr_mocks = self._build_callee_mocks(lres_callees, merged_sums, mock_overrides)
+            # Ensure `string_decrypt_overrides` / `address_mocks` handlers are merged
+            # BEFORE `_build_callee_mocks` inserts `_default_arg0` fallbacks, while still
+            # allowing explicit `mock_overrides` to take highest priority.
+            merged_extra_mocks: Dict[str, MockFn] = {
+                d_name: d_fn for d_name, d_fn in eff_str_addr_mocks.values()
+            }
+            if mock_overrides:
+                merged_extra_mocks.update(mock_overrides)
+            cand_mocks, addr_mocks = self._build_callee_mocks(
+                lres_callees, merged_sums, merged_extra_mocks or None
+            )
             if is_cfg and static_ext_calls_used[0]:
                 from unicorn import x86_const as _uc_x86
                 _void_preserve_mock = lambda u, _a, _s: u.reg_read(_uc_x86.UC_X86_REG_RAX)
@@ -1481,7 +1557,8 @@ class DevirtSession:
             if eff_str_addr_mocks:
                 addr_mocks = {**addr_mocks, **eff_str_addr_mocks}
                 for d_name, d_fn in eff_str_addr_mocks.values():
-                    cand_mocks.setdefault(d_name, d_fn)
+                    if not mock_overrides or d_name not in mock_overrides:
+                        cand_mocks[d_name] = d_fn
             verify_env["mock_names"] = sorted(cand_mocks.keys())
             verify_env["address_mock_count"] = len(addr_mocks)
             eff_api_arities = dict(self.api_arities)
@@ -1799,6 +1876,8 @@ class DevirtSession:
             stop_vas=stop_set,
             stopped_at_stop_vas=all_stopped_stop_vas,
             fixed_rdtsc=eff_rdtsc,
+            mock_overrides=dict(mock_overrides) if mock_overrides else {},
+            address_mock_overrides=dict(eff_str_addr_mocks) if eff_str_addr_mocks else {},
         )
 
     def patch_pe(
@@ -1812,6 +1891,7 @@ class DevirtSession:
         allow_partial_guards: bool = False,
         ida_script_path: Optional[str] = None,
         manifest_path: Optional[str] = None,
+        mock_overrides: Optional[Dict[str, MockFn]] = None,
     ) -> Dict[str, Any]:
         """
         Fail-closed selective PE `.devirt` patching + optional VMP import repair,
@@ -1921,7 +2001,23 @@ class DevirtSession:
                     continue
                 img_orig = _clone_image(self.image, rep.va)
                 img_disk = _clone_image(disk_img, rep.va)
-                cand_mocks, addr_mocks = self._build_callee_mocks(rep.discovered_callees, rep.callee_summaries)
+                disk_extra_mocks: Dict[str, MockFn] = {
+                    d_name: d_fn for d_name, d_fn in (rep.address_mock_overrides or {}).values()
+                }
+                if rep.mock_overrides:
+                    disk_extra_mocks.update(rep.mock_overrides)
+                if mock_overrides:
+                    disk_extra_mocks.update(mock_overrides)
+                cand_mocks, addr_mocks = self._build_callee_mocks(
+                    rep.discovered_callees, rep.callee_summaries, disk_extra_mocks or None
+                )
+                if rep.address_mock_overrides:
+                    addr_mocks = {**addr_mocks, **rep.address_mock_overrides}
+                    for d_name, d_fn in rep.address_mock_overrides.values():
+                        if (not rep.mock_overrides or d_name not in rep.mock_overrides) and (
+                            not mock_overrides or d_name not in mock_overrides
+                        ):
+                            cand_mocks[d_name] = d_fn
                 disk_api_arities = dict(self.api_arities)
                 for k_cs, v_cs in rep.callee_summaries.items():
                     if k_cs not in disk_api_arities and v_cs.arity >= 0:
@@ -1949,6 +2045,7 @@ class DevirtSession:
                     expected_devirt_sec_va=prep.devirt_section_va,
                     obj_bytes=rep.lift_result.obj_bytes,
                     func_name=rep.func_name,
+                    expected_section_name=prep.devirt_section_name,
                 )
                 d_rep = orc.compare(
                     img_orig,

@@ -22,18 +22,19 @@ Do **not** reverse commercial protector VMs by hand when an automated static dev
      `re_run_static_provider(artifact_id=..., provider="kuna", target_addresses="0x...", deobfuscate="devirtualize")`.
    - **Verification & Pivot Gate**: Accept Tier 1 only when the VM dispatcher loop is collapsed and real logic (API calls, strings, branch conditions, return values) is visibly recovered. Watch out for **silent 1-line thunk output** on modern VMProtect 3.6+ (exit 0, no bloat warning, but only `return sub_140xxxxxx();` into the VM section). If `kuna` times out, emits `deobfuscation_bloat`, emits a 1-line VM thunk, or leaves the interpreter loop unsimplified, **STOP retrying `kuna` with other flags** and immediately pivot to Tier 2.
 2. **Tier 2 — Custom VM Lifter, Concrete Slicing & LLVM IR Simplification**:
-   - Check `deobf-kits/custom-vm-llvm/README.md` (`devirt_kit.py`, `vip_cfg_lifter.py`, `concolic_lifter.py`, `threaded_vm_cfg.py`, `cobra_mba.py`, `semantic_peel.py`) and `ARTEX_DEOBF_DIR/INDEX.md` (if present) before writing a custom lifter from scratch. Load `references/devirt-workflow-and-gates.md` for full parameters and EP-unpacking / import-repair rules.
+   - Check `deobf-kits/custom-vm-llvm/README.md` and `ARTEX_DEOBF_DIR/INDEX.md` (if present) before writing a custom lifter. Load `references/devirt-workflow-and-gates.md` for full kit parameters, EP unpacking, import repair, and §5 anti-premature-stop gates.
    - **Classify before lifting**:
-     - **Mutated (obfuscated native x86-64, no VM loop):** lift with `DevirtSession.lift_function(..., mode="static_cfg")`.
-     - **Ultra / Virtualized (acyclic or small branches):** lift with `fixed_rdtsc="auto"`, `parallel_seeds="auto"`, and `address_mocks` / `string_decrypt_overrides`.
-     - **Ultra / Virtualized (large 100K+ step or cyclic Dual-VM / Multi-VIP):** lift with `mode="vip_cfg"`, `allow_multi_vip=True`, `chunk_steps=4000`.
+     - **Mutated (obfuscated native x86-64, no VM loop):** `DevirtSession.lift_function(..., mode="static_cfg")`.
+     - **Ultra / Virtualized (acyclic or small branches):** `fixed_rdtsc="auto"`, `parallel_seeds="auto"`, `address_mocks` / `string_decrypt_overrides`.
+     - **Ultra / Virtualized (100K+ step or cyclic Dual-VM):** `mode="vip_cfg"`, `allow_multi_vip=True`, `chunk_steps=4000`.
      - **Bespoke switch/table/RVA/VEH VMs:** follow §1 below.
-   - **3 Hard Devirtualization Pivot Gates (never grind blindly — details in `references/devirt-workflow-and-gates.md`):**
-     1. **Multi-Key CFG Gate:** Test lifted IR on `>= 2–4` diverse keys against Unicorn before simplifying; on internal `VM_JMP` divergence, lift a multi-arm CFG and compile a native `.dll` oracle first.
-     2. **Checkpoint-Before-MBA Gate:** On IR `> 1,000` lines, if-convert the DAG, scan A2B/B2A Boolean shares + slot sensitivity, and fit algebraic checkpoints before peeling isolated `< 1,500`-line MBA gaps.
-     3. **2-Round Peephole & Speed-Budget Gate:** Cap syntactic MBA peepholes at 2 rounds; pivot to `Z/2^64Z` SNF / 2-adic / prime-modulus algebra if IR stays `> 500` lines or mismatches (`mis > 0`).
-   - Always run a concrete Unicorn differential check (original VM vs simplified logic on positive + negative discriminating inputs and unseen holdouts) before claiming equivalence.
-3. **Human-Reviewable Handoff**: Report exact coverage split (`full_cfg_recovered` vs `trace_only_probed` vs `unresolved_stubs` — `JUMPOUT` thunks never count as recovered code), preserve differential results, mark `Artifact quality` as `Partial` when stubs remain, and close with the 5-line structured summary (`Objective`, `Artifact quality`, `Human readability`, `Known limitations`, `Evidence`).
+   - **3 Hard Pivot Gates (details in `references/devirt-workflow-and-gates.md`):**
+     1. **Multi-Key CFG Gate:** Test IR on `>= 2–4` diverse keys against Unicorn before simplifying; on internal `VM_JMP` divergence, lift a multi-arm CFG and compile a native `.dll` oracle first.
+     2. **Checkpoint-Before-MBA Gate:** On IR `> 1,000` lines, if-convert the DAG, scan A2B/B2A Boolean shares + slot sensitivity, and fit algebraic checkpoints before peeling `< 1,500`-line MBA gaps.
+     3. **2-Round Peephole & Speed-Budget Gate:** Cap syntactic MBA peepholes at 2 rounds; pivot to `Z/2^64Z` SNF / 2-adic / prime-modulus algebra if IR stays `> 500` lines or `mis > 0`.
+   - Always run a concrete Unicorn differential check (positive + negative discriminating inputs and unseen holdouts) before claiming equivalence.
+3. **Exhaustive Coverage & Anti-Premature-Stop Gate**: Sweep 100% of reachable string-decryptor callsites and every routine tier (never stop at a sample); debug harness/mock/arity/`ro_ranges` faults for `>= 2` targeted rounds before marking a routine `unverified` or leaving a goal `open` (`references/devirt-workflow-and-gates.md` §5).
+4. **Human-Reviewable Handoff**: Report exact coverage split (`full_cfg_recovered` vs `trace_only_probed` vs `unresolved_stubs` — `JUMPOUT` thunks never count), preserve differential results, mark `Artifact quality` `Partial` when stubs remain, and close with the 5-line summary (`Objective`, `Artifact quality`, `Human readability`, `Known limitations`, `Evidence`).
 
 ---
 

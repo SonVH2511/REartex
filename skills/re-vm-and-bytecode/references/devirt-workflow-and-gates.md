@@ -46,3 +46,21 @@ Report exact coverage split:
 - `unresolved_stubs`: e.g. `JUMPOUT` thunks with comments only — **never** count these as recovered code.
 
 Preserve concrete differential test results, explicitly list unrecovered handlers/ranges, mark `Artifact quality` as `Partial` when protected routines remain unresolved stubs, and close with the 5-line structured handoff summary (`Objective`, `Artifact quality`, `Human readability`, `Known limitations`, `Evidence`).
+
+## 5. Exhaustive Recovery & Anti-Premature-Stop Discipline
+
+Honest partial reporting exists to prevent fabrication at **genuine** toolkit or algorithmic walls — **never** as a shortcut to wrap up early while fixable harness, configuration, or batch-sweep work remains.
+
+1. **Sweep 100% of Encrypted String / Config Callsites (No Representative Sampling)**:
+   - Once a string/config decryptor pattern or VM runtime unlock works on test calls, do **not** stop after decrypting 3–5 strings to identify the sample family.
+   - Enumerate every reachable decryptor callsite across `.text` / VM stubs, batch-decrypt all of them in Unicorn, persist the full recovered table, and report exact `decrypted / total_callsites` (explicitly listing any faulting sites and why).
+2. **Harness-Failure Retry Discipline (`>= 2` Targeted Rounds Before Surrender)**:
+   - Never classify an already-lifted routine as `unverified` or `unresolved` after a single standalone seed crash (`write unmapped`, null deref, missing stack/struct argument, unmocked string decryptor, or uninitialized global context).
+   - Inspect the exact faulting VA and instruction, repair the harness (allocate valid input/output structs, populate required globals, register `string_decrypt_overrides`, pass `address_mocks` / `CalleeSummary` with accurate `arity` and `returns_value=False` for void/cookie helpers, or mark verified read-only runtime context structs with `CodeImage.ro_ranges` to eliminate spurious bail branches), and run **at least 2 targeted refinement rounds** per failure class before declaring a routine blocked.
+3. **Audit & Re-Configure Before Shelving Passed or Flagged Routines**:
+   - When a lifted routine passes differential verification (`N/N` including unseen holdouts) yet fails a strict patch-eligibility gate or shows a localized register/arity defect on disassembly review, inspect the IR/assembly and try the toolkit's explicit configuration hooks (explicit `CalleeSummary`, repairing missing VM import callsites into the IAT first, `CodeImage.ro_ranges` for constant context guards) before excluding it.
+   - Keep zero-defect rigor: never patch a miscompiled routine — either fix the root configuration cause and re-verify on disk, or document the exact unfixable toolkit defect after explicit retry.
+4. **Sweep Every Routine in Each Tier (No Small-Subset Extrapolation)**:
+   - Work systematically tier by tier (`static_cfg` mutated -> small/medium Ultra -> cyclic Dual-VM). Do not benchmark 5–6 routines of a 30+ routine cohort and assume the rest behave identically — sweep the full cohort with bounded per-function timeouts so every easy/medium routine is recovered and patched.
+5. **PE Patching Section Hygiene**:
+   - When rebuilding an unpacked binary's IAT prior to devirtualization patching, name the rebuilt import section `.idata2` / `.iat` (never `.devirt`) so downstream devirt patchers appending `.devirt` never create duplicate section names or trigger on-disk section-VA provenance mismatches.

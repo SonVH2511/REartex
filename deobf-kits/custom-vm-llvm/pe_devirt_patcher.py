@@ -96,6 +96,7 @@ class PEPatchReport:
     rebuilt_iat_slots: Dict[str, int] = field(default_factory=dict)  # "dll!api" -> real IAT slot VA
     rebuilt_dll_count: int = 0
     import_dir_rva: int = 0
+    devirt_section_name: str = ".devirt"
 
     def write(self, out_path: str) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
@@ -1068,6 +1069,21 @@ def patch_pe_with_devirt_section(
         sys_export_vas_by_name[full].add(va)
         sys_full_by_va[va] = full
 
+    # Avoid duplicate section names if the input PE already has a `.devirt` section
+    # (for example, an unpacked binary that named its rebuilt IAT section `.devirt`
+    # or a binary undergoing a second selective devirtualization pass).
+    existing_sec_names = {
+        s.Name.rstrip(b"\x00").decode(errors="ignore") for s in pe.sections
+    }
+    eff_section_name = section_name
+    if eff_section_name in existing_sec_names:
+        base_nm = eff_section_name[:7]
+        for idx in range(2, 100):
+            cand_nm = f"{base_nm[: 8 - len(str(idx))]}{idx}"
+            if cand_nm not in existing_sec_names:
+                eff_section_name = cand_nm
+                break
+
     # Compute placement RVA & raw offset for the new `.devirt` section
     last_sec = pe.sections[-1]
     devirt_rva = _align_up(
@@ -1197,7 +1213,7 @@ def patch_pe_with_devirt_section(
     out.extend(devirt_padded)
 
     # 1. Write new section header (40 bytes)
-    sec_name_b = section_name.encode("ascii", errors="ignore")[:8].ljust(8, b"\x00")
+    sec_name_b = eff_section_name.encode("ascii", errors="ignore")[:8].ljust(8, b"\x00")
     # RWX when holding live IAT slots (`0xE0000060`), RX otherwise (`0x60000020`)
     sec_chars = 0xE0000060 if imp_dir_rva else 0x60000020
     struct.pack_into(
@@ -1303,4 +1319,5 @@ def patch_pe_with_devirt_section(
         rebuilt_iat_slots=clean_iat_report,
         rebuilt_dll_count=rebuilt_dll_count,
         import_dir_rva=imp_dir_rva,
+        devirt_section_name=eff_section_name,
     )
